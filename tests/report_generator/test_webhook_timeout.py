@@ -127,8 +127,46 @@ async def test_late_no_content_times_out_without_retry():
 
 
 @pytest.mark.asyncio
-async def test_no_content_is_success():
-    result = await deliver(lambda request: httpx.Response(204))
+async def test_read_error_during_deadline_cancellation_is_timeout():
+    attempts = 0
+
+    async def handler(request):
+        nonlocal attempts
+        attempts += 1
+        try:
+            await asyncio.sleep(1.25)
+        except asyncio.CancelledError as exc:
+            raise httpx.ReadError("read interrupted", request=request) from exc
+        return httpx.Response(204)
+
+    result = await deliver(handler, task_count=1, timeout_seconds=1)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+    assert attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_no_content_after_suppressed_cancellation_is_timeout():
+    async def handler(request):
+        try:
+            await asyncio.sleep(1.25)
+        except asyncio.CancelledError:
+            return httpx.Response(204)
+        return httpx.Response(204)
+
+    result = await deliver(handler, task_count=1, timeout_seconds=1)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("task_count", "timeout_seconds"), [(0, 2), (1, 1)])
+async def test_no_content_is_success(task_count, timeout_seconds):
+    result = await deliver(
+        lambda request: httpx.Response(204), task_count=task_count, timeout_seconds=timeout_seconds
+    )
     assert result.status == DeliveryStatus.success
     assert result.http_status_code == 204
     assert result.error_message is None

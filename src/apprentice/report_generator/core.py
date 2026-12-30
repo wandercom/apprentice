@@ -204,17 +204,18 @@ class WebhookDelivery:
                 )
 
             # Attempt HTTP POST
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout_seconds
+            timeout = asyncio.timeout_at(deadline)
             try:
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + timeout_seconds
-                async with asyncio.timeout_at(deadline):
+                async with timeout:
                     response = await self.client.post(
                         webhook_url,
                         json=json_data,
                         timeout=timeout_seconds,
                     )
                 # A transport can suppress cancellation or block the event loop.
-                if loop.time() >= deadline:
+                if timeout.expired() or loop.time() >= deadline:
                     raise TimeoutError
 
                 duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
@@ -242,10 +243,13 @@ class WebhookDelivery:
             except Exception as e:
                 duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
 
-                if isinstance(
+                # Cancellation cleanup can replace CancelledError with a transport error.
+                expired = timeout.expired() or loop.time() >= deadline
+                if expired or isinstance(
                     e, (httpx.TimeoutException, httpcore.ReadTimeout, httpcore.WriteTimeout, TimeoutError)
                 ):
-                    detail = str(e).strip() or f"Exceeded the {timeout_seconds}s limit"
+                    detail = "" if expired else str(e).strip()
+                    detail = detail or f"Exceeded the {timeout_seconds}s limit"
                     return DeliveryResult(
                         status=DeliveryStatus.timeout,
                         http_status_code=0,
