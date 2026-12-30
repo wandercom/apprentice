@@ -571,10 +571,12 @@ async def shutdown_composition_root(
         return await action()
 
     async def cleanup(target, method):
-        nonlocal cancellation
         action = getattr(target, method, None)
-        if not callable(action):
-            return
+        if callable(action):
+            return await run_action(action)
+
+    async def run_action(action):
+        nonlocal cancellation
         if cancellation is None:
             return await action()
         # Protect remaining work from repeated cancellation in the original context.
@@ -619,7 +621,8 @@ async def shutdown_composition_root(
 
     # Close exit stack
     try:
-        await cleanup(exit_stack, "aclose")
+        if hasattr(exit_stack, "aclose"):
+            await run_action(exit_stack.aclose)
     except asyncio.CancelledError as exc:
         cancellation = cancellation or exc
     except Exception as e:

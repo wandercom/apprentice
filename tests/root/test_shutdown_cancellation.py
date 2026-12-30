@@ -9,6 +9,20 @@ from src.root.composition import shutdown_composition_root
 
 
 class TestShutdownCancellation(IsolatedAsyncioTestCase):
+    async def test_noncallable_stack_close_reports_failure(self):
+        lock = asyncio.Lock()
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(lock)
+            stack.aclose = None
+
+            result = await shutdown_composition_root({}, stack)
+
+            self.assertTrue(lock.locked())
+            self.assertEqual(
+                result.component_errors, {"exit_stack": "'NoneType' object is not callable"}
+            )
+        self.assertFalse(lock.locked())
+
     async def test_ordinary_shutdown_resets_caller_context(self):
         state = ContextVar("state", default="idle")
         stack = AsyncExitStack()
