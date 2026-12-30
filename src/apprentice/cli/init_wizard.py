@@ -6,6 +6,7 @@ Uses only input() and print() — no external TUI dependencies.
 
 import os
 import sys
+from io import StringIO
 from pathlib import Path
 
 
@@ -218,10 +219,18 @@ training_data:
     output.write_text(config_yaml)
     print(f"  Config written to: {output}")
 
-    # Validate
+    # Check the loader's own read so another write cannot race a separate check.
+    class WizardOutput(Path):
+        def read_text(self, *args, **kwargs):
+            content = super().read_text(*args, **kwargs)
+            # Match read_text's universal newline handling for piped CRLF answers.
+            if content != StringIO(config_yaml, newline=None).read():
+                raise ValueError(f"{self} changed before validation")
+            return content
+
     try:
         from apprentice.config_loader import load_config
-        load_config(output, env=os.environ)
+        load_config(WizardOutput(output), env=os.environ)
         print("  Config validation: PASSED")
     except Exception as e:
         print(f"  Config validation: FAILED ({e})")

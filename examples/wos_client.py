@@ -49,9 +49,12 @@ async def main() -> int:
             },
             "request_id": "req-demo-1",
         })
-        print(f"Recommendation: {rec_resp.status_code} {rec_resp.json()}")
+        if not 200 <= rec_resp.status_code < 300:
+            print(f"Recommendation failed: {rec_resp.status_code}")
+            return
 
         recommendation = rec_resp.json()
+        print(f"Recommendation: {rec_resp.status_code} {recommendation}")
 
         # 3. Submit feedback on the recommendation
         feedback_resp = await client.post("/v1/feedback", json={
