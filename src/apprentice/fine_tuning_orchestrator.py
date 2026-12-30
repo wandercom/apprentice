@@ -356,8 +356,6 @@ class LocalNoOpBackend(FineTuneBackend):
 
 
 class _VersionFile:
-    """Local JSON storage and coordination across store instances."""
-
     def __init__(self, path: str):
         self.store_path = Path(path).resolve()
 
@@ -422,33 +420,32 @@ class ModelVersionStore:
         return self._storage.load()
 
     def save_model_version(self, model_version: ModelVersion) -> None:
-        """Persist a ModelVersion artifact to durable storage.
-
-        Raises:
-            ValueError: If a ModelVersion with the same version_id already exists.
-            IOError: If there's a file I/O error when writing to disk.
-        """
+        """Persist a version durably, raising ValueError for duplicates or IOError on write failure."""
         if model_version.status != "success":
             raise ValueError("Can only save ModelVersions with status='success'")
 
-        # Archived stores may be readable without permission to create a lock.
+        # A readable archive may not permit lock creation. Confirm cached hits
+        # against the current destination in case the store link has rotated.
         if model_version.version_id in self._versions:
-            raise ValueError(f"Duplicate version_id: {model_version.version_id}")
+            self._refresh()
+            if model_version.version_id in self._versions:
+                raise ValueError(f"Duplicate version_id: {model_version.version_id}")
         try:
             self._save(model_version)
         except OSError:
-            # Lock creation can fail before we see another writer's snapshot.
-            # Discard a delayed read if another save published a newer snapshot.
-            with self._cache_lock:
-                previous = self._versions
-            recovered = self._load()
-            with self._cache_lock:
-                if self._versions is previous:
-                    self._versions = recovered
+            self._refresh()
             raise
 
+    def _refresh(self) -> None:
+        # A delayed read must not overwrite a newer save.
+        with self._cache_lock:
+            previous = self._versions
+        current = self._load()
+        with self._cache_lock:
+            if self._versions is previous:
+                self._versions = current
+
     def _save(self, version: ModelVersion) -> None:
-        # Follow rotated links on retry, keeping one target for the whole transaction.
         storage = self._storage
         with storage.locked():
             current = storage.load()
@@ -481,10 +478,6 @@ class ModelVersionStore:
         ordered = sorted(self._versions.values(), key=lambda v: v["completed_at"], reverse=True)
         return [ModelVersion(**v) for v in ordered[:limit]]
 
-
-# ============================================================================
-# Core Orchestrator
-# ============================================================================
 
 class FineTuningOrchestrator:
     """Orchestrates the fine-tuning process with full error handling and provenance tracking."""

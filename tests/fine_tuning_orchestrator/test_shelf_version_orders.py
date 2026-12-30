@@ -57,7 +57,6 @@ def save_version(store, expected):
 
 def fail_save(store, version):
     real_open, real_os_open = open, os.open
-
     def in_store_directory(file):
         return not isinstance(file, int) and Path(os.fsdecode(file)).parent == store.store_path.parent
 
@@ -82,7 +81,6 @@ def fail_save(store, version):
 def check_store(store, saved, pending, manifests):
     for manifest, expected_ids in manifests.items():
         assert json.loads(manifest.read_text())["training_example_ids"] == expected_ids
-
     expected = sorted(saved, key=lambda version: version.completed_at, reverse=True)
     for reader in (ModelVersionStore(str(store.store_path)), store):
         assert reader.list_model_versions() == expected
@@ -229,6 +227,12 @@ def test_save_through_relative_symlink_updates_backing_store(tmp_path, manifests
     check_store(ModelVersionStore(str(link)), [first, second], [], manifests)
     check_store(store, [first, second], [], manifests)
     check_store(ModelVersionStore(str(target)), [first, second], [], manifests)
+    link.unlink()
+    link.symlink_to("rotated.json")
+    third = prepare_version(tmp_path, 2, ["p3"], manifests)
+    save_version(ModelVersionStore(str(link)), third)
+    save_version(store, first)
+    check_store(store, [first, third], [second], manifests)
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -273,7 +277,6 @@ def test_version_save_orders(tmp_path, manifests, seed):
     store = ModelVersionStore(str(tmp_path / "versions.json"))
     saved, pending = [], []
     batches = [["p1"], ["p2", "p1"], ["p3", "p2", "p4"]]
-
     for index in range(50):
         action = rng.choices(
             ["save", "fail", "retry", "duplicate", "reopen"],
@@ -289,11 +292,8 @@ def test_version_save_orders(tmp_path, manifests, seed):
             fail_save(store, version)
             pending.append(version)
         else:
-            if action == "retry":
-                version = pending.pop(rng.randrange(len(pending)))
-            else:
-                version = prepare_version(tmp_path, index, rng.choice(batches), manifests)
+            version = (pending.pop(rng.randrange(len(pending))) if action == "retry"
+                       else prepare_version(tmp_path, index, rng.choice(batches), manifests))
             save_version(store, version)
             saved.append(version)
-
         check_store(store, saved, pending, manifests)
