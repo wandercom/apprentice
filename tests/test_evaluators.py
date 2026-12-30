@@ -839,6 +839,11 @@ class TestInvariants:
     ({"d": None}, {"d": None}, 1.0, 1.0),
     ({"d": 4}, {"d": 4}, 1.0, 1.0),
     ({"d": 4}, {"d": 5}, 0.75, 0.75),
+    ({"d": True}, {"d": 1}, 0.75, 1.0),
+    ({"d": 0.0}, {"d": False}, 0.75, 1.0),
+    ({"d": [{"x": False}]}, {"d": [{"x": 0}]}, 0.75, 1.0),
+    ({"d": True}, {"d": True}, 1.0, 1.0),
+    ({"d": 1}, {"d": 1.0}, 1.0, 1.0),
 ])
 def test_structured_field_presence(left, right, strict_score, legacy_score):
     common = {"a": 1, "b": 2, "c": 3}
