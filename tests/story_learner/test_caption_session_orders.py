@@ -54,8 +54,9 @@ def test_untouched_session_after_restore(tmp_path):
     original = write_caption(learner, "ink.dot", 0, "sky fold")
     fresh = restore(tmp_path, learner)
     check_outcomes(fresh, "inkdot", [])
-    assert fresh.get_training_batch("ink.dot", "train") == [original]
-    assert fresh.get_training_batch("inkdot", "train") == []
+    for label, expected in (("ink.dot", [original]), ("inkdot", [])):
+        actual = fresh.get_training_batch(label, "train")
+        assert actual == expected, f"{label}: {first_difference(expected, actual)}"
 
 
 @pytest.mark.parametrize("second", ["inkdot", "charcoal"])
@@ -69,16 +70,24 @@ def test_corrected_caption(tmp_path, second):
         check_outcomes(view, "ink.dot", [False])
         check_outcomes(view, second, [True])
         batches = {label: view.get_training_batch(label, "train") for label in ("ink.dot", second)}
-        assert batches == {"ink.dot": [original], second: [correction]}
+        for label, expected in (("ink.dot", [original]), (second, [correction])):
+            actual = batches[label]
+            assert actual == expected, f"{label}: {first_difference(expected, actual)}"
 
 
 def first_difference(expected, actual):
     for position, (want, got) in enumerate(zip_longest(expected, actual)):
+        if want is None:
+            return f"batch[{position}] unexpected example {vars(got)}"
+        if got is None:
+            return f"batch[{position}] missing example {vars(want)}"
         if want != got:
-            return (
-                f"batch[{position}] expected {vars(want) if want is not None else None}, "
-                f"got {vars(got) if got is not None else None}"
+            changes = ", ".join(
+                f"{field}: expected {value!r}, got {getattr(got, field)!r}"
+                for field, value in vars(want).items()
+                if value != getattr(got, field)
             )
+            return f"batch[{position}] story_id={want.story_id!r}, {changes}"
 
 
 @pytest.mark.parametrize("second", ["inkdot", "charcoal"])
@@ -113,6 +122,7 @@ def test_caption_orders(tmp_path, seed, second):
                 check_outcomes(view, session, results)
             for key, examples in expected.items():
                 actual = view.get_training_batch(*key)
-                if actual != examples and (stage, *key) not in mismatches:
-                    mismatches[stage, *key] = f"action {index} ({action}), {first_difference(examples, actual)}"
+                location = (stage, *key)
+                if actual != examples and location not in mismatches:
+                    mismatches[location] = f"action {index} ({action}), {first_difference(examples, actual)}"
     assert not mismatches, "\n".join(f"{key}: {detail}" for key, detail in mismatches.items())
