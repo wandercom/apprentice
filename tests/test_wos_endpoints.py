@@ -624,3 +624,19 @@ async def test_labeled_example_structured_score(strict):
     )
     result = StructuredMatchEvaluator().evaluate(response("local"), response("remote"), config)
     assert result.score == (0.75 if strict else 1.0)
+
+
+async def test_strict_labeled_example_preserves_decimal_precision():
+    apprentice = _build_mock_apprentice()
+    apprentice._real_config.strict_structured_match = True
+    server = ApprenticeServer(apprentice, pipeline_interval=9999)
+    # Send raw JSON so the client cannot round the two numbers before the POST.
+    body = (
+        '{"skill":"shape","draft_output":{"a":1,"b":2,"c":3,"d":9007199254740992.0},'
+        '"final_output":{"a":1,"b":2,"c":3,"d":9007199254740993.0}}'
+    )
+    status, _ = await _send_request(server, "POST", "/v1/labeled-examples", body)
+    assert status == 200
+    args = apprentice._confidence_engine.record_comparison.call_args.kwargs
+    assert args["local_fields"]["d"] == 9007199254740992
+    assert args["remote_fields"]["d"] == 9007199254740993

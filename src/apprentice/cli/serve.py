@@ -25,6 +25,7 @@ import signal
 import ssl
 import sys
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Optional
 
 
@@ -497,9 +498,16 @@ class ApprenticeServer:
                     comparison_fields = {}
                     cfg = getattr(self._apprentice, "_real_config", None)
                     if getattr(cfg, "strict_structured_match", False) is True:
+                        # Keep the usual JSON representation for storage and text outputs.
+                        # Only comparison fields need the original decimal precision.
+                        exact_data = json.loads(body, parse_float=Decimal)
+                        exact_draft = exact_data.get("draft_output", exact_data.get("agent_draft", {}))
+                        exact_final = exact_data.get(
+                            "final_output", exact_data.get("operator_final", exact_data.get("edited_output", {}))
+                        )
                         comparison_fields = {
-                            "local_fields": draft_output if isinstance(draft_output, dict) else {},
-                            "remote_fields": final_output if isinstance(final_output, dict) else {},
+                            "local_fields": exact_draft if isinstance(exact_draft, dict) else {},
+                            "remote_fields": exact_final if isinstance(exact_final, dict) else {},
                         }
                     ce.record_comparison(
                         task_id=task_name,
