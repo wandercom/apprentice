@@ -233,21 +233,14 @@ class WebhookDelivery:
             except Exception as e:
                 duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
 
-                # Determine error type
-                error_str = str(e).lower()
-
-                # Check for timeout
-                if (
-                    isinstance(e, (TimeoutError, httpx.TimeoutException))
-                    or 'timeout' in error_str
-                    or 'timed out' in error_str
-                ):
+                if isinstance(e, (httpx.TimeoutException, TimeoutError)):
+                    detail = str(e).strip() or f"Exceeded the {timeout_seconds}s limit"
                     return DeliveryResult(
                         status=DeliveryStatus.timeout,
                         http_status_code=0,
                         url=webhook_url,
                         attempt_timestamp=attempt_timestamp,
-                        error_message=f"Request timeout: {e}" if error_str else "Request timeout",
+                        error_message=f"Request timeout: {detail}",
                         duration_ms=duration_ms,
                     )
 
