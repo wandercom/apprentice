@@ -249,12 +249,15 @@ class WebhookDelivery:
                     )
 
                 # All other errors are failures
+                detail = str(e)
+                if isinstance(e, httpx.ConnectError) and not detail.strip():
+                    detail = "Webhook connection failed"
                 return DeliveryResult(
                     status=DeliveryStatus.failure,
                     http_status_code=0,
                     url=webhook_url,
                     attempt_timestamp=attempt_timestamp,
-                    error_message=str(e),
+                    error_message=detail,
                     duration_ms=duration_ms,
                 )
 
