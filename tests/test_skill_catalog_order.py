@@ -27,6 +27,18 @@ def test_duplicate_event_within_package(order):
         compose_skill_packages(packages)
 
 
+def test_duplicate_event_without_actions_preserves_package():
+    fold = SkillPackage(
+        package_id="paper.fold",
+        skills=[{"name": "fold"}],
+        event_mappings=[{"event_type": "mark", "skill": "fold"} for _ in range(2)],
+    )
+    before = fold.model_dump()
+    with pytest.raises(ValueError, match="duplicate event mapping 'mark'"):
+        compose_skill_packages([fold])
+    assert fold.model_dump() == before
+
+
 def assert_catalog(catalog, ledger):
     assert [skill.name for skill in catalog.skills] == list(ledger)
     expected = [

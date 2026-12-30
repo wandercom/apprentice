@@ -505,12 +505,10 @@ def compose_skill_packages(packages: list[SkillPackage]) -> SkillPackage:
             "feature_flags": {},
         },
         "environments": {},
-        "skills": [],
-        "event_mappings": [],
+        "skills": [skill.model_dump() for pkg in packages for skill in pkg.skills],
+        "event_mappings": [m.model_dump() for pkg in packages for m in pkg.event_mappings],
     }
     for package in packages:
-        data["skills"].extend(skill.model_dump() for skill in package.skills)
-        data["event_mappings"].extend(mapping.model_dump() for mapping in package.event_mappings)
         data["runtime"] = _merge_runtime_data(data["runtime"], package.runtime.model_dump())
         for env_name, runtime in package.environments.items():
             existing = data["environments"].get(env_name)
