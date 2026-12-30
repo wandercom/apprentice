@@ -7,7 +7,6 @@ This module serves as the main entry point, re-exporting all public types and fu
 import json
 import re
 
-from . import core as _core
 from .models import (
     TrendDirection,
     AlertSeverity,
@@ -32,6 +31,7 @@ from .exceptions import (
 )
 from .core import (
     ReportGenerator,
+    ReportFormatter as _CoreReportFormatter,
     WebhookDelivery,
 )
 
@@ -91,8 +91,8 @@ def _cli_task_name(name: str) -> str:
     return name
 
 
-class ReportFormatter(_core.ReportFormatter):
-    """Keep task names on one line across reporting interfaces."""
+class ReportFormatter(_CoreReportFormatter):
+    """Keep task names on one line for both public reporting interfaces."""
 
     def _format_cli_summary(self, report: SystemReport) -> str:
         report = report.model_copy(update={
@@ -111,11 +111,6 @@ class ReportFormatter(_core.ReportFormatter):
             ],
         })
         return super()._format_cli_summary(report)
-
-
-# Package initialization loads this module before direct imports from core.
-# Expose the same formatter through both import paths.
-_core.ReportFormatter = ReportFormatter
 
 
 def format_report(report: SystemReport, output_format: ReportFormat) -> FormattedReport:
