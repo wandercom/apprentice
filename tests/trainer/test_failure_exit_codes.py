@@ -5,7 +5,7 @@ import os
 import runpy
 import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, call, mock_open, patch
 
@@ -22,7 +22,7 @@ class FailureExitTests(unittest.TestCase):
         self.train = self.trl.SFTTrainer.return_value.train
         self.train.return_value = Mock(training_loss=0.25, global_step=1)
 
-    def check_failure(self, code, diagnostic, *, cleanup_stat_failed=False, exists_effect=None):
+    def run_trainer(self, *, expect_exit=False, exists_effect=None, remove_effect=None, stderr=None):
         unsloth = Mock()
         unsloth.FastLanguageModel.from_pretrained.return_value = (Mock(), Mock())
         modules = {
@@ -33,22 +33,30 @@ class FailureExitTests(unittest.TestCase):
             "transformers": Mock(),
             "trl": self.trl,
         }
-        stdout, stderr = io.StringIO(), io.StringIO()
+        stdout = io.StringIO()
+        if stderr is None:
+            stderr = io.StringIO()
         with (
             patch.dict(os.environ, self.env, clear=True),
             patch.dict(sys.modules, modules),
             patch.object(Path, "exists", return_value=True, side_effect=exists_effect) as exists,
             patch.object(Path, "mkdir") as mkdir,
-            patch("shutil.rmtree") as remove,
+            patch("shutil.rmtree", side_effect=remove_effect) as remove,
             patch("builtins.open", mock_open(read_data='{"messages":[]}\n')),
             patch("time.sleep"),
             patch("subprocess.run", self.run_tool),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
-            self.assertRaises(SystemExit) as error,
+            self.assertRaises(SystemExit) if expect_exit else nullcontext() as error,
         ):
             runpy.run_path(str(self.script), run_name="__main__")
 
+        return stdout, stderr, error, exists, mkdir, remove
+
+    def check_failure(self, code, diagnostic, *, cleanup_stat_failed=False, exists_effect=None):
+        stdout, stderr, error, exists, mkdir, remove = self.run_trainer(
+            expect_exit=True, exists_effect=exists_effect
+        )
         self.assertEqual(error.exception.code, code)
         self.assertIn(f"[trainer] FATAL: {diagnostic}", stderr.getvalue())
         self.assertNotIn("[trainer] Done", stdout.getvalue())
@@ -126,3 +134,58 @@ class FailureExitTests(unittest.TestCase):
         self.run_tool.side_effect = [Mock(returncode=0), error]
         self.check_failure(4, f"FileNotFoundError: {error}")
         self.assertEqual(self.run_tool.call_args.args[0][0], quantizer)
+
+    def check_cleanup(self, *, unlink_error=None, merged_error=None, stderr=None):
+        model, metrics = Mock(), Mock()
+        self.bucket.blob.side_effect = {
+            "runs/r1/data.jsonl": self.bucket.blob.return_value,
+            "runs/r1/model.gguf": model,
+            "runs/r1/metrics.json": metrics,
+        }.__getitem__
+        self.run_tool.return_value = Mock(returncode=0)
+        work = Path("/tmp/training")
+        with (
+            patch.object(Path, "stat", return_value=Mock(st_size=1024)),
+            patch.object(Path, "unlink", autospec=True, side_effect=unlink_error) as unlink,
+        ):
+            stdout, stderr, _, _, _, remove = self.run_trainer(
+                remove_effect=[None, merged_error, None], stderr=stderr
+            )
+        unlink.assert_called_once_with(work / "model-f16.gguf")
+        self.assertEqual(remove.call_args_list, [call(str(p)) for p in (work, work / "merged", work)])
+        self.assertIn("[trainer] Done", stdout.getvalue())
+        model.upload_from_filename.assert_called_once_with(str(work / "model.gguf"))
+        metrics.upload_from_filename.assert_called_once_with(str(work / "metrics.json"))
+        self.bucket.blob.return_value.upload_from_filename.assert_not_called()
+        return stderr.getvalue()
+
+    def test_unlink_denied_preserves_uploads(self):
+        error = PermissionError(13, "denied")
+        stderr = self.check_cleanup(unlink_error=error)
+        self.assertIn(f"Warning: cleanup of /tmp/training/model-f16.gguf failed: {error}", stderr)
+
+    def test_disappearing_intermediate_preserves_uploads(self):
+        stderr = self.check_cleanup(unlink_error=FileNotFoundError("gone"))
+        self.assertNotIn("Warning: cleanup", stderr)
+
+    def test_broken_warning_stream_preserves_uploads(self):
+        stderr = io.StringIO()
+        error = PermissionError(13, "denied")
+        with patch.object(stderr, "write", side_effect=BrokenPipeError("closed")) as write:
+            self.check_cleanup(unlink_error=error, merged_error=error, stderr=stderr)
+        self.assertEqual(write.call_count, 2)
+
+    def test_merged_cleanup_denied_preserves_uploads(self):
+        error = PermissionError(13, "denied")
+        stderr = self.check_cleanup(merged_error=error)
+        self.assertIn(f"Warning: cleanup of /tmp/training/merged failed: {error}", stderr)
+
+    def test_missing_final_model(self):
+        self.run_tool.return_value = Mock(returncode=0)
+        with patch.object(Path, "stat", side_effect=FileNotFoundError("missing model.gguf")):
+            self.check_failure(4, "FileNotFoundError: missing model.gguf")
+
+    def test_empty_final_model(self):
+        self.run_tool.return_value = Mock(returncode=0)
+        with patch.object(Path, "stat", return_value=Mock(st_size=0)):
+            self.check_failure(4, "ValueError: Quantizer produced an empty model.gguf")
