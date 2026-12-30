@@ -361,22 +361,23 @@ class LocalNoOpBackend(FineTuneBackend):
 class ModelVersionStore:
     """Persistent storage for ModelVersion artifacts."""
 
+    # Multiple instances can write the same file, including through aliases.
+    _save_lock = Lock()
+
     def __init__(self, store_path: str):
         """Initialize the store from its JSON file."""
-        self._save_lock = Lock()
         self.store_path = Path(store_path)
-        self._versions: dict[str, dict] = {}
-        self._load()
+        self._versions = self._load()
 
-    def _load(self) -> None:
+    def _load(self) -> dict[str, dict]:
         """Load existing versions from disk if the file exists."""
-        if self.store_path.exists():
-            try:
-                with open(self.store_path, 'r') as f:
-                    data = json.load(f)
-                    self._versions = data.get('versions', {})
-            except (IOError, json.JSONDecodeError) as e:
-                raise IOError(f"IOError reading model version store: {e}")
+        try:
+            with open(self.store_path, "r") as f:
+                return json.load(f).get("versions", {})
+        except FileNotFoundError:
+            return {}
+        except (IOError, json.JSONDecodeError) as e:
+            raise IOError(f"IOError reading model version store: {e}") from e
 
     def _write_snapshot(self, versions: dict[str, dict]) -> None:
         """Replace the store only after the complete snapshot closes successfully."""
@@ -409,9 +410,12 @@ class ModelVersionStore:
 
     def _save(self, version: ModelVersion) -> None:
         with self._save_lock:
-            if version.version_id in self._versions:
+            # A path like missing/../versions.json must also work before resolution.
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            versions = self._load()
+            if version.version_id in versions:
                 raise ValueError(f"Duplicate version_id: {version.version_id}")
-            versions = {**self._versions, version.version_id: version.model_dump()}
+            versions[version.version_id] = version.model_dump()
             self._write_snapshot(versions)
             self._versions = versions
 

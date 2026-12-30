@@ -119,6 +119,28 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
+def test_retry_preserves_intervening_save_from_another_store(tmp_path):
+    manifests = {}
+    path = str(tmp_path / "model_versions.json")
+    store, other = ModelVersionStore(path), ModelVersionStore(path)
+    first = prepare_version(tmp_path, 0, ["p1"], manifests)
+    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    fail_save(store, first)
+    check_store(store, [], [first], manifests)
+    save_version(other, second)
+    check_store(other, [second], [first], manifests)
+    save_version(store, first)
+    check_store(store, [first, second], [], manifests)
+
+
+def test_reopen_through_missing_parent_traversal(tmp_path):
+    manifests = {}
+    store = ModelVersionStore(str(tmp_path / "missing" / ".." / "versions.json"))
+    version = prepare_version(tmp_path, 0, ["p1"], manifests)
+    save_version(store, version)
+    check_store(store, [version], [], manifests)
+
+
 def test_save_through_relative_symlink_updates_backing_store(tmp_path):
     manifests = {}
     target = tmp_path / "versions.json"
