@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
@@ -8,6 +9,16 @@ from src.root.composition import shutdown_composition_root
 
 
 class TestShutdownCancellation(IsolatedAsyncioTestCase):
+    async def test_ordinary_shutdown_resets_caller_context(self):
+        state = ContextVar("state", default="idle")
+        stack = AsyncExitStack()
+        stack.callback(state.reset, state.set("active"))
+
+        result = await shutdown_composition_root({}, stack)
+
+        self.assertEqual(result.component_errors, {})
+        self.assertEqual(state.get(), "idle")
+
     async def test_cancel_during_audit_flush_finishes_teardown(self):
         await self.check_shutdown(cancel_again=False)
 
@@ -53,10 +64,13 @@ class TestShutdownCancellation(IsolatedAsyncioTestCase):
         stack.push_async_callback(gated_cleanup)
 
         async def shutdown():
+            state = ContextVar("state", default="idle")
+            stack.callback(state.reset, state.set("active"))
             try:
                 await shutdown_composition_root(components, stack)
             except asyncio.CancelledError as exc:
                 self.assertIs(exc, original)
+                self.assertEqual(state.get(), "idle")
                 self.assertTrue(finished.is_set())
                 self.assertFalse(lock.locked())
                 raise

@@ -567,12 +567,18 @@ async def shutdown_composition_root(
     components_ok = []
     cancellation = None
 
-    async def cleanup(operation, *, protect=False):
+    async def invoke(action):
+        return await action()
+
+    async def cleanup(target, method):
         nonlocal cancellation
-        # Let the first cancellation interrupt a component, but never the stack.
-        if cancellation is None and not protect:
-            return await operation
-        task = asyncio.ensure_future(operation)
+        action = getattr(target, method, None)
+        if not callable(action):
+            return
+        if cancellation is None:
+            return await action()
+        # Protect remaining work from repeated cancellation in the original context.
+        task = asyncio.create_task(invoke(action), context=asyncio.current_task().get_context())
         while not task.done():
             try:
                 await asyncio.shield(task)
@@ -580,44 +586,28 @@ async def shutdown_composition_root(
                 cancellation = cancellation or exc
         return task.result()
 
+    actions = {
+        "unified_interface": "close",
+        "external_interfaces": "close",
+        "confidence_engine": "persist_state",
+        "budget_manager": "force_persist",
+    }
     logger.info("Shutdown started")
-
     for cid in reversed(_COMPONENT_IDS):
         comp = components.get(cid)
-        if comp is None:
-            components_ok.append(cid)
-            continue
-
         try:
-            # Component-specific shutdown actions
-            if cid in ("unified_interface", "external_interfaces"):
-                if hasattr(comp, "close") and callable(comp.close):
-                    await cleanup(comp.close())
-
-            elif cid == "reporting":
-                if hasattr(comp, "audit_logger"):
-                    al = comp.audit_logger
-                    flush_cancelled = False
-                    if hasattr(al, "flush") and callable(al.flush):
-                        try:
-                            await cleanup(al.flush())
-                        except asyncio.CancelledError as exc:
-                            cancellation = cancellation or exc
-                            flush_cancelled = True
-                            logger.warning("Audit flush cancelled; audit persistence unconfirmed")
-                    if hasattr(al, "close") and callable(al.close):
-                        await cleanup(al.close())
-                    if flush_cancelled:
-                        continue
-
-            elif cid == "confidence_engine":
-                if hasattr(comp, "persist_state") and callable(comp.persist_state):
-                    await cleanup(comp.persist_state())
-
-            elif cid == "budget_manager":
-                if hasattr(comp, "force_persist") and callable(comp.force_persist):
-                    await cleanup(comp.force_persist())
-
+            if cid == "reporting":
+                audit = getattr(comp, "audit_logger", None)
+                try:
+                    await cleanup(audit, "flush")
+                except asyncio.CancelledError as exc:
+                    cancellation = cancellation or exc
+                    logger.warning("Audit flush cancelled; audit persistence unconfirmed")
+                    await cleanup(audit, "close")
+                    continue
+                await cleanup(audit, "close")
+            elif cid in actions:
+                await cleanup(comp, actions[cid])
             components_ok.append(cid)
             logger.debug(f"Component {cid} shut down")
 
@@ -629,8 +619,7 @@ async def shutdown_composition_root(
 
     # Close exit stack
     try:
-        if exit_stack is not None and hasattr(exit_stack, "aclose"):
-            await cleanup(exit_stack.aclose(), protect=True)
+        await cleanup(exit_stack, "aclose")
     except asyncio.CancelledError as exc:
         cancellation = cancellation or exc
     except Exception as e:
