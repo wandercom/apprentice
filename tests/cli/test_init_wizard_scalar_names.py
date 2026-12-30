@@ -20,6 +20,13 @@ from apprentice.cli.init_wizard import run_wizard
             ["On", "OFF"],
             ["OFF"],
         ),
+        (
+            {"Output fields": "a\u0085b"},
+            "classify_ticket",
+            ["text"],
+            ["a\u0085b"],
+            ["a\u0085b"],
+        ),
     ],
 )
 def test_wizard_preserves_names(answers, task_name, inputs, outputs, matches, tmp_path, monkeypatch):

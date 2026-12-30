@@ -12,7 +12,8 @@ from pathlib import Path
 
 def _yaml_name(name: str) -> str:
     """Quote names as YAML strings so values like yes and null keep their spelling."""
-    return json.dumps(name, ensure_ascii=False)
+    # YAML folds a literal NEXT LINE into a space even inside double quotes.
+    return json.dumps(name, ensure_ascii=False).replace("\u0085", r"\u0085")
 
 
 def _prompt(label: str, default: str = "") -> str:
