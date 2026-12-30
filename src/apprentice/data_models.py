@@ -12,7 +12,7 @@ Contract models use extra='forbid'; persisted models use extra='ignore' for forw
 import json
 import uuid
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Annotated, Union, Optional, Any
@@ -20,6 +20,7 @@ from typing import Annotated, Union, Optional, Any
 from pydantic import (
     BaseModel,
     Field,
+    field_serializer,
     field_validator,
     model_validator,
     ConfigDict,
@@ -198,6 +199,14 @@ class ConfidenceSnapshot(BaseModel):
         if v.tzinfo is None:
             raise ValueError("last_updated must be timezone-aware")
         return v
+
+    @field_serializer('last_updated', when_used='json')
+    def serialize_last_updated(self, value: datetime) -> datetime:
+        # JSON offsets have minute precision. Convert before offset seconds are lost.
+        offset = value.utcoffset()
+        if offset is not None and offset % timedelta(minutes=1):
+            return value.astimezone(timezone.utc)
+        return value
 
     @field_validator('score')
     @classmethod
