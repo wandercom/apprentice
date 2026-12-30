@@ -591,3 +591,36 @@ class TestAuth:
 
         status, _ = await _send_request(server, "GET", "/health")
         assert status == 200
+
+
+@pytest.mark.parametrize("strict", [False, True])
+async def test_labeled_example_structured_score(strict):
+    from apprentice.evaluators import StructuredMatchEvaluator, TaskEvaluatorConfig, TaskResponse
+
+    apprentice = _build_mock_apprentice()
+    apprentice._real_config.strict_structured_match = strict
+    server = ApprenticeServer(apprentice, pipeline_interval=9999)
+    draft = {"a": 1, "b": 2, "c": 3, "d": 4}
+    final = {**draft, "d": 5}
+    status, _ = await _send_request(server, "POST", "/v1/labeled-examples", {
+        "skill": "shape", "draft_output": draft, "final_output": final,
+    })
+    assert status == 200
+    args = apprentice._confidence_engine.record_comparison.call_args.kwargs
+    if strict:
+        assert args["local_fields"] == draft
+        assert args["remote_fields"] == final
+    else:
+        assert "local_fields" not in args and "remote_fields" not in args
+
+    def response(side):
+        return TaskResponse(
+            task_id="shape", timestamp="2025-01-01T00:00:00Z",
+            output=args[f"{side}_output"], fields=args.get(f"{side}_fields", {}),
+        )
+
+    config = TaskEvaluatorConfig(
+        evaluator_type="structured_match", match_fields=list(final), strict_structured_match=strict,
+    )
+    result = StructuredMatchEvaluator().evaluate(response("local"), response("remote"), config)
+    assert result.score == (0.75 if strict else 1.0)

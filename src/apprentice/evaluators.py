@@ -61,6 +61,7 @@ class TaskEvaluatorConfig(BaseModel):
     
     evaluator_type: EvaluatorType
     match_fields: list[str] = Field(default_factory=list)
+    strict_structured_match: bool = False
     model_name: str = "all-MiniLM-L6-v2"
     custom_evaluator: Optional[Any] = None
     
@@ -283,6 +284,8 @@ class StructuredMatchEvaluator:
                     
                     # Check for exact match
                     matched = local_value == remote_value
+                    if task_config.strict_structured_match:
+                        matched = matched and field_name in local.fields and field_name in remote.fields
                     
                     if matched:
                         match_count += 1

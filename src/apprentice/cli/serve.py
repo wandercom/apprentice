@@ -494,11 +494,19 @@ class ApprenticeServer:
             self._record_package_feedback(task_name, match_score)
             if ce is not None and hasattr(ce, "record_comparison"):
                 try:
+                    comparison_fields = {}
+                    cfg = getattr(self._apprentice, "_real_config", None)
+                    if getattr(cfg, "strict_structured_match", False) is True:
+                        comparison_fields = {
+                            "local_fields": draft_output if isinstance(draft_output, dict) else {},
+                            "remote_fields": final_output if isinstance(final_output, dict) else {},
+                        }
                     ce.record_comparison(
                         task_id=task_name,
                         input_data=json.dumps(input_data, sort_keys=True),
                         local_output=json.dumps(draft_output, sort_keys=True),
                         remote_output=json.dumps(final_output, sort_keys=True),
+                        **comparison_fields,
                     )
                 except Exception as e:
                     print(f"[labeled-examples] confidence update failed: {e}", file=sys.stderr)
