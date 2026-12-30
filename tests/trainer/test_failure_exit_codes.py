@@ -8,6 +8,7 @@ import sys
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
+from subprocess import run as run_child
 from unittest.mock import Mock, call, mock_open, patch
 
 
@@ -173,6 +174,22 @@ class FailureExitTests(unittest.TestCase):
 
     def test_conversion_failed(self):
         self.check_failure(4, "HF-to-GGUF conversion failed:\nbad model")
+
+    def fail_with_invalid_stderr(self, command, **kwargs):
+        if command[0] == "python" and self.quantizer_fails:
+            return Mock(returncode=0)
+        child = r"import os, sys; os.write(2, b'bad \xff model'); sys.exit(7)"
+        return run_child([sys.executable, "-c", child], **kwargs)
+
+    def test_converter_invalid_stderr(self):
+        self.quantizer_fails = False
+        self.run_tool.side_effect = self.fail_with_invalid_stderr
+        self.check_failure(4, "HF-to-GGUF conversion failed:\nbad \ufffd model")
+
+    def test_quantizer_invalid_stderr(self):
+        self.quantizer_fails = True
+        self.run_tool.side_effect = self.fail_with_invalid_stderr
+        self.check_failure(4, "Quantization failed:\nbad \ufffd model")
 
     def test_converted_output_stat_denied(self):
         self.run_tool.return_value = Mock(returncode=0)
