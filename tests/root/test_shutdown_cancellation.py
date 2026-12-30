@@ -39,7 +39,44 @@ class TestShutdownCancellation(IsolatedAsyncioTestCase):
     async def test_repeat_cancellation_waits_for_exit_stack(self):
         await self.check_shutdown(cancel_again=True)
 
-    async def check_shutdown(self, *, cancel_again):
+    async def test_eager_shutdown_finishes_teardown(self):
+        loop = asyncio.get_running_loop()
+        previous = loop.get_task_factory()
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            await self.check_shutdown(cancel_again=False)
+        finally:
+            loop.set_task_factory(previous)
+
+    async def test_audit_close_failure_preserves_cancellation(self):
+        await self.check_shutdown(cancel_again=False, close_error=OSError("close failed"))
+
+    async def test_normal_shutdown_finishes_teardown(self):
+        audit = SimpleNamespace(flush=AsyncMock(), close=AsyncMock())
+        external = SimpleNamespace(close=AsyncMock())
+        confidence = SimpleNamespace(persist_state=AsyncMock())
+        budget = SimpleNamespace(force_persist=AsyncMock())
+        stack = AsyncExitStack()
+        lock = asyncio.Lock()
+        await stack.enter_async_context(lock)
+        result = await shutdown_composition_root(
+            {
+                "reporting": SimpleNamespace(audit_logger=audit),
+                "external_interfaces": external,
+                "confidence_engine": confidence,
+                "budget_manager": budget,
+            },
+            stack,
+        )
+        self.assertEqual(result.component_errors, {})
+        self.assertFalse(lock.locked())
+        audit.flush.assert_awaited_once_with()
+        audit.close.assert_awaited_once_with()
+        external.close.assert_awaited_once_with()
+        confidence.persist_state.assert_awaited_once_with()
+        budget.force_persist.assert_awaited_once_with()
+
+    async def check_shutdown(self, *, cancel_again, close_error=None):
         started = asyncio.Event()
         closing = asyncio.Event()
         release = asyncio.Event()
@@ -61,7 +98,7 @@ class TestShutdownCancellation(IsolatedAsyncioTestCase):
                 original = exc
                 raise
 
-        audit = SimpleNamespace(flush=flush, close=AsyncMock())
+        audit = SimpleNamespace(flush=flush, close=AsyncMock(side_effect=close_error))
         external = SimpleNamespace(close=AsyncMock())
         confidence = SimpleNamespace(persist_state=AsyncMock())
         budget = SimpleNamespace(force_persist=AsyncMock())

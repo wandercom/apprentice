@@ -567,25 +567,24 @@ async def shutdown_composition_root(
     components_ok = []
     cancellation = None
 
-    async def invoke(action):
-        return await action()
-
-    async def cleanup(target, method):
+    async def cleanup(target, method, *, required=False):
         action = getattr(target, method, None)
-        if callable(action):
-            return await run_action(action)
-
-    async def run_action(action):
-        nonlocal cancellation
+        if not required and not callable(action):
+            return
         if cancellation is None:
             return await action()
-        # Protect remaining work from repeated cancellation in the original context.
-        task = asyncio.create_task(invoke(action), context=asyncio.current_task().get_context())
+
+        async def invoke():
+            return await action()
+
+        # ContextVar resets require the caller's context. Even with an eager
+        # factory, wait until the caller yields before entering it again.
+        task = asyncio.Task(invoke(), context=asyncio.current_task().get_context(), eager_start=False)
         while not task.done():
             try:
                 await asyncio.shield(task)
-            except asyncio.CancelledError as exc:
-                cancellation = cancellation or exc
+            except asyncio.CancelledError:
+                continue  # Preserve the first cancellation until cleanup completes.
         return task.result()
 
     actions = {
@@ -595,9 +594,13 @@ async def shutdown_composition_root(
         "budget_manager": "force_persist",
     }
     logger.info("Shutdown started")
-    for cid in reversed(_COMPONENT_IDS):
-        comp = components.get(cid)
+    for cid in (*reversed(_COMPONENT_IDS), "exit_stack"):
         try:
+            if cid == "exit_stack":
+                if hasattr(exit_stack, "aclose"):
+                    await cleanup(exit_stack, "aclose", required=True)
+                continue
+            comp = components.get(cid)
             if cid == "reporting":
                 audit = getattr(comp, "audit_logger", None)
                 try:
@@ -605,9 +608,9 @@ async def shutdown_composition_root(
                 except asyncio.CancelledError as exc:
                     cancellation = cancellation or exc
                     logger.warning("Audit flush cancelled; audit persistence unconfirmed")
-                    await cleanup(audit, "close")
-                    continue
                 await cleanup(audit, "close")
+                if cancellation is not None:
+                    continue
             elif cid in actions:
                 await cleanup(comp, actions[cid])
             components_ok.append(cid)
@@ -618,16 +621,6 @@ async def shutdown_composition_root(
         except Exception as e:
             component_errors[cid] = str(e)
             logger.error(f"Component {cid} shutdown failed: {e}")
-
-    # Close exit stack
-    try:
-        if hasattr(exit_stack, "aclose"):
-            await run_action(exit_stack.aclose)
-    except asyncio.CancelledError as exc:
-        cancellation = cancellation or exc
-    except Exception as e:
-        component_errors["exit_stack"] = str(e)
-        logger.error(f"Exit stack close failed: {e}")
 
     if cancellation is not None:
         raise cancellation
