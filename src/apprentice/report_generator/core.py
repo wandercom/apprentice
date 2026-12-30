@@ -186,6 +186,9 @@ class WebhookDelivery:
 
     async def _post(self, url, data, timeout, deadline):
         async def post():
+            # Scheduling delays can consume the entire budget before dispatch.
+            if anyio.current_time() >= deadline:
+                raise TimeoutError
             # Check completion here, before unrelated callbacks can delay the waiter.
             try:
                 response = await self.client.post(url, json=data, timeout=timeout)

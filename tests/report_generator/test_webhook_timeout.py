@@ -38,9 +38,7 @@ async def deliver(handler, *, task_count=0, timeout_seconds=2):
             budget_utilization_pct=0.0,
         ),
         correlation_histories=[
-            CorrelationHistory(
-                task_type=task, windows_requested=1, windows_available=0, windows=[]
-            )
+            CorrelationHistory(task_type=task, windows_requested=1, windows_available=0, windows=[])
             for task in tasks
         ],
         alerts=[],
@@ -156,20 +154,24 @@ async def test_dns_failure_with_timeout_in_hostname():
 
 
 @pytest.mark.asyncio
-async def test_late_no_content_times_out_without_retry():
+@pytest.mark.parametrize("queued_delay", [False, True])
+async def test_late_no_content_times_out_without_retry(queued_delay):
     attempts = 0
 
     async def handler(request):
         nonlocal attempts
         attempts += 1
-        await asyncio.sleep(1.25)
+        if not queued_delay:
+            await asyncio.sleep(1.25)
         return httpx.Response(204)
 
+    if queued_delay:
+        asyncio.get_running_loop().call_soon(time.sleep, 1.1)
     result = await deliver(handler, task_count=1, timeout_seconds=1)
     assert result.status == DeliveryStatus.timeout
     assert result.http_status_code == 0
     assert result.error_message == "Request timeout: Exceeded the 1s limit"
-    assert attempts == 1
+    assert attempts == (0 if queued_delay else 1)
 
 
 @pytest.mark.asyncio
