@@ -74,6 +74,7 @@ def check_summary(summary, tasks):
         if line.lstrip().startswith(("Task: ", "Trend: "))
     ]
     assert len(fields) == 2 * len(tasks), fields
+    assert len(set(fields[::2])) == len({t.task_type for t in tasks}), fields
     for i, t in enumerate(tasks):
         label, trend = fields[2 * i:2 * i + 2]
         # Allow plain single-line names and quoted or unquoted JSON escapes.
@@ -101,6 +102,15 @@ def test_literal_escape_and_line_break_are_distinct():
     assert plain != broken
     check_summary(plain, literal)
     check_summary(broken, multiline)
+
+
+def test_escape_spellings_have_distinct_labels_in_one_summary():
+    tasks = [
+        task("ridge\nbay", TrendDirection.improving),
+        task(r"ridge\nbay", TrendDirection.declining),
+        task(r'"ridge\nbay"', TrendDirection.stable),
+    ]
+    check_summary(render(make_report(tasks)), tasks)
 
 
 def test_one_task_cannot_impersonate_two():
