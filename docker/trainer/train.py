@@ -286,7 +286,7 @@ def main(*, exit_on_error: bool = False) -> None:
         )
 
         print(f"[trainer] Done. Artifacts at gs://{gcs_bucket}/{gcs_prefix}/{run_id}/")
-        print(f"[trainer] Total duration: {train_duration:.0f}s")
+        print(f"[trainer] Total duration: {time.monotonic() - train_start:.0f}s")
 
     finally:
         _cleanup_work_dir(work_dir)

@@ -50,14 +50,8 @@ class RetryTests(unittest.TestCase):
 
 
 class TrainerTests(unittest.TestCase):
-    def start_patch(self, patcher):
-        self.addCleanup(patcher.stop)
-        return patcher.start()
-
     def setUp(self):
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
+        root = Path(self.enterContext(TemporaryDirectory()))
         self.work = root / "training"
         self.work.mkdir()
         (self.work / "stale").touch()
@@ -68,11 +62,11 @@ class TrainerTests(unittest.TestCase):
             "BASE_MODEL": "tiny", "QUANTIZATION_TYPE": "Q8_0", "LLAMA_CPP_PATH": str(self.quantize)}
         paths = {"/tmp/training": self.work, str(self.quantize): self.quantize,
                  "/opt/llama.cpp/convert_hf_to_gguf.py": self.convert}
-        self.start_patch(patch.object(train, "Path", side_effect=paths.__getitem__))
-        self.start_patch(patch.object(train, "os", SimpleNamespace(environ=self.env)))
-        self.clock = self.start_patch(patch.object(train, "time"))
-        self.clock.monotonic.side_effect = [100, 112]
-        self.run_tool = self.start_patch(patch.object(train, "subprocess", run=Mock(side_effect=self.convert_model))).run
+        self.enterContext(patch.object(train, "Path", side_effect=paths.__getitem__))
+        self.enterContext(patch.object(train, "os", SimpleNamespace(environ=self.env)))
+        clock = self.clock = self.enterContext(patch.object(train, "time", now=100))
+        clock.monotonic.side_effect = lambda: clock.now + sum(c.args[0] for c in clock.sleep.call_args_list)
+        self.run_tool = self.enterContext(patch.object(train.subprocess, "run", side_effect=self.convert_model))
         self.failed_tool, self.quantized = None, b"quantized model"
         self.data = ('{"messages":[{"role":"user","content":"red"}]}\n  \n'
                      '{"messages":[{"role":"user","content":"blue"}]}\n')
@@ -88,7 +82,7 @@ class TrainerTests(unittest.TestCase):
         self.model.get_peft_model.return_value.save_pretrained_merged.side_effect = self.save_merged
         self.trainer.return_value.train.return_value = SimpleNamespace(training_loss=0.25, global_step=7)
         cloud = SimpleNamespace(storage=SimpleNamespace(Client=self.client))
-        self.start_patch(patch.dict(sys.modules, {
+        self.enterContext(patch.dict(sys.modules, {
             "google": SimpleNamespace(cloud=cloud), "google.cloud": cloud,
             "unsloth": SimpleNamespace(FastLanguageModel=self.model),
             "datasets": SimpleNamespace(Dataset=self.dataset), "trl": SimpleNamespace(SFTTrainer=self.trainer),
@@ -116,6 +110,7 @@ class TrainerTests(unittest.TestCase):
             self.assertEqual(args[3], "Q8_0")
             output = Path(args[2])
             tool, content = "quantize", self.quantized
+            self.clock.now += 12
         if tool == self.failed_tool:
             stderr = "tool error" if kwargs.get("capture_output") else None
             return SimpleNamespace(returncode=self.failure_status, stderr=stderr)
@@ -126,9 +121,11 @@ class TrainerTests(unittest.TestCase):
     def save_model(self, filename):
         self.assertFalse((self.work / "model-f16.gguf").exists())
         self.assertFalse((self.work / "merged").exists())
+        self.clock.now += 30
         self.uploads["model"] = Path(filename).read_bytes()
 
     def save_metrics(self, filename):
+        self.clock.now += 30
         self.uploads["metrics"] = json.loads(Path(filename).read_text())
 
     def assert_no_uploads(self):
@@ -207,7 +204,6 @@ class TrainerTests(unittest.TestCase):
 
     def test_incomplete_quantization_then_retry(self):
         self.data = self.data.splitlines()[0]
-        self.clock.monotonic.side_effect = [100, 100, 100, 112]
         for self.quantized in (b"", None):
             with self.subTest(output=self.quantized), redirect_stdout(io.StringIO()) as stdout:
                 self.assert_exit(4, "model.gguf")
@@ -219,15 +215,19 @@ class TrainerTests(unittest.TestCase):
 
     def test_duration_survives_wall_clock_adjustments(self):
         for end in (1700, 5660):
-            with self.subTest(wall_end=end), redirect_stdout(io.StringIO()) as stdout:
+            with self.subTest(wall_end=end):
                 self.clock.time.side_effect = [2000, end]
-                self.clock.monotonic.side_effect = [10, 70]
-                train.main()
+                self.clock.monotonic.side_effect = [10, 70, 130]
+                self.assert_total_duration(120)
                 self.assertEqual(self.uploads.pop("metrics")["training_duration_seconds"], 60)
-                self.assertIn("[trainer] Total duration: 60s", stdout.getvalue().splitlines())
+
+    def assert_total_duration(self, seconds):
+        with redirect_stdout(io.StringIO()) as stdout:
+            train.main()
+        self.assertIn(f"[trainer] Total duration: {seconds}s", stdout.getvalue().splitlines())
 
     def test_success(self):
-        train.main()
+        self.assert_total_duration(72)
         self.client.return_value.bucket.assert_called_once_with("test-bucket")
         self.download.assert_called_once_with(str(self.work / "data.jsonl"))
         examples = [json.loads(line) for line in self.data.splitlines() if line.strip()]
@@ -256,7 +256,7 @@ class TrainerTests(unittest.TestCase):
     def test_transient_storage_errors(self):
         for operation in (self.client, self.download, self.model_upload, self.metrics_upload):
             operation.side_effect = [OSError("transient"), DEFAULT]
-        train.main()
+        self.assert_total_duration(94)
         self.assertEqual(self.clock.sleep.call_args_list, [call(2), call(5), call(10), call(5)])
         self.assertEqual(self.uploads["model"], b"quantized model")
         self.assertEqual(self.uploads["metrics"]["additional_metrics"]["num_examples"], 2)
