@@ -212,6 +212,12 @@ class TrainerTests(unittest.TestCase):
         self.clock.sleep.assert_not_called()
         self.assertFalse(self.work.exists())
 
+    def test_metrics_count_single_record_without_trailing_newline(self):
+        self.data = '{"messages":[{"role":"user","content":"green"}]}'
+        train.main()
+        self.assertEqual(self.uploads["metrics"]["additional_metrics"]["num_examples"], 1)
+        self.assertFalse(self.work.exists())
+
     def test_transient_storage_errors(self):
         for operation in (self.client, self.download, self.model_upload, self.metrics_upload):
             operation.side_effect = [OSError("transient"), DEFAULT]
