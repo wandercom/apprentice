@@ -120,12 +120,40 @@ class TestTrayCategoryOrders(TestCase):
     def test_overlapping_categories_after_reopen(self):
         self.replay_changed_outcome("bed.1")
 
-    def test_seeded_orders(self):
+    def replay_seed(self, seed):
         categories = ("bed.1", "bed1", "bed-1")
-        for seed in range(10):
-            with self.subTest(seed=seed):
-                rng = Random(seed)
-                actions = rng.choices(("write", "read", "restore", "reopen"), weights=(5, 2, 1, 2), k=50)
-                self.replay(categories, [
-                    (action, rng.choice(categories), rng.choice((True, False))) for action in actions
-                ])
+        rng = Random(seed)
+        actions = rng.choices(("write", "read", "restore", "reopen"), weights=(5, 2, 1, 2), k=50)
+        self.replay(categories, [
+            (action, rng.choice(categories), rng.choice((True, False))) for action in actions
+        ])
+
+    def test_seeded_orders_0(self):
+        self.replay_seed(0)
+
+    def test_seeded_orders_1(self):
+        self.replay_seed(1)
+
+    def test_seeded_orders_2(self):
+        self.replay_seed(2)
+
+    def test_seeded_orders_3(self):
+        self.replay_seed(3)
+
+    def test_seeded_orders_4(self):
+        self.replay_seed(4)
+
+    def test_seeded_orders_5(self):
+        self.replay_seed(5)
+
+    def test_seeded_orders_6(self):
+        self.replay_seed(6)
+
+    def test_seeded_orders_7(self):
+        self.replay_seed(7)
+
+    def test_seeded_orders_8(self):
+        self.replay_seed(8)
+
+    def test_seeded_orders_9(self):
+        self.replay_seed(9)
