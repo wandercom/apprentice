@@ -64,6 +64,12 @@ runpy.run_path(sys.argv[1], run_name="__main__")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Skills: 503", result.stdout + result.stderr)
 
+    def test_both_operations_fail(self):
+        result = self.run_client(400, 502)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Feedback: 400", result.stdout)
+        self.assertIn("Skills: 502", result.stdout)
+
     def test_success(self):
         result = self.run_client(200, 200)
         self.assertEqual(result.returncode, 0, result.stderr)

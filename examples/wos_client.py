@@ -1,6 +1,9 @@
 """Example WOS client showing the event -> recommend -> feedback loop."""
 
+from __future__ import annotations
+
 import asyncio
+
 import httpx
 
 
@@ -21,7 +24,7 @@ def report_response(operation: str, response: httpx.Response) -> bool:
     return True
 
 
-async def main() -> int:
+async def main() -> int | None:
     async with httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS) as client:
         # 1. Emit an event (fire-and-forget)
         event_resp = await client.post("/v1/events", json={
@@ -51,7 +54,7 @@ async def main() -> int:
         })
         if not 200 <= rec_resp.status_code < 300:
             print(f"Recommendation failed: {rec_resp.status_code}")
-            return
+            return None
 
         recommendation = rec_resp.json()
         print(f"Recommendation: {rec_resp.status_code} {recommendation}")
