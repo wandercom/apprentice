@@ -5,9 +5,11 @@ import asyncio
 import json
 import time
 import uuid
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import anyio
 import httpcore
 import httpx
 
@@ -180,6 +182,66 @@ class WebhookDelivery:
 
     def __init__(self, client: Any):
         self.client = client
+        self._pending = set()
+
+    async def _post(self, url, data, timeout, deadline):
+        async def post():
+            return await self.client.post(url, json=data, timeout=timeout)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        # A transport may suppress cancellation. Stop waiting independently
+        # and keep ownership of the POST until its cleanup finishes.
+        if loop is not None:
+            task = loop.create_task(post())
+            self._pending.add(task)
+
+            def finished(done):
+                self._pending.discard(done)
+                if not done.cancelled():
+                    done.exception()  # Observe errors even after the caller leaves.
+
+            task.add_done_callback(finished)
+            try:
+                completed, _ = await asyncio.wait({task}, timeout=deadline - anyio.current_time())
+                if not completed:
+                    raise TimeoutError
+                return task.result()
+            finally:
+                if not task.done():
+                    task.cancel()
+
+        import trio
+
+        ready = trio.Event()
+        scope = trio.CancelScope()
+        response = error = None
+
+        async def run_post():
+            nonlocal response, error
+            try:
+                with scope:
+                    await trio.lowlevel.checkpoint_if_cancelled()
+                    response = await post()
+            except Exception as exc:
+                error = exc
+            finally:
+                ready.set()
+
+        trio.lowlevel.spawn_system_task(run_post, context=copy_context())
+        try:
+            with trio.move_on_at(deadline) as wait:
+                await ready.wait()
+            if wait.cancelled_caught:
+                raise TimeoutError
+            if error is not None:
+                raise error
+            return response
+        finally:
+            scope.cancel()
 
     async def deliver_webhook(
         self, report: SystemReport, webhook_url: str, timeout_seconds: int
@@ -188,95 +250,40 @@ class WebhookDelivery:
         start_ns = time.monotonic_ns()
         attempt_timestamp = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
-        try:
-            # Serialize report to JSON
-            try:
-                json_data = report.model_dump()
-            except Exception as e:
-                duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
-                return DeliveryResult(
-                    status=DeliveryStatus.failure,
-                    http_status_code=0,
-                    url=webhook_url,
-                    attempt_timestamp=attempt_timestamp,
-                    error_message=f"Serialization failure: {e}",
-                    duration_ms=duration_ms,
-                )
-
-            # Attempt HTTP POST
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + timeout_seconds
-            timeout = asyncio.timeout_at(deadline)
-            try:
-                async with timeout:
-                    response = await self.client.post(
-                        webhook_url,
-                        json=json_data,
-                        timeout=timeout_seconds,
-                    )
-                # A transport can suppress cancellation or block the event loop.
-                if timeout.expired() or loop.time() >= deadline:
-                    raise TimeoutError
-
-                duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
-
-                # Check response status
-                if 200 <= response.status_code <= 299:
-                    return DeliveryResult(
-                        status=DeliveryStatus.success,
-                        http_status_code=response.status_code,
-                        url=webhook_url,
-                        attempt_timestamp=attempt_timestamp,
-                        error_message=None,
-                        duration_ms=duration_ms,
-                    )
-                else:
-                    return DeliveryResult(
-                        status=DeliveryStatus.failure,
-                        http_status_code=response.status_code,
-                        url=webhook_url,
-                        attempt_timestamp=attempt_timestamp,
-                        error_message=f"Webhook returned non-2xx status code: {response.status_code}",
-                        duration_ms=duration_ms,
-                    )
-
-            except Exception as e:
-                duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
-
-                # Cancellation cleanup can replace CancelledError with a transport error.
-                expired = timeout.expired() or loop.time() >= deadline
-                if expired or isinstance(
-                    e, (httpx.TimeoutException, httpcore.ReadTimeout, httpcore.WriteTimeout, TimeoutError)
-                ):
-                    detail = "" if expired else str(e).strip()
-                    detail = detail or f"Exceeded the {timeout_seconds}s limit"
-                    return DeliveryResult(
-                        status=DeliveryStatus.timeout,
-                        http_status_code=0,
-                        url=webhook_url,
-                        attempt_timestamp=attempt_timestamp,
-                        error_message=f"Request timeout: {detail}",
-                        duration_ms=duration_ms,
-                    )
-
-                # All other errors are failures
-                return DeliveryResult(
-                    status=DeliveryStatus.failure,
-                    http_status_code=0,
-                    url=webhook_url,
-                    attempt_timestamp=attempt_timestamp,
-                    error_message=str(e),
-                    duration_ms=duration_ms,
-                )
-
-        except Exception as e:
-            # Catch-all for any unexpected errors
-            duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
+        def result(status, code=0, message=None):
             return DeliveryResult(
-                status=DeliveryStatus.failure,
-                http_status_code=0,
+                status=status,
+                http_status_code=code,
                 url=webhook_url,
                 attempt_timestamp=attempt_timestamp,
-                error_message=f"Unexpected error: {e}",
-                duration_ms=duration_ms,
+                error_message=message,
+                duration_ms=(time.monotonic_ns() - start_ns) // 1_000_000,
             )
+
+        try:
+            try:
+                json_data = report.model_dump()
+            except Exception as exc:
+                return result(DeliveryStatus.failure, message=f"Serialization failure: {exc}")
+
+            deadline = anyio.current_time() + timeout_seconds
+            try:
+                response = await self._post(webhook_url, json_data, timeout_seconds, deadline)
+                # A blocked event loop can deliver a response before the overdue timer runs.
+                if anyio.current_time() >= deadline:
+                    raise TimeoutError
+                code = response.status_code
+                if 200 <= code <= 299:
+                    return result(DeliveryStatus.success, code)
+                return result(DeliveryStatus.failure, code, f"Webhook returned non-2xx status code: {code}")
+            except Exception as exc:
+                expired = anyio.current_time() >= deadline
+                if expired or isinstance(
+                    exc, (httpx.TimeoutException, httpcore.ReadTimeout, httpcore.WriteTimeout, TimeoutError)
+                ):
+                    detail = "" if expired else str(exc).strip()
+                    detail = detail or f"Exceeded the {timeout_seconds}s limit"
+                    return result(DeliveryStatus.timeout, message=f"Request timeout: {detail}")
+                return result(DeliveryStatus.failure, message=str(exc))
+        except Exception as exc:
+            return result(DeliveryStatus.failure, message=f"Unexpected error: {exc}")

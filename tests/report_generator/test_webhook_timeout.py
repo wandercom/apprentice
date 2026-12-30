@@ -1,4 +1,6 @@
 import asyncio
+import time
+from importlib.util import find_spec
 
 import httpcore
 import httpx
@@ -170,3 +172,77 @@ async def test_no_content_is_success(task_count, timeout_seconds):
     assert result.status == DeliveryStatus.success
     assert result.http_status_code == 204
     assert result.error_message is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_error", [False, True])
+async def test_post_finishes_before_overdue_timer_runs(read_error):
+    async def handler(request):
+        # Deliberately prevent the timer callback from running during the POST.
+        time.sleep(1.05)
+        if read_error:
+            raise httpx.ReadError("late read", request=request)
+        return httpx.Response(204)
+
+    result = await deliver(handler, task_count=1, timeout_seconds=1)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+
+
+@pytest.mark.asyncio
+async def test_deadline_does_not_wait_for_transport_cleanup():
+    release = asyncio.Event()
+    cancelled = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def handler(request):
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+        finally:
+            finished.set()
+        raise httpx.ReadError("late cleanup error", request=request)
+
+    delivery = asyncio.create_task(deliver(handler, task_count=1, timeout_seconds=1))
+    try:
+        async with asyncio.timeout(3):
+            await cancelled.wait()
+            result = await asyncio.shield(delivery)
+        assert not finished.is_set()
+        assert result.status == DeliveryStatus.timeout
+        assert result.http_status_code == 0
+        assert result.error_message == "Request timeout: Exceeded the 1s limit"
+    finally:
+        release.set()
+        await delivery
+        await asyncio.wait_for(finished.wait(), timeout=1)
+
+
+# Exercise every installed HTTPX async backend without requiring optional Trio.
+@pytest.mark.parametrize("backend", ["asyncio"] + (["trio"] if find_spec("trio") else []))
+def test_delivery_on_httpx_backends(backend):
+    import anyio
+
+    async def check():
+        attempts = 0
+
+        async def handler(request):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                await anyio.sleep(1.25)
+            return httpx.Response(204)
+
+        immediate = await deliver(handler, task_count=1, timeout_seconds=1)
+        assert immediate.status == DeliveryStatus.success
+        assert immediate.http_status_code == 204
+        late = await deliver(handler, task_count=1, timeout_seconds=1)
+        assert late.status == DeliveryStatus.timeout
+        assert late.http_status_code == 0
+        assert late.error_message == "Request timeout: Exceeded the 1s limit"
+        assert attempts == 2
+
+    anyio.run(check, backend=backend)
