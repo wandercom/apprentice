@@ -147,4 +147,4 @@ class SkillInfo(BaseModel):
     """Information about a configured skill."""
     name: str
     phase: str
-    confidence: Optional[float] = None
+    confidence: Optional[float] = Field(default=None, allow_inf_nan=False)
