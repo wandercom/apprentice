@@ -5,7 +5,7 @@ import io
 import json
 import sys
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -61,30 +61,22 @@ class TrainerTests(unittest.TestCase):
         self.work = root / "training"
         self.work.mkdir()
         (self.work / "stale").touch()
-        self.convert = root / "convert.py"
-        self.quantize = root / "quantize"
-        self.convert.touch()
-        self.quantize.touch()
+        self.convert, self.quantize = root / "convert.py", root / "quantize"
+        for tool in (self.convert, self.quantize):
+            tool.touch()
         self.env = {
-            "GCS_BUCKET": "test-bucket",
-            "GCS_PREFIX": "runs",
-            "RUN_ID": "sample",
-            "BASE_MODEL": "tiny",
-            "QUANTIZATION_TYPE": "Q8_0",
-            "LLAMA_CPP_PATH": str(self.quantize),
+            "GCS_BUCKET": "test-bucket", "GCS_PREFIX": "runs", "RUN_ID": "r1",
+            "BASE_MODEL": "tiny", "QUANTIZATION_TYPE": "Q8_0", "LLAMA_CPP_PATH": str(self.quantize),
         }
-        paths = {
-            "/tmp/training": self.work,
-            "/opt/llama.cpp/convert_hf_to_gguf.py": self.convert,
-            str(self.quantize): self.quantize,
-        }
+        paths = {"/tmp/training": self.work, str(self.quantize): self.quantize,
+                 "/opt/llama.cpp/convert_hf_to_gguf.py": self.convert}
         self.start_patch(patch.object(train, "Path", side_effect=paths.__getitem__))
         self.start_patch(patch.object(train, "os", SimpleNamespace(environ=self.env)))
         self.clock = self.start_patch(patch.object(train, "time"))
         self.clock.time.side_effect = [100, 112]
         self.run_tool = self.start_patch(patch.object(train, "subprocess")).run
         self.run_tool.side_effect = self.convert_model
-        self.failed_tool = None
+        self.failed_tool, self.quantized = None, b"quantized model"
 
         self.data = (
             '{"messages":[{"role":"user","content":"red"}]}\n  \n'
@@ -96,9 +88,9 @@ class TrainerTests(unittest.TestCase):
         self.model_upload = Mock(wraps=self.save_model)
         self.metrics_upload = Mock(wraps=self.save_metrics)
         self.client.return_value.bucket.return_value.blob.side_effect = {
-            "runs/sample/data.jsonl": SimpleNamespace(download_to_filename=self.download),
-            "runs/sample/model.gguf": SimpleNamespace(upload_from_filename=self.model_upload),
-            "runs/sample/metrics.json": SimpleNamespace(upload_from_filename=self.metrics_upload),
+            "runs/r1/data.jsonl": SimpleNamespace(download_to_filename=self.download),
+            "runs/r1/model.gguf": SimpleNamespace(upload_from_filename=self.model_upload),
+            "runs/r1/metrics.json": SimpleNamespace(upload_from_filename=self.metrics_upload),
         }.__getitem__
 
         self.model = Mock()
@@ -138,12 +130,13 @@ class TrainerTests(unittest.TestCase):
             self.assertEqual(Path(args[1]).read_bytes(), b"intermediate")
             self.assertEqual(args[3], "Q8_0")
             output = Path(args[2])
-            content = b"quantized model"
+            content = self.quantized
             tool = "quantize"
         if tool == self.failed_tool:
             stderr = "tool error" if kwargs.get("capture_output") else None
             return SimpleNamespace(returncode=self.failure_status, stderr=stderr)
-        output.write_bytes(content)
+        if content is not None:
+            output.write_bytes(content)
         return SimpleNamespace(returncode=0)
 
     def save_model(self, filename):
@@ -213,6 +206,18 @@ class TrainerTests(unittest.TestCase):
 
     def test_quantization_status_one(self):
         self.check_tool_failure("quantize", 1, 2)
+
+    def test_incomplete_quantization_then_retry(self):
+        self.data = self.data.splitlines()[0]
+        self.clock.time.side_effect = [100, 100, 100, 112]
+        for self.quantized in (b"", None):
+            with self.subTest(output=self.quantized), redirect_stdout(io.StringIO()) as stdout:
+                self.assert_exit(4, "model.gguf")
+                self.assertNotIn("Done", stdout.getvalue())
+        self.quantized = b"model"
+        train.main()
+        self.assertEqual(self.uploads["model"], b"model")
+        self.assertEqual(self.uploads["metrics"]["additional_metrics"]["gguf_size_bytes"], 5)
 
     def test_success(self):
         train.main()
