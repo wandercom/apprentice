@@ -239,13 +239,11 @@ class JsonLinesAuditLogger:
         # Resolve log level from config
         log_level = getattr(logging, config.log_level.upper(), logging.INFO)
 
-        # Set up the dedicated logger
-        self._logger = logging.getLogger('apprentice.audit')
-        self._logger.setLevel(log_level)
-        self._logger.propagate = False  # Isolate from root logger
-
-        # Remove any existing handlers to avoid duplicates
-        self._logger.handlers.clear()
+        # Keep the audit namespace isolated, but own the handlers per batch.
+        audit_logger = logging.getLogger('apprentice.audit')
+        audit_logger.propagate = False
+        self._logger = logging.Logger(audit_logger.name, level=log_level)
+        self._logger.propagate = False
 
         # Create RotatingFileHandler with config-driven rotation
         max_bytes = config.max_file_size_mb * 1024 * 1024
