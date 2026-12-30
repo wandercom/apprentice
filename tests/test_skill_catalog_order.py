@@ -3,11 +3,29 @@
 import random
 import subprocess
 import sys
+import unittest
 
 import pytest
 import yaml
 
-from apprentice.skill_package import SkillPackage, compose_skill_packages
+from apprentice.skill_package import SkillPackage, compose_skill_packages, merge_package_data
+
+
+class TestEventOverlay(unittest.TestCase):
+    def test_conflicting_overrides_preserve_base(self):
+        crease = {"event_type": "mark", "skill": "fold", "action": "crease"}
+        pleat = dict(crease, action="pleat")
+        base = {"event_mappings": [crease.copy()]}
+        with self.assertRaisesRegex(ValueError, "duplicate event mapping 'mark'"):
+            merge_package_data(base, {"event_mappings": [pleat, crease]})
+        self.assertEqual(base["event_mappings"], [crease])
+
+    def test_single_override_and_distinct_event(self):
+        base = {"event_mappings": [{"event_type": "mark", "skill": "fold", "action": "crease"}]}
+        ridge = {"event_type": "ridge", "skill": "fold", "action": "crease"}
+        overlay = {"event_mappings": [{"event_type": "mark", "action": "pleat"}, ridge]}
+        merged = merge_package_data(base, overlay)
+        self.assertEqual(merged["event_mappings"], [dict(ridge, event_type="mark", action="pleat"), ridge])
 
 
 def package(name, *mappings):

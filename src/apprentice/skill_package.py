@@ -586,7 +586,12 @@ def _merge_named_list(
         for i, item in enumerate(result)
         if isinstance(item, dict) and item.get(key) is not None
     }
+    seen_events: set[str] = set()
     for item in overlay:
+        if key == "event_type" and isinstance(item, dict) and isinstance(event := item.get(key), str):
+            if event in seen_events:
+                raise ValueError(f"duplicate event mapping '{event}' in skill package overlay")
+            seen_events.add(event)
         if not isinstance(item, dict) or item.get(key) not in index:
             result.append(item)
             continue
