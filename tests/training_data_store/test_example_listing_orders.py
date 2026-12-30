@@ -1,0 +1,147 @@
+"""Compare acknowledged writes, independently decoded JSONL and public store views."""
+
+from collections import Counter
+from random import Random
+
+import pytest
+from pydantic import ValidationError
+
+from apprentice.cli import cli
+from apprentice.training_data_store import TrainingDataStore, TrainingDataStoreConfig, TrainingExample
+
+
+def _open_store(root):
+    store = TrainingDataStore()
+    store.initialize(TrainingDataStoreConfig(base_dir=str(root), holdout_percentage=0.5))
+    return store
+
+
+def _read_records(path):
+    records = Counter()
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                record = TrainingExample.model_validate_json(line)
+            except ValidationError:
+                continue
+            records[record.model_dump_json()] += 1
+    return records
+
+
+def _differences(root, store, acknowledged):
+    listed = store.get_task_types()
+    populated = []
+    differences = []
+    for task, expected in acknowledged.items():
+        records = _read_records(root / f"{task}.jsonl")
+        if records:
+            populated.append(task)
+        training = list(store.iter_training_examples(task))
+        validation = list(store.iter_validation_examples(task))
+        exported = Counter(row.model_dump_json() for row in training + validation)
+        count = store.get_example_count(task)
+        if records != expected:
+            differences.append(f"{task}: missing writes {expected - records}, extra rows {records - expected}")
+        if exported != records:
+            differences.append(f"{task}: missing exports {records - exported}, extra exports {exported - records}")
+        actual = (count.total, count.training, count.validation)
+        wanted = (len(training) + len(validation), len(training), len(validation))
+        if actual != wanted:
+            differences.append(f"{task}: counts {actual} vs exports {wanted}")
+    if sorted(listed) != sorted(populated):
+        differences.append(f"listed {listed} vs populated {populated}")
+    return differences
+
+
+def _exercise(root, actions, seed=None):
+    store = _open_store(root)
+    acknowledged = {}
+    prefix = []
+    first_failure = None
+
+    for step, (action, task) in enumerate(actions):
+        prefix.append((action, task))
+        path = root / f"{task}.jsonl"
+        expected = acknowledged.setdefault(task, Counter())
+        try:
+            if action in ("append", "two_writers"):
+                # Initialize both before either writes. Reopening between writes
+                # would refresh the second writer's cached counts.
+                writers = [store]
+                if action == "two_writers":
+                    writers.append(_open_store(root))
+                for index, writer in enumerate(writers):
+                    example = TrainingExample(
+                        task_type=task,
+                        input=f"sample-{step}-{index}",
+                        output="synthetic",
+                        timestamp="2025-01-01T00:00:00Z",
+                    )
+                    key = example.model_dump_json()
+                    writer.add_example(example)
+                    expected[key] += 1
+            elif action == "partial":
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write('{"input":')
+            elif action == "invalid":
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write("{}\n")
+                store = _open_store(root)
+            elif action == "remove":
+                path.unlink(missing_ok=True)
+                expected.clear()
+                store = _open_store(root)
+            elif action == "reopen":
+                store = _open_store(root)
+            else:
+                raise ValueError(action)
+
+            differences = _differences(root, store, acknowledged)
+        except Exception as exc:
+            raise AssertionError(f"seed={seed}, action prefix={prefix}") from exc
+
+        # Finish the whole trace even when an early mismatch later repairs itself.
+        if differences and first_failure is None:
+            first_failure = f"seed={seed}, action prefix={prefix}: {differences}"
+
+    if first_failure:
+        pytest.fail(first_failure)
+
+
+def test_append_after_unfinished_line(tmp_path):
+    _exercise(tmp_path, [("partial", "alpha"), ("append", "alpha")])
+
+
+def test_reopen_after_removing_populated_file(tmp_path):
+    _exercise(tmp_path, [("append", "alpha"), ("remove", "alpha")])
+
+
+def test_independent_writers_share_one_task(tmp_path):
+    _exercise(tmp_path, [("two_writers", "alpha")])
+
+
+def test_reopen_with_only_empty_object(tmp_path):
+    _exercise(tmp_path, [("invalid", "alpha")])
+
+
+def _actions(seed):
+    rng = Random(seed)
+    for _ in range(50):
+        action = rng.choices(
+            ["append", "two_writers", "partial", "invalid", "remove", "reopen"],
+            weights=[45, 10, 10, 10, 10, 15],
+        )[0]
+        yield action, rng.choice(["alpha", "beta", "gamma"])
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_seeded_listing_orders(tmp_path, seed):
+    _exercise(tmp_path, _actions(seed), seed)
+
+
+def test_cli_failure_returns(tmp_path, monkeypatch):
+    # Keep main's process-wide signal and logging setup out of the test runner.
+    monkeypatch.setattr(cli.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(cli, "configure_logging", lambda verbose: None)
+    assert cli.main(["report", "--unknown-option"]) == 2
+    assert cli.main(["--config", str(tmp_path / "missing.yaml"), "report"]) == 1
