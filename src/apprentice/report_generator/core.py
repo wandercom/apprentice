@@ -235,7 +235,9 @@ class WebhookDelivery:
             except Exception as e:
                 duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
 
-                if isinstance(e, (httpx.TimeoutException, httpcore.ReadTimeout, TimeoutError)):
+                if isinstance(
+                    e, (httpx.TimeoutException, httpcore.ReadTimeout, httpcore.WriteTimeout, TimeoutError)
+                ):
                     detail = str(e).strip() or f"Exceeded the {timeout_seconds}s limit"
                     return DeliveryResult(
                         status=DeliveryStatus.timeout,

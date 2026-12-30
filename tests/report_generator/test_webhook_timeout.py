@@ -3,30 +3,71 @@ import httpx
 import pytest
 
 from apprentice.report_generator.core import WebhookDelivery
-from apprentice.report_generator.models import CostBreakdown, DeliveryStatus, SystemReport
+from apprentice.report_generator.models import (
+    CorrelationHistory,
+    CostBreakdown,
+    DeliveryStatus,
+    SystemReport,
+    TaskConfidenceReport,
+    TrendDirection,
+)
 
 
-async def deliver(handler):
+async def deliver(handler, *, task_count=0, timeout_seconds=2):
+    tasks = [f"task-{i}" for i in range(task_count)]
     report = SystemReport(
         report_id="fc139501-d173-4921-8974-91a39eda6a5b",
         generated_at="2026-01-01T00:00:00Z",
-        task_confidence_reports=[],
+        task_confidence_reports=[
+            TaskConfidenceReport(
+                task_type=task, phase="shadow", confidence_score=0.5,
+                trend=TrendDirection.stable, sampling_frequency=1.0,
+            )
+            for task in tasks
+        ],
         cost_breakdown=CostBreakdown(
             total_remote_spend="0.00",
             estimated_local_savings="0.00",
-            cost_per_task={},
+            cost_per_task=dict.fromkeys(tasks, "0.00"),
             budget_limit="10.00",
             budget_remaining="10.00",
             budget_utilization_pct=0.0,
         ),
-        correlation_histories=[],
+        correlation_histories=[
+            CorrelationHistory(
+                task_type=task, windows_requested=1, windows_available=0, windows=[]
+            )
+            for task in tasks
+        ],
         alerts=[],
-        task_types_count=0,
+        task_types_count=task_count,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         return await WebhookDelivery(client).deliver_webhook(
-            report, "https://timeout.invalid/report", timeout_seconds=2
+            report, "https://timeout.invalid/report", timeout_seconds=timeout_seconds
         )
+
+
+@pytest.mark.asyncio
+async def test_large_report_write_timeout_without_message():
+    async def handler(request):
+        raise httpcore.WriteTimeout()
+
+    result = await deliver(handler, task_count=10_000, timeout_seconds=1)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+
+
+@pytest.mark.asyncio
+async def test_httpcore_write_timeout_preserves_detail():
+    async def handler(request):
+        raise httpcore.WriteTimeout("write stalled")
+
+    result = await deliver(handler)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: write stalled"
 
 
 @pytest.mark.asyncio
