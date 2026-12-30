@@ -169,18 +169,21 @@ class RouterSamplingAdapter:
 class RouterLocalAdapter:
     """Adapts OllamaClient to the Router's LocalModelBackend protocol."""
 
-    def __init__(self, ollama: Any, model_name: str, *, follow_active: bool = False):
+    def __init__(self, ollama: Any, model_name: str, *, task_models: dict[str, str] | None = None):
         self._ollama = ollama
         self._model_name = model_name
-        self._follow_active = follow_active
+        self._task_models = task_models
 
     async def call(self, request: Any) -> Any:
         from apprentice.local_model_server import InferenceRequest, InferenceSuccess
         from apprentice.router import ModelResponse
 
         model_id = self._model_name
-        if self._follow_active:
-            model_id = await self._ollama.get_active_model() or model_id
+        if self._task_models is not None:
+            model_id = self._task_models.get(request.task_type, model_id)
+            if not model_id:
+                # An empty ID would implicitly use the client's global active model.
+                raise RuntimeError("No local model configured for this task")
         infer_req = InferenceRequest(
             prompt=request.prompt,
             model_id=model_id,
@@ -585,12 +588,28 @@ async def build_from_config(config_path: str) -> Any:
     )
     sampling_adapter = RouterSamplingAdapter(sampling_scheduler, confidence_adapter, budget_adapter)
     enabled = cfg.finetuning.enable_validation_and_promotion
+    # Only confirmed promotions are visible to the router for their task.
+    from apprentice.model_validator import ModelValidator, ValidationConfig
+    from apprentice.task_validation import TaskValidator, ValidationAudit
+
+    validator_type = TaskValidator if enabled else ModelValidator
+    model_validator = validator_type(
+        config=ValidationConfig(),
+        evaluators=evaluator_registry if enabled else list(evaluator_registry.values()),
+        training_data_store=tds,
+        model_server=ollama_client,
+        audit_logger=ValidationAudit(audit_logger) if enabled else audit_logger,
+    )
+
     router = RequestRouter(
         config=RouterConfig(),
         budget_manager=budget_adapter,
         confidence_engine=confidence_adapter,
         sampling_scheduler=sampling_adapter,
-        local_model_backend=RouterLocalAdapter(ollama_client, cfg.local_model.model_name, follow_active=enabled),
+        local_model_backend=RouterLocalAdapter(
+            ollama_client, cfg.local_model.model_name,
+            task_models=model_validator.task_models if enabled else None,
+        ),
         remote_model_backend=RouterRemoteAdapter(remote_client, require_pii_guard=True),
         training_data_collector=RouterTrainingAdapter(tds),
         audit_logger=RouterAuditAdapter(audit_logger),
@@ -637,19 +656,6 @@ async def build_from_config(config_path: str) -> Any:
         training_data_store=tds,
         router=router,
         audit_log=audit_logger,
-    )
-
-    # (14) Model Validator
-    from apprentice.model_validator import ModelValidator, ValidationConfig
-    from apprentice.task_validation import TaskValidator, ValidationAudit
-
-    validator_type = TaskValidator if enabled else ModelValidator
-    model_validator = validator_type(
-        config=ValidationConfig(),
-        evaluators=evaluator_registry if enabled else list(evaluator_registry.values()),
-        training_data_store=tds,
-        model_server=ollama_client,
-        audit_logger=ValidationAudit(audit_logger) if enabled else audit_logger,
     )
 
     # Attach extra components for serve daemon access

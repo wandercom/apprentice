@@ -93,15 +93,31 @@ def test_incomplete_inference_rejects(setup, tmp_path, candidate):
 def test_routing_follows_successful_promotion_only_when_enabled(setup, tmp_path):
     validator, task = setup
     client = validator.model_server
-    router = RouterLocalAdapter(client, "base", follow_active=True)
+    router = RouterLocalAdapter(client, "base", task_models=validator.task_models)
     default_router = RouterLocalAdapter(client, "base")
-    request = SimpleNamespace(prompt="sample", request_id="test")
+    request = SimpleNamespace(prompt="sample", request_id="test", task_type="sort")
     assert asyncio.run(router.call(request)).model_id == "base"
     asyncio.run(validator.validate_task("good", task, tmp_path))
     assert asyncio.run(router.call(request)).model_id == "good"
     asyncio.run(validator.validate_task("mismatch", task, tmp_path))
     assert asyncio.run(router.call(request)).model_id == "good"
     assert asyncio.run(default_router.call(request)).model_id == "base"
+
+
+def test_concurrent_tasks_and_retry_keep_independent_models(setup, tmp_path):
+    validator, task = setup
+    router = RouterLocalAdapter(validator.model_server, "base", task_models=validator.task_models)
+
+    async def exercise():
+        record = await validator.validate_task("sort-only", task, tmp_path)
+        assert record.final_decision == PromotionDecision.PROMOTED
+        sort = SimpleNamespace(prompt="sample", request_id="one", task_type="sort")
+        translate = SimpleNamespace(prompt="sample", request_id="two", task_type="translate")
+        results = await asyncio.gather(router.call(sort), router.call(translate))
+        assert [result.model_id for result in results] == ["sort-only", "base"]
+        assert (await router.call(translate)).model_id == "base"
+
+    asyncio.run(exercise())
 
 
 def test_not_enough_pairs(setup, tmp_path):
@@ -149,6 +165,8 @@ def test_pipeline_is_opt_in_and_keeps_pairs_out_of_training(setup, tmp_path, cap
 
 def test_semantic_validation_uses_configured_models(setup, tmp_path, monkeypatch):
     validator, task = setup
+    # Reproduce the shared factory registry entry for semantic tasks.
+    validator.evaluators["semantic_similarity"] = StructuredMatchEvaluator()
     models = ["embedding-a", "embedding-b"]
     task.evaluators = [
         EvaluatorConfig(type="semantic_similarity", semantic_model=model, match_fields=[{"name": "value"}])

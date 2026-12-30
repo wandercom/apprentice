@@ -49,7 +49,7 @@ def task_metrics(registry, task, strict):
         if name == "semantic_similarity":
             options["model_name"] = spec.semantic_model
             # Each instance caches its first embedding model. Keep distinct specs isolated.
-            evaluator = registry[name] if name in registry else SemanticSimilarityEvaluator()
+            evaluator = SemanticSimilarityEvaluator()
         elif name in ("exact_match", "structured_match"):
             evaluator = registry[name]
         else:
@@ -97,6 +97,10 @@ class ValidationAudit:
 
 class TaskValidator(ModelValidator):
     model_server: CandidateClient
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.task_models: dict[str, str] = {}
 
     async def validate_task(self, candidate_id, task, directory, strict=False):
         name = task.task_name
@@ -162,9 +166,10 @@ class TaskValidator(ModelValidator):
                 self.model_server.promote_model(candidate_id, "Reply with OK"),
                 timeout=self.config.swap_timeout_seconds,
             )
-            previous = swap.previous_model_id or ""
+            previous = self.task_models.get(name, "")
             if (swap.status in (PromotionStatus.success, PromotionStatus.already_active)
                     and swap.is_active and swap.new_model_id == candidate_id):
+                self.task_models[name] = candidate_id
                 final = PromotionDecision.PROMOTED
             else:
                 error = swap.detail or swap.status.value
