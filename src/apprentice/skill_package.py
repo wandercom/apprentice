@@ -482,8 +482,7 @@ def _validate_catalog_uniqueness(packages: list[SkillPackage]) -> None:
                 raise ValueError(f"duplicate skill '{skill.name}' across skill packages")
             seen_skills.add(skill.name)
         for mapping in package.event_mappings:
-            owner = event_owners.get(mapping.event_type)
-            if owner is not None:
+            if (owner := event_owners.get(mapping.event_type)) is not None:
                 location = f"in skill package '{package.package_id}'"
                 if owner is not package:
                     location = f"across skill packages '{owner.package_id}' and '{package.package_id}'"
@@ -504,14 +503,7 @@ def compose_skill_packages(packages: list[SkillPackage]) -> SkillPackage:
         "schema_version": SUPPORTED_SCHEMA_VERSION,
         "version": max(package.version for package in packages),
         "description": "Composed Apprentice skill package registry.",
-        "runtime": {
-            "name": "default",
-            "tool_endpoint_overrides": {},
-            "auth_refs": {},
-            "enabled_skills": [],
-            "disabled_tools": [],
-            "feature_flags": {},
-        },
+        "runtime": RuntimeBindingSpec().model_dump(),
         "environments": {},
         "skills": [skill.model_dump() for pkg in packages for skill in pkg.skills],
         "event_mappings": [m.model_dump() for pkg in packages for m in pkg.event_mappings],

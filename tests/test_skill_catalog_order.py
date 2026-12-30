@@ -47,6 +47,15 @@ def test_package_validate_rejects_duplicate_events(tmp_path):
     assert "duplicate event mapping 'mark' in skill package 'paper.fold'" in result.stderr
 
 
+def test_case_distinct_events_share_an_action():
+    fold = package("fold", ("mark", "fold", "crease"), ("Mark", "fold", "crease"))
+    for packages in ([fold], [fold, package("cut")]):
+        catalog = compose_skill_packages(packages)
+        for label in ("mark", "Mark"):
+            mapping = catalog.mapping_for_event(label)
+            assert (mapping.event_type, mapping.skill, mapping.action) == (label, "fold", "crease")
+
+
 def test_duplicate_event_without_actions_preserves_package():
     fold = SkillPackage(
         package_id="paper.fold",
