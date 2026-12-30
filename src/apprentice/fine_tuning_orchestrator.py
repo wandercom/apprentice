@@ -308,13 +308,7 @@ class CommandRunner(ABC):
 
 
 class LocalNoOpBackend(FineTuneBackend):
-    """A no-op fine-tuning backend for local development and testing.
-
-    Simulates a successful fine-tuning run without doing any actual training.
-    Writes artifact metadata to an output directory so the pipeline can
-    execute end-to-end. Useful for integration testing, CI pipelines, and
-    local development where real GPU training is unavailable.
-    """
+    """Write local artifact metadata to simulate successful training without a GPU."""
 
     def __init__(self, output_dir: str = "./models/noop"):
         self.output_dir = Path(output_dir)
@@ -323,12 +317,10 @@ class LocalNoOpBackend(FineTuneBackend):
         """Simulate a fine-tuning run and produce a ModelVersion artifact."""
         started_at = datetime.now(timezone.utc).isoformat()
 
-        # Create output directory
         self.output_dir.mkdir(parents=True, exist_ok=True)
         artifact_dir = self.output_dir / request.run_id
         artifact_dir.mkdir(exist_ok=True)
 
-        # Write training manifest
         manifest = {
             "run_id": request.run_id,
             "base_model": request.base_model,
@@ -376,12 +368,17 @@ class _VersionFile:
         # Coordinate case and Unicode aliases even before the first replacement.
         name = unicodedata.normalize("NFD", self.store_path.name.casefold())
         key = hashlib.sha256(os.fsencode(name)).hexdigest()
-        with (parent / f".{key}.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+        completed = False
+        try:
+            with (parent / f".{key}.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                yield
+                completed = True
+        except OSError:
+            if not completed:  # Lock cleanup cannot undo a committed snapshot.
+                raise
 
     def load(self) -> dict[str, dict]:
-        """Load existing versions from disk if the file exists."""
         try:
             with open(self.store_path, "r") as f:
                 return json.load(f).get("versions", {})
@@ -474,8 +471,7 @@ class ModelVersionStore:
         return next(iter(self.list_model_versions(limit=1)), None)
 
     def list_model_versions(self, limit: int = 100) -> List[ModelVersion]:
-        """List all persisted ModelVersions, ordered by completed_at descending.
-        """
+        """List all persisted ModelVersions, ordered by completed_at descending."""
         ordered = sorted(self._versions.values(), key=lambda v: v["completed_at"], reverse=True)
         return [ModelVersion(**v) for v in ordered[:limit]]
 

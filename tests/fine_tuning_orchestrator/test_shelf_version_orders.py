@@ -6,7 +6,7 @@ import os
 import random
 import stat
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -14,11 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from src.fine_tuning_orchestrator import (
-    FineTuneRequest,
-    LocalNoOpBackend,
-    ModelVersion,
-    ModelVersionStore,
-    TrainingExample,
+    FineTuneRequest, LocalNoOpBackend, ModelVersion, ModelVersionStore, TrainingExample,
 )
 
 
@@ -42,10 +38,9 @@ def prepare_version(root, index, example_ids, manifests):
     manifests[manifest] = expected_ids
     assert json.loads(manifest.read_text())["training_example_ids"] == expected_ids
     assert version.training_example_ids == expected_ids
-    return version.model_copy(update={
-        "started_at": "2025-01-02T00:00:00+00:00",
-        "completed_at": f"2025-01-02T00:01:{index:02d}+00:00",
-    })
+    start = "2025-01-02T00:00:00+00:00"
+    end = f"2025-01-02T00:01:{index:02d}+00:00"
+    return version.model_copy(update={"started_at": start, "completed_at": end})
 
 
 def prepare_pair(tmp_path, manifests):
@@ -79,9 +74,9 @@ def fail_save(store, version):
     with (
         patch("builtins.open", fail_store_write), patch("io.open", fail_store_write),
         patch("os.open", fail_descriptor_write),
+        pytest.raises(OSError, match="injected store write failure"),
     ):
-        with pytest.raises(OSError, match="injected store write failure"):
-            save_version(store, version)
+        save_version(store, version)
 
 
 def check_store(store, saved, pending, manifests):
@@ -170,38 +165,19 @@ def test_retry_preserves_intervening_save_from_another_store(tmp_path, manifests
     check_store(store, [first, second], [], manifests)
 
 
-def test_failed_save_refreshes_records_from_another_store(tmp_path, manifests):
-    store = ModelVersionStore(str(tmp_path / "versions.json"))
-    first, second = prepare_pair(tmp_path, manifests)
-    save_version(ModelVersionStore(str(store.store_path)), first)
-    fail_save(store, second)
-    check_store(store, [first], [second], manifests)
-    save_version(store, second)
-    check_store(store, [first, second], [], manifests)
-
-
-def test_save_in_write_search_directory(tmp_path, manifests):
-    root = tmp_path / "store"
-    root.mkdir()
-    version = prepare_version(tmp_path, 0, ["p1"], manifests)
-    root.chmod(0o300)
-    try:
-        store = ModelVersionStore(str(root / "versions.json"))
-        save_version(store, version)
-        check_store(store, [version], [], manifests)
-    finally:
-        root.chmod(0o700)
-
-
-def test_search_only_directory_refreshes_after_failed_save(tmp_path, manifests):
+@pytest.mark.parametrize("search_only", [False, True])
+def test_failed_save_refreshes_records_from_another_store(tmp_path, manifests, search_only):
     root = tmp_path / "store"
     store = ModelVersionStore(str(root / "versions.json"))
     first, second = prepare_pair(tmp_path, manifests)
     save_version(ModelVersionStore(str(store.store_path)), first)
-    root.chmod(0o100)
     try:
-        with pytest.raises(OSError):
-            save_version(store, second)
+        if search_only:
+            root.chmod(0o100)
+            with pytest.raises(OSError):
+                save_version(store, second)
+        else:
+            fail_save(store, second)
         check_store(store, [first], [second], manifests)
     finally:
         root.chmod(0o700)
@@ -209,10 +185,34 @@ def test_search_only_directory_refreshes_after_failed_save(tmp_path, manifests):
     check_store(store, [first, second], [], manifests)
 
 
-def test_reopen_through_missing_parent_traversal(tmp_path, manifests):
-    store = ModelVersionStore(str(tmp_path / "missing" / ".." / "versions.json"))
+@pytest.mark.parametrize("directory", ["store", "missing/.."])
+def test_save_and_reopen_in_directory(tmp_path, manifests, directory):
+    root = tmp_path / directory
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
-    save_version(store, version)
+    if directory == "store":
+        root.mkdir(mode=0o300)
+    try:
+        store = ModelVersionStore(str(root / "versions.json"))
+        save_version(store, version)
+        check_store(store, [version], [], manifests)
+    finally:
+        if directory == "store":
+            root.chmod(0o700)
+
+
+def test_lock_close_error_after_commit(tmp_path, manifests):
+    store = ModelVersionStore(str(tmp_path / "versions.json"))
+    version = prepare_version(tmp_path, 0, ["p1"], manifests)
+
+    @contextmanager
+    def faulty_open(path, mode, original=Path.open):
+        with original(path, mode) as stream:
+            yield stream
+        assert path.suffix == ".lock"
+        raise OSError("lock close failed")
+
+    with patch.object(Path, "open", faulty_open):
+        save_version(store, version)
     check_store(store, [version], [], manifests)
 
 
