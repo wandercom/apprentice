@@ -1,0 +1,84 @@
+"""Offline catalog assembly and lookup checks."""
+
+import random
+
+import pytest
+
+from apprentice.skill_package import SkillPackage, compose_skill_packages
+
+
+def package(name, *mappings):
+    return SkillPackage(
+        package_id=f"paper.{name}",
+        skills=[{"name": name, "actions": [{"name": "crease"}, {"name": "pleat"}]}],
+        event_mappings=[
+            {"event_type": event, "skill": skill, "action": action}
+            for event, skill, action in mappings
+        ],
+    )
+
+
+@pytest.mark.parametrize("order", ["alone", "first", "last"])
+def test_duplicate_event_within_package(order):
+    fold = package("fold", ("mark", "fold", "crease"), ("mark", "fold", "pleat"))
+    cut = SkillPackage(package_id="paper.cut", skills=[{"name": "cut"}])
+    packages = {"alone": [fold], "first": [fold, cut], "last": [cut, fold]}[order]
+    with pytest.raises(ValueError, match="duplicate event mapping 'mark'"):
+        compose_skill_packages(packages)
+
+
+def assert_catalog(catalog, ledger):
+    assert [skill.name for skill in catalog.skills] == list(ledger)
+    expected = [
+        (event, skill, action)
+        for skill, mappings in ledger.items()
+        for event, action in mappings
+    ]
+    assert [(m.event_type, m.skill, m.action) for m in catalog.event_mappings] == expected
+    for event, skill, action in expected:
+        mapping = catalog.mapping_for_event(event)
+        assert (mapping.skill, mapping.action) == (skill, action)
+    assert catalog.mapping_for_event("absent") is None
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_catalog_history(seed):
+    rng = random.Random(seed)
+    ledger = {"fold": [("mark", "crease"), ("ridge", "pleat")]}
+    packages = [package("fold", ("mark", "fold", "crease"), ("ridge", "fold", "pleat"))]
+    catalog = compose_skill_packages(packages)
+    assert_catalog(catalog, ledger)
+
+    for step in range(50):
+        operation = rng.choices(
+            ["add", "reverse", "duplicate_event", "duplicate_skill", "unknown_skill", "unknown_action"],
+            weights=[4, 2, 3, 2, 1, 1],
+        )[0]
+        name = f"skill_{step}"
+        event = f"event_{step}"
+        existing = rng.choice(list(ledger))
+        if operation == "add":
+            packages.append(package(name, (event, name, "crease")))
+            catalog = compose_skill_packages(packages)
+            ledger[name] = [(event, "crease")]
+        elif operation == "reverse":
+            packages.reverse()
+            catalog = compose_skill_packages(packages)
+            ledger = dict(reversed(list(ledger.items())))
+        elif operation == "duplicate_event":
+            conflict, _ = rng.choice(ledger[existing])
+            candidate = package(name, (conflict, name, "pleat"))
+            with pytest.raises(ValueError, match=f"duplicate event mapping '{conflict}'"):
+                compose_skill_packages([*packages, candidate])
+        elif operation == "duplicate_skill":
+            with pytest.raises(ValueError, match=f"duplicate skill '{existing}'"):
+                compose_skill_packages([package(existing), *packages])
+        elif operation == "unknown_skill":
+            with pytest.raises(ValueError, match="references unknown skill 'missing'"):
+                package(name, (event, "missing", "crease"))
+        else:
+            with pytest.raises(ValueError, match="references unknown action 'missing'"):
+                package(name, (event, name, "missing"))
+
+        assert_catalog(catalog, ledger)
+        assert_catalog(compose_skill_packages(packages), ledger)

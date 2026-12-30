@@ -476,6 +476,18 @@ def compose_skill_packages(packages: list[SkillPackage]) -> SkillPackage:
     """Compose independent packages into one runtime registry package."""
     if not packages:
         raise ValueError("at least one skill package is required")
+    seen_skills: set[str] = set()
+    seen_events: set[str] = set()
+    for package in packages:
+        for skill in package.skills:
+            if skill.name in seen_skills:
+                raise ValueError(f"duplicate skill '{skill.name}' across skill packages")
+            seen_skills.add(skill.name)
+        for mapping in package.event_mappings:
+            if mapping.event_type in seen_events:
+                raise ValueError(f"duplicate event mapping '{mapping.event_type}' across skill packages")
+            seen_events.add(mapping.event_type)
+
     if len(packages) == 1:
         return packages[0]
 
@@ -496,19 +508,9 @@ def compose_skill_packages(packages: list[SkillPackage]) -> SkillPackage:
         "skills": [],
         "event_mappings": [],
     }
-    seen_skills: set[str] = set()
-    seen_events: set[str] = set()
     for package in packages:
-        for skill in package.skills:
-            if skill.name in seen_skills:
-                raise ValueError(f"duplicate skill '{skill.name}' across skill packages")
-            seen_skills.add(skill.name)
-            data["skills"].append(skill.model_dump())
-        for mapping in package.event_mappings:
-            if mapping.event_type in seen_events:
-                raise ValueError(f"duplicate event mapping '{mapping.event_type}' across skill packages")
-            seen_events.add(mapping.event_type)
-            data["event_mappings"].append(mapping.model_dump())
+        data["skills"].extend(skill.model_dump() for skill in package.skills)
+        data["event_mappings"].extend(mapping.model_dump() for mapping in package.event_mappings)
         data["runtime"] = _merge_runtime_data(data["runtime"], package.runtime.model_dump())
         for env_name, runtime in package.environments.items():
             existing = data["environments"].get(env_name)
