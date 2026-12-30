@@ -1,5 +1,6 @@
 """Exercise the trainer as the container entry point, entirely offline."""
 
+import errno
 import io
 import os
 import runpy
@@ -18,6 +19,7 @@ class FailureExitTests(unittest.TestCase):
         self.cloud = Mock()
         self.bucket = self.cloud.storage.Client.return_value.bucket.return_value
         self.download = self.bucket.blob.return_value.download_to_filename
+        self.sleep = Mock()
         self.trl = Mock()
         self.train = self.trl.SFTTrainer.return_value.train
         self.train.return_value = Mock(training_loss=0.25, global_step=1)
@@ -43,7 +45,7 @@ class FailureExitTests(unittest.TestCase):
             patch.object(Path, "mkdir") as mkdir,
             patch("shutil.rmtree", side_effect=remove_effect) as remove,
             patch("builtins.open", mock_open(read_data='{"messages":[]}\n')),
-            patch("time.sleep"),
+            patch("time.sleep", self.sleep),
             patch("subprocess.run", self.run_tool),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
@@ -87,7 +89,28 @@ class FailureExitTests(unittest.TestCase):
         self.download.side_effect = OSError("offline")
         self.check_failure(2, "OSError: offline")
         self.assertEqual(self.download.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [call(5), call(10)])
         self.train.assert_not_called()
+
+    def test_download_destination_full(self):
+        destination = "/tmp/training/data.jsonl"
+        error = OSError(errno.ENOSPC, "No space left on device", destination)
+        self.download.side_effect = error
+        self.check_failure(1, f"OSError: {error}")
+        self.download.assert_called_once_with(destination)
+        self.sleep.assert_not_called()
+        self.train.assert_not_called()
+
+    def test_download_disk_full_without_confirmed_destination(self):
+        for filename in (None, "/tmp/other.jsonl"):
+            with self.subTest(filename=filename):
+                self.download.reset_mock()
+                self.sleep.reset_mock()
+                error = OSError(errno.ENOSPC, "No space left on device", filename)
+                self.download.side_effect = error
+                self.check_failure(2, f"OSError: {error}")
+                self.assertEqual(self.download.call_count, 3)
+                self.assertEqual(self.sleep.call_args_list, [call(5), call(10)])
 
     def test_training_interrupted(self):
         self.train.side_effect = RuntimeError("training interrupted")

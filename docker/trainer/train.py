@@ -7,6 +7,7 @@ The KubernetesLoRABackend supplies configuration via environment variables.
   - Structured error exit codes (1=general, 2=GCS, 3=training, 4=conversion)
 """
 
+import errno
 import json
 import os
 import shutil
@@ -21,25 +22,23 @@ EXIT_TRAINING_ERROR = 3
 EXIT_CONVERSION_ERROR = 4
 
 
-def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
+def _retry(fn, retries=3, base_delay=2.0, operation="operation", *, destination=None, exit_on_error=False):
     """Retry a callable with exponential backoff. Returns the result or re-raises."""
-    last_exc = None
     for attempt in range(1, retries + 1):
         try:
             return fn()
         except Exception as e:
-            last_exc = e
-            if attempt < retries:
-                delay = base_delay * (2 ** (attempt - 1))
-                print(
-                    f"[trainer] {operation} failed (attempt {attempt}/{retries}): {e}. "
-                    f"Retrying in {delay:.1f}s...",
-                    file=sys.stderr,
-                )
-                time.sleep(delay)
-            else:
+            if destination and isinstance(e, OSError) and e.errno == errno.ENOSPC and e.filename == destination:
+                if exit_on_error:
+                    _fatal(e, 1)
+                raise
+            if attempt == retries:
                 print(f"[trainer] {operation} failed after {retries} attempts: {e}", file=sys.stderr)
-    raise last_exc
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            message = f"[trainer] {operation} failed (attempt {attempt}/{retries}): {e}."
+            print(f"{message} Retrying in {delay:.1f}s...", file=sys.stderr)
+            time.sleep(delay)
 
 
 def _warn_cleanup(path: Path, error: Exception) -> None:
@@ -135,6 +134,7 @@ def main(*, exit_on_error: bool = False) -> None:
 
         retry_storage(
             lambda: blob.download_to_filename(str(data_path)),
+            destination=str(data_path), exit_on_error=exit_on_error,
             base_delay=5.0,
             operation=f"GCS download gs://{gcs_bucket}/{gcs_data_blob}",
         )
