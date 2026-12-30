@@ -1,5 +1,6 @@
 """Recovery regressions for PACT:339426:training_data_store."""
 
+import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -97,6 +98,33 @@ def test_concurrent_count_updates(tmp_path):
     rows = [example(0), example(1)]
     writer = append_concurrently(tmp_path, rows)
     check_store(writer, Counter(row.model_dump_json() for row in rows))
+
+
+@pytest.mark.parametrize("action", ["retry", "concurrent", "sequential"])
+def test_persisted_appends(tmp_path, action):
+    rows = [example(0), example(1)]
+    if action == "retry":
+        rows = rows[:1]
+        interrupt_and_retry(open_store(tmp_path), tmp_path, rows[0])
+    elif action == "concurrent":
+        append_concurrently(tmp_path, rows)
+    else:
+        store = open_store(tmp_path)
+        for row in rows:
+            store.add_example(row)
+
+    lines = (tmp_path / "sample.jsonl").read_text(encoding="utf-8").splitlines()
+    stored = [json.loads(line) for line in lines]
+    assert sorted(stored, key=lambda row: row["input"]) == [row.model_dump() for row in rows]
+    assert json.loads((tmp_path / "_counts.json").read_text(encoding="utf-8")) == {"sample": len(rows)}
+
+
+def test_bulk_append_preserves_complete_record_without_newline(tmp_path):
+    rows = [example(0), example(1)]
+    (tmp_path / "sample.jsonl").write_text(rows[0].model_dump_json(), encoding="utf-8")
+    store = open_store(tmp_path)
+    store.add_examples(rows[1:])
+    check_store(store, Counter(row.model_dump_json() for row in rows))
 
 
 @pytest.mark.parametrize("seed", range(10))

@@ -4,12 +4,14 @@ Collects and persists training examples (input + remote response pairs) per task
 Stores as JSON-lines files in a configurable directory.
 """
 
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import re
 import struct
+from contextlib import contextmanager
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -158,8 +160,7 @@ class TrainingDataStore:
                 )
 
             # Load or create _counts.json
-            counts_path = self._get_counts_path()
-            self._counts = self._load_or_reconcile_counts(counts_path)
+            self._save_counts()
 
             _log("info", f"Initialized training data store at {config.base_dir}")
 
@@ -198,14 +199,12 @@ class TrainingDataStore:
 
         # Append to JSONL file
         try:
-            with open(jsonl_path, "a", encoding="utf-8") as f:
-                f.write(line)
+            self._append_lines(jsonl_path, line)
         except (OSError, IOError, PermissionError) as e:
             raise IOError(f"io_error_write: Cannot write to '{jsonl_path}': {e}")
 
         # Update counts
         try:
-            self._counts[task_type] = self._counts.get(task_type, 0) + 1
             self._save_counts()
         except (OSError, IOError, PermissionError) as e:
             counts_path = self._get_counts_path()
@@ -251,10 +250,7 @@ class TrainingDataStore:
                 json.dumps(ex.metadata)  # validate serializable
                 lines.append(json.dumps(ex.model_dump()) + "\n")
 
-            with open(jsonl_path, "a", encoding="utf-8") as f:
-                f.writelines(lines)
-
-            self._counts[task_type] = self._counts.get(task_type, 0) + len(task_examples)
+            self._append_lines(jsonl_path, "".join(lines))
             self._save_counts()
 
             total = self._counts[task_type]
@@ -349,6 +345,49 @@ class TrainingDataStore:
             raise RuntimeError("Store not initialized")
         return os.path.join(self._config.base_dir, f"{task_type}.jsonl")
 
+    @contextmanager
+    def _write_lock(self) -> Iterator[None]:
+        """Serialize changes across store instances sharing a directory."""
+        lock_path = Path(self._get_counts_path()).with_name(".training_data_store.lock")
+        with open(lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def _append_lines(self, jsonl_path: str, lines: str) -> None:
+        with self._write_lock():
+            if os.path.exists(jsonl_path):
+                self._repair_tail(jsonl_path)
+            with open(jsonl_path, "a", encoding="utf-8") as f:
+                f.write(lines)
+
+    def _repair_tail(self, jsonl_path: str) -> None:
+        """Discard only an incomplete final record, preserving valid unterminated JSON."""
+        with open(jsonl_path, "r+b") as f:
+            end = f.seek(0, os.SEEK_END)
+            if not end:
+                return
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) == b"\n":
+                return
+
+            start = end
+            while start:
+                size = min(start, 8192)
+                start -= size
+                f.seek(start)
+                newline = f.read(size).rfind(b"\n")
+                if newline >= 0:
+                    start += newline + 1
+                    break
+
+            f.seek(start)
+            try:
+                json.loads(f.read())
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                f.truncate(start)
+            else:
+                f.write(b"\n")
+
     def _load_or_reconcile_counts(self, counts_path: str) -> dict[str, int]:
         """Load _counts.json or reconcile from JSONL files if missing/corrupt."""
         counts = {}
@@ -393,10 +432,6 @@ class TrainingDataStore:
                 f"io_error_read: Cannot list directory '{self._config.base_dir}': {e}"
             )
 
-        # Save reconciled counts
-        self._counts = counts
-        self._save_counts()
-
         return counts
 
     def _count_valid_lines(self, jsonl_path: str) -> int:
@@ -418,11 +453,15 @@ class TrainingDataStore:
         return count
 
     def _save_counts(self) -> None:
-        """Save counts to _counts.json."""
+        """Reconcile under the lock so a stale writer cannot overwrite newer totals."""
         counts_path = self._get_counts_path()
         try:
-            with open(counts_path, "w", encoding="utf-8") as f:
-                json.dump(self._counts, f, indent=2)
+            with self._write_lock():
+                self._counts = self._load_or_reconcile_counts(counts_path)
+                temp_path = counts_path + ".tmp"
+                with open(temp_path, "w", encoding="utf-8") as f:
+                    json.dump(self._counts, f, indent=2)
+                os.replace(temp_path, counts_path)
         except (OSError, IOError, PermissionError) as e:
             raise IOError(
                 f"io_error_counts: Cannot write '{counts_path}': {e}"
