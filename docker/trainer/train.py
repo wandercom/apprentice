@@ -220,26 +220,26 @@ def main(*, exit_on_error: bool = False) -> None:
 
         print(f"[trainer] Converting to GGUF ({quantization_type})...")
         f16_gguf = work_dir / "model-f16.gguf"
-        convert_result = subprocess.run(
-            ["python", str(convert_script), str(merged_dir),
-             "--outfile", str(f16_gguf), "--outtype", "f16"],
-            check=False, capture_output=True, text=True,
-        )
-        if convert_result.returncode != 0:
-            print(f"[trainer] FATAL: HF-to-GGUF conversion failed:\n{convert_result.stderr}", file=sys.stderr)
-            sys.exit(EXIT_CONVERSION_ERROR)
-
-        quant_result = subprocess.run(
-            [llama_quantize, str(f16_gguf), str(gguf_path), quantization_type],
-            check=False, capture_output=True, text=True,
-        )
-        if quant_result.returncode != 0:
-            print(f"[trainer] FATAL: Quantization failed:\n{quant_result.stderr}", file=sys.stderr)
-            sys.exit(EXIT_CONVERSION_ERROR)
-
         try:
+            convert_result = subprocess.run(
+                ["python", str(convert_script), str(merged_dir),
+                 "--outfile", str(f16_gguf), "--outtype", "f16"],
+                check=False, capture_output=True, text=True,
+            )
+            if convert_result.returncode != 0:
+                print(f"[trainer] FATAL: HF-to-GGUF conversion failed:\n{convert_result.stderr}", file=sys.stderr)
+                sys.exit(EXIT_CONVERSION_ERROR)
+
+            quant_result = subprocess.run(
+                [llama_quantize, str(f16_gguf), str(gguf_path), quantization_type],
+                check=False, capture_output=True, text=True,
+            )
+            if quant_result.returncode != 0:
+                print(f"[trainer] FATAL: Quantization failed:\n{quant_result.stderr}", file=sys.stderr)
+                sys.exit(EXIT_CONVERSION_ERROR)
+
             gguf_size = gguf_path.stat().st_size
-        except FileNotFoundError as error:
+        except OSError as error:
             _fatal(error, EXIT_CONVERSION_ERROR)
         if gguf_size == 0:
             _fatal(ValueError("Quantizer produced an empty model.gguf"), EXIT_CONVERSION_ERROR)
