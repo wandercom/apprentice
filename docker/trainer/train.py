@@ -224,7 +224,7 @@ def main(*, exit_on_error: bool = False) -> None:
             convert_result = subprocess.run(
                 ["python", str(convert_script), str(merged_dir),
                  "--outfile", str(f16_gguf), "--outtype", "f16"],
-                check=False, capture_output=True, text=True,
+                check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             if convert_result.returncode != 0:
                 print(f"[trainer] FATAL: HF-to-GGUF conversion failed:\n{convert_result.stderr}", file=sys.stderr)
@@ -232,7 +232,7 @@ def main(*, exit_on_error: bool = False) -> None:
 
             quant_result = subprocess.run(
                 [llama_quantize, str(f16_gguf), str(gguf_path), quantization_type],
-                check=False, capture_output=True, text=True,
+                check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             if quant_result.returncode != 0:
                 print(f"[trainer] FATAL: Quantization failed:\n{quant_result.stderr}", file=sys.stderr)
