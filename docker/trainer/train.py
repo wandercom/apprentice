@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 EXIT_GCS_ERROR = 2
@@ -37,11 +38,14 @@ def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
                 )
                 time.sleep(delay)
             else:
-                print(
-                    f"[trainer] {operation} failed after {retries} attempts: {e}",
-                    file=sys.stderr,
-                )
+                print(f"[trainer] {operation} failed after {retries} attempts: {e}", file=sys.stderr)
     raise last_exc
+
+
+def _warn_cleanup(path: Path, error: Exception) -> None:
+    if not isinstance(error, FileNotFoundError):
+        with suppress(Exception):  # A broken stderr must not interrupt uploads.
+            print(f"[trainer] Warning: cleanup of {path} failed: {error}", file=sys.stderr)
 
 
 def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
@@ -53,7 +57,7 @@ def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
     except Exception as e:
         if required:
             _fatal(e, 1)
-        print(f"[trainer] Warning: cleanup of {work_dir} failed: {e}", file=sys.stderr)
+        _warn_cleanup(work_dir, e)
 
 
 def _fatal(error: Exception, code: int) -> None:
@@ -163,10 +167,7 @@ def main(*, exit_on_error: bool = False) -> None:
             r=lora_rank,
             lora_alpha=lora_rank * 2,
             lora_dropout=0,
-            target_modules=[
-                "q_proj", "k_proj", "v_proj", "o_proj",
-                "gate_proj", "up_proj", "down_proj",
-            ],
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
             bias="none",
             use_gradient_checkpointing="unsloth",
         )
@@ -179,8 +180,7 @@ def main(*, exit_on_error: bool = False) -> None:
             )
             return {"text": text}
 
-        dataset = Dataset.from_list(examples)
-        dataset = dataset.map(format_chat)
+        dataset = Dataset.from_list(examples).map(format_chat)
 
         print("[trainer] Starting training...")
         from trl import SFTTrainer
@@ -248,7 +248,7 @@ def main(*, exit_on_error: bool = False) -> None:
         try:
             f16_gguf.unlink()
         except OSError as error:
-            print(f"[trainer] Warning: cleanup of {f16_gguf} failed: {error}", file=sys.stderr)
+            _warn_cleanup(f16_gguf, error)
         _cleanup_work_dir(merged_dir)
 
         train_duration = time.monotonic() - train_start
