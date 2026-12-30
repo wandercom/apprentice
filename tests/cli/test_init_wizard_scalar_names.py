@@ -21,6 +21,13 @@ from apprentice.cli.init_wizard import run_wizard
             ["OFF"],
         ),
         (
+            {"Output fields": "a\x7fb, c\x80d, 001"},
+            "classify_ticket",
+            ["text"],
+            ["a\x7fb", "c\x80d", "001"],
+            ["a\x7fb", "c\x80d", "001"],
+        ),
+        (
             {"Output fields": "a\u0085b"},
             "classify_ticket",
             ["text"],

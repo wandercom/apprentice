@@ -6,14 +6,19 @@ Uses only input() and print() — no external TUI dependencies.
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 
 def _yaml_name(name: str) -> str:
     """Quote names as YAML strings so values like yes and null keep their spelling."""
-    # YAML folds a literal NEXT LINE into a space even inside double quotes.
-    return json.dumps(name, ensure_ascii=False).replace("\u0085", r"\u0085")
+    # Escape characters YAML rejects or folds, keeping supplementary Unicode intact.
+    return re.sub(
+        r"[\x7f-\x9f\ufffe\uffff]",
+        lambda match: f"\\u{ord(match[0]):04x}",
+        json.dumps(name, ensure_ascii=False),
+    )
 
 
 def _prompt(label: str, default: str = "") -> str:
