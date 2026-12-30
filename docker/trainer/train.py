@@ -119,7 +119,7 @@ def main(*, exit_on_error: bool = False) -> None:
         print(f"[trainer] FATAL: llama-quantize not found at {llama_quantize}", file=sys.stderr)
         sys.exit(EXIT_CONVERSION_ERROR)
 
-    train_start = time.time()
+    train_start = time.monotonic()
 
     try:
         print("[trainer] Downloading training data from GCS...")
@@ -251,7 +251,7 @@ def main(*, exit_on_error: bool = False) -> None:
             shutil.rmtree(str(merged_dir))
         print("[trainer] Cleaned up intermediate files")
 
-        train_duration = time.time() - train_start
+        train_duration = time.monotonic() - train_start
         metrics = {
             "final_loss": train_loss,
             "num_steps": train_steps,

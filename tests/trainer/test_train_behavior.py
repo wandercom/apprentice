@@ -73,15 +73,13 @@ class TrainerTests(unittest.TestCase):
         self.start_patch(patch.object(train, "Path", side_effect=paths.__getitem__))
         self.start_patch(patch.object(train, "os", SimpleNamespace(environ=self.env)))
         self.clock = self.start_patch(patch.object(train, "time"))
-        self.clock.time.side_effect = [100, 112]
+        self.clock.monotonic.side_effect = [100, 112]
         self.run_tool = self.start_patch(patch.object(train, "subprocess")).run
         self.run_tool.side_effect = self.convert_model
         self.failed_tool, self.quantized = None, b"quantized model"
 
-        self.data = (
-            '{"messages":[{"role":"user","content":"red"}]}\n  \n'
-            '{"messages":[{"role":"user","content":"blue"}]}\n'
-        )
+        self.data = ('{"messages":[{"role":"user","content":"red"}]}\n  \n'
+                     '{"messages":[{"role":"user","content":"blue"}]}\n')
         self.client = Mock()
         self.download = Mock(wraps=self.write_data)
         self.uploads = {}
@@ -96,13 +94,11 @@ class TrainerTests(unittest.TestCase):
         self.model = Mock()
         self.model.from_pretrained.return_value = (Mock(), Mock())
         self.model.get_peft_model.return_value.save_pretrained_merged.side_effect = self.save_merged
-        self.dataset = Mock()
-        self.trainer = Mock()
+        self.dataset, self.trainer = Mock(), Mock()
         self.trainer.return_value.train.return_value = SimpleNamespace(training_loss=0.25, global_step=7)
         cloud = SimpleNamespace(storage=SimpleNamespace(Client=self.client))
         self.start_patch(patch.dict(sys.modules, {
-            "google": SimpleNamespace(cloud=cloud),
-            "google.cloud": cloud,
+            "google": SimpleNamespace(cloud=cloud), "google.cloud": cloud,
             "unsloth": SimpleNamespace(FastLanguageModel=self.model),
             "datasets": SimpleNamespace(Dataset=self.dataset),
             "trl": SimpleNamespace(SFTTrainer=self.trainer),
@@ -209,7 +205,7 @@ class TrainerTests(unittest.TestCase):
 
     def test_incomplete_quantization_then_retry(self):
         self.data = self.data.splitlines()[0]
-        self.clock.time.side_effect = [100, 100, 100, 112]
+        self.clock.monotonic.side_effect = [100, 100, 100, 112]
         for self.quantized in (b"", None):
             with self.subTest(output=self.quantized), redirect_stdout(io.StringIO()) as stdout:
                 self.assert_exit(4, "model.gguf")
@@ -218,6 +214,15 @@ class TrainerTests(unittest.TestCase):
         train.main()
         self.assertEqual(self.uploads["model"], b"model")
         self.assertEqual(self.uploads["metrics"]["additional_metrics"]["gguf_size_bytes"], 5)
+
+    def test_duration_survives_wall_clock_adjustments(self):
+        for end in (1700, 5660):
+            with self.subTest(wall_end=end), redirect_stdout(io.StringIO()) as stdout:
+                self.clock.time.side_effect = [2000, end]
+                self.clock.monotonic.side_effect = [10, 70]
+                train.main()
+                self.assertEqual(self.uploads.pop("metrics")["training_duration_seconds"], 60)
+                self.assertIn("[trainer] Total duration: 60s", stdout.getvalue().splitlines())
 
     def test_success(self):
         train.main()
@@ -231,17 +236,12 @@ class TrainerTests(unittest.TestCase):
         self.metrics_upload.assert_called_once_with(str(self.work / "metrics.json"))
         self.assertEqual(self.uploads["model"], b"quantized model")
         self.assertEqual(self.uploads["metrics"], {
-            "final_loss": 0.25,
-            "num_steps": 7,
-            "num_epochs_completed": 3.0,
+            "final_loss": 0.25, "num_steps": 7, "num_epochs_completed": 3.0,
             "training_duration_seconds": 12,
             "additional_metrics": {
-                "gguf_size_bytes": len(b"quantized model"),
-                "quantization_type": "Q8_0",
-                "lora_rank": 16,
-                "learning_rate": 0.0002,
-                "num_examples": 2,
-                "base_model": "tiny",
+                "gguf_size_bytes": len(b"quantized model"), "quantization_type": "Q8_0",
+                "lora_rank": 16, "learning_rate": 0.0002,
+                "num_examples": 2, "base_model": "tiny",
             },
         })
         self.clock.sleep.assert_not_called()
