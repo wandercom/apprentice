@@ -65,22 +65,25 @@ class TestTrayCategoryOrders(TestCase):
                 metrics = exported["global"] if category is None else exported["by_story_type"][category]
                 self.assertEqual({key: metrics[key] for key in expected}, expected)
 
+    def check_batch(self, learner, records, category, split, action, errors):
+        expected = [
+            (story_id, 1, {"source": source}, {"tray": story_id}, {"mapped": grade})
+            for story_id, source, grade in records
+            if source == category and expected_split(story_id) == split
+        ]
+        actual = [
+            (row.story_id, row.step_index, row.context, row.input_data, row.expected_output)
+            for row in learner.get_training_batch(category, split)
+        ]
+        # Finish every action even when an earlier batch leaked a story.
+        if actual != expected:
+            errors.append((action, category, split, expected, actual))
+
     def check_view(self, learner, records, categories, action, errors):
         self.check_metrics(learner, records, categories)
         for category in categories:
             for split in ("train", "val", "test"):
-                expected = [
-                    (story_id, 1, {"source": source}, {"tray": story_id}, {"mapped": grade})
-                    for story_id, source, grade in records
-                    if source == category and expected_split(story_id) == split
-                ]
-                actual = [
-                    (row.story_id, row.step_index, row.context, row.input_data, row.expected_output)
-                    for row in learner.get_training_batch(category, split)
-                ]
-                # Finish every action even when an earlier batch leaked a story.
-                if actual != expected:
-                    errors.append((action, category, split, expected, actual))
+                self.check_batch(learner, records, category, split, action, errors)
 
     def replay(self, categories, actions):
         records, errors = [], []
@@ -90,7 +93,7 @@ class TestTrayCategoryOrders(TestCase):
                 if action == "write":
                     self.write(learner, records, category, mapped)
                 elif action == "read":
-                    learner.get_training_batch(category, "train")
+                    self.check_batch(learner, records, category, "train", (index, action), errors)
                 else:
                     state = learner.export_state()
                     if action == "reopen":
