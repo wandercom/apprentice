@@ -227,6 +227,7 @@ training_data:
     except Exception as e:
         print(f"  Config validation: FAILED ({e})")
         print("  You may need to edit the config file manually.")
+        raise
 
     print()
     print("=" * 60)
