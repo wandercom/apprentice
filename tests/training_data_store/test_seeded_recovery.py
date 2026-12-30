@@ -100,6 +100,63 @@ def test_concurrent_count_updates(tmp_path):
     check_store(writer, Counter(row.model_dump_json() for row in rows))
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_append_result_after_count_save(tmp_path, bulk, overlap):
+    store = open_store(tmp_path)
+    rows = [example(0), example(1)]
+    save = store._save_counts
+
+    def append(row):
+        return store.add_examples([row])[0] if bulk else store.add_example(row)
+
+    def save_then_append():
+        counts = save()
+        with patch.object(store, "_save_counts", save):
+            assert append(rows[1]).example_count == 2
+        return counts
+
+    with patch.object(store, "_save_counts", save_then_append if overlap else save):
+        result = append(rows[0])
+    expected = (2, 1, 1, False) if overlap else (1, 0, 1, False)
+    assert (result.example_count, result.training_count, result.validation_count, result.batch_ready) == expected
+    if not overlap:
+        assert append(rows[1]).example_count == 2
+    check_store(store, Counter(row.model_dump_json() for row in rows))
+
+
+@pytest.mark.parametrize("action", ["remove", "invalid", "keep"])
+def test_reopen_counts_readable_rows(tmp_path, action):
+    store = open_store(tmp_path)
+    path = tmp_path / "sample.jsonl"
+    row = example(0)
+    if action == "invalid":
+        path.write_text("{}\n", encoding="utf-8")
+    else:
+        store.add_example(row)
+        if action == "remove":
+            path.unlink()
+
+    reopened = open_store(tmp_path)
+    assert reopened.get_task_types() == (["sample"] if action == "keep" else [])
+    check_store(reopened, Counter([row.model_dump_json()]) if action == "keep" else Counter())
+
+
+def test_save_without_return_during_overlap(tmp_path):
+    first = open_store(tmp_path)
+    second = open_store(tmp_path)
+    save = first._save_counts
+    rows = [example(0), example(1)]
+
+    def save_after_second():
+        second.add_example(rows[1])
+        save()
+
+    with patch.object(first, "_save_counts", save_after_second):
+        assert first.add_example(rows[0]).example_count == 2
+    check_store(first, Counter(row.model_dump_json() for row in rows))
+
+
 @pytest.mark.parametrize("during_save", [True, False])
 def test_task_types_during_count_update(tmp_path, during_save):
     store = open_store(tmp_path)
