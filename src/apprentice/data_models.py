@@ -11,13 +11,15 @@ import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Annotated, Union, Optional, Any
+from typing import Annotated, Union, Optional, Any, ClassVar
 
 from pydantic import (
     BaseModel,
     Field,
     field_serializer,
     field_validator,
+    ValidationInfo,
+    TypeAdapter,
     model_validator,
     ConfigDict,
 )
@@ -173,6 +175,7 @@ class BudgetState(BaseModel):
 class ConfidenceSnapshot(BaseModel):
     """Frozen Pydantic model capturing the confidence state for a task at a point in time."""
     model_config = ConfigDict(frozen=True, strict=True)
+    _timestamp_adapter: ClassVar[TypeAdapter[datetime]] = TypeAdapter(datetime)
 
     task_id: TaskId
     score: ConfidenceScore
@@ -190,8 +193,23 @@ class ConfidenceSnapshot(BaseModel):
             raise ValueError("last_updated must be timezone-aware")
         return v
 
+    @field_validator('last_updated', mode='before')
+    @classmethod
+    def parse_json_timestamp(cls, value: Any, info: ValidationInfo) -> Any:
+        if info.mode != 'json' or not isinstance(value, str):
+            return value
+        # Only the extreme offsets need ISO parsing with seconds.
+        if value.startswith(('0001-01-01T00:00:', '9999-12-31T23:59:')) and (
+            '+23:59:' in value or '-23:59:' in value
+        ):
+            parsed = datetime.fromisoformat(value)
+            if parsed.isoformat() == value:
+                return parsed
+        # A before validator receives decoded strings. Keep strict JSON datetime rules.
+        return cls._timestamp_adapter.validate_json(json.dumps(value), strict=True)
+
     @field_serializer('last_updated', when_used='json')
-    def serialize_last_updated(self, value: datetime) -> datetime:
+    def serialize_last_updated(self, value: datetime) -> datetime | str:
         # JSON offsets have minute precision. Convert before offset seconds are lost.
         offset = value.utcoffset()
         minute = timedelta(minutes=1)
@@ -203,7 +221,11 @@ class ConfidenceSnapshot(BaseModel):
             # UTC is out of range. Use the legal minute offset that gives the most room.
             limit = timedelta(hours=23, minutes=59)
             target = limit if offset > timedelta(0) else -limit
-            return (value + (target - offset)).replace(tzinfo=timezone(target))
+            try:
+                return (value + (target - offset)).replace(tzinfo=timezone(target))
+            except OverflowError:
+                # No whole-minute offset can represent this instant in years 1–9999.
+                return value.isoformat()
 
     @field_validator('score')
     @classmethod
