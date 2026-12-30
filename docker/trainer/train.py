@@ -7,13 +7,15 @@ The KubernetesLoRABackend supplies configuration via environment variables.
   - Structured error exit codes (1=general, 2=GCS, 3=training, 4=conversion)
 """
 
+import errno
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
+from functools import partial
 from pathlib import Path
 
 EXIT_GCS_ERROR = 2
@@ -21,25 +23,46 @@ EXIT_TRAINING_ERROR = 3
 EXIT_CONVERSION_ERROR = 4
 
 
-def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
+def _download(blob, destination):
+    if not hasattr(blob, "download_to_file"):
+        return blob.download_to_filename(destination)
+
+    # Only local file operations can supply a missing filename, never the SDK call.
+    def local_io(fn, *args):
+        try:
+            return fn(*args)
+        except OSError as error:
+            if error.errno == errno.ENOSPC and error.filename is None:
+                error.filename = destination
+            raise
+
+    class Destination:
+        def __getattr__(self, name):
+            method = getattr(stream, name)
+            return partial(local_io, method) if name in ("write", "flush", "close") else method
+
+    stream = local_io(open, destination, "wb")
+    with closing(Destination()) as output:
+        blob.download_to_file(output)
+
+
+def _retry(fn, retries=3, base_delay=2.0, operation="operation", *, destination=None, exit_on_error=False):
     """Retry a callable with exponential backoff. Returns the result or re-raises."""
-    last_exc = None
     for attempt in range(1, retries + 1):
         try:
             return fn()
         except Exception as e:
-            last_exc = e
-            if attempt < retries:
-                delay = base_delay * (2 ** (attempt - 1))
-                print(
-                    f"[trainer] {operation} failed (attempt {attempt}/{retries}): {e}. "
-                    f"Retrying in {delay:.1f}s...",
-                    file=sys.stderr,
-                )
-                time.sleep(delay)
-            else:
+            if destination and isinstance(e, OSError) and e.errno == errno.ENOSPC and e.filename == destination:
+                if exit_on_error:
+                    _fatal(e, 1)
+                raise
+            if attempt == retries:
                 print(f"[trainer] {operation} failed after {retries} attempts: {e}", file=sys.stderr)
-    raise last_exc
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            message = f"[trainer] {operation} failed (attempt {attempt}/{retries}): {e}."
+            print(f"{message} Retrying in {delay:.1f}s...", file=sys.stderr)
+            time.sleep(delay)
 
 
 def _warn_cleanup(path: Path, error: Exception) -> None:
@@ -115,13 +138,10 @@ def main(*, exit_on_error: bool = False) -> None:
     convert_script = Path("/opt/llama.cpp/convert_hf_to_gguf.py")
     llama_quantize = os.environ.get("LLAMA_CPP_PATH", "/usr/local/bin/llama-quantize")
 
-    if not convert_script.exists():
-        print(f"[trainer] FATAL: Convert script not found at {convert_script}", file=sys.stderr)
-        sys.exit(EXIT_CONVERSION_ERROR)
-
-    if not Path(llama_quantize).exists():
-        print(f"[trainer] FATAL: llama-quantize not found at {llama_quantize}", file=sys.stderr)
-        sys.exit(EXIT_CONVERSION_ERROR)
+    for name, path in (("Convert script", convert_script), ("llama-quantize", Path(llama_quantize))):
+        if not path.exists():
+            print(f"[trainer] FATAL: {name} not found at {path}", file=sys.stderr)
+            sys.exit(EXIT_CONVERSION_ERROR)
 
     train_start = time.monotonic()
 
@@ -134,7 +154,8 @@ def main(*, exit_on_error: bool = False) -> None:
         blob = bucket.blob(gcs_data_blob)
 
         retry_storage(
-            lambda: blob.download_to_filename(str(data_path)),
+            lambda: _download(blob, str(data_path)),
+            destination=str(data_path), exit_on_error=exit_on_error,
             base_delay=5.0,
             operation=f"GCS download gs://{gcs_bucket}/{gcs_data_blob}",
         )
@@ -154,30 +175,21 @@ def main(*, exit_on_error: bool = False) -> None:
 
         print("[trainer] Loading model and tokenizer...")
         from unsloth import FastLanguageModel
-
         model, tokenizer = FastLanguageModel.from_pretrained(
-            model_name=base_model,
-            max_seq_length=max_seq_length,
-            load_in_4bit=True,
+            model_name=base_model, max_seq_length=max_seq_length, load_in_4bit=True,
         )
 
         print("[trainer] Applying LoRA adapters...")
         model = FastLanguageModel.get_peft_model(
-            model,
-            r=lora_rank,
-            lora_alpha=lora_rank * 2,
-            lora_dropout=0,
+            model, r=lora_rank, lora_alpha=lora_rank * 2, lora_dropout=0, bias="none",
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-            bias="none",
             use_gradient_checkpointing="unsloth",
         )
 
         from datasets import Dataset
 
         def format_chat(example: dict) -> dict:
-            text = tokenizer.apply_chat_template(
-                example["messages"], tokenize=False, add_generation_prompt=False,
-            )
+            text = tokenizer.apply_chat_template(example["messages"], tokenize=False, add_generation_prompt=False)
             return {"text": text}
 
         dataset = Dataset.from_list(examples).map(format_chat)
@@ -187,26 +199,14 @@ def main(*, exit_on_error: bool = False) -> None:
         from transformers import TrainingArguments
 
         training_args = TrainingArguments(
-            output_dir=str(model_dir),
-            per_device_train_batch_size=2,
-            gradient_accumulation_steps=4,
-            warmup_steps=5,
-            num_train_epochs=num_epochs,
-            learning_rate=learning_rate,
-            fp16=True,
-            logging_steps=10,
-            save_strategy="no",
-            optim="adamw_8bit",
+            output_dir=str(model_dir), per_device_train_batch_size=2, gradient_accumulation_steps=4,
+            warmup_steps=5, num_train_epochs=num_epochs, learning_rate=learning_rate,
+            fp16=True, logging_steps=10, save_strategy="no", optim="adamw_8bit",
         )
 
         trainer = SFTTrainer(
-            model=model,
-            tokenizer=tokenizer,
-            train_dataset=dataset,
-            args=training_args,
-            dataset_text_field="text",
-            max_seq_length=max_seq_length,
-            packing=False,
+            model=model, tokenizer=tokenizer, train_dataset=dataset,
+            args=training_args, dataset_text_field="text", max_seq_length=max_seq_length, packing=False,
         )
 
         train_result = run_operation(EXIT_TRAINING_ERROR, trainer.train)

@@ -1,5 +1,6 @@
 """Exercise the trainer as the container entry point, entirely offline."""
 
+import errno
 import io
 import os
 import runpy
@@ -17,7 +18,9 @@ class FailureExitTests(unittest.TestCase):
         self.run_tool = Mock(return_value=Mock(returncode=1, stderr="bad model"))
         self.cloud = Mock()
         self.bucket = self.cloud.storage.Client.return_value.bucket.return_value
-        self.download = self.bucket.blob.return_value.download_to_filename
+        self.download = self.bucket.blob.return_value.download_to_file
+        self.open = mock_open(read_data='{"messages":[]}\n')
+        self.sleep = Mock()
         self.trl = Mock()
         self.train = self.trl.SFTTrainer.return_value.train
         self.train.return_value = Mock(training_loss=0.25, global_step=1)
@@ -42,8 +45,8 @@ class FailureExitTests(unittest.TestCase):
             patch.object(Path, "exists", return_value=True, side_effect=exists_effect) as exists,
             patch.object(Path, "mkdir") as mkdir,
             patch("shutil.rmtree", side_effect=remove_effect) as remove,
-            patch("builtins.open", mock_open(read_data='{"messages":[]}\n')),
-            patch("time.sleep"),
+            patch("builtins.open", self.open),
+            patch("time.sleep", self.sleep),
             patch("subprocess.run", self.run_tool),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
@@ -87,7 +90,59 @@ class FailureExitTests(unittest.TestCase):
         self.download.side_effect = OSError("offline")
         self.check_failure(2, "OSError: offline")
         self.assertEqual(self.download.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [call(5), call(10)])
         self.train.assert_not_called()
+
+    def test_download_destination_full(self):
+        destination = "/tmp/training/data.jsonl"
+        error = OSError(errno.ENOSPC, "No space left on device", destination)
+        self.download.side_effect = error
+        self.check_failure(1, f"OSError: {error}")
+        self.open.assert_called_once_with(destination, "wb")
+        self.download.assert_called_once()
+        self.sleep.assert_not_called()
+        self.train.assert_not_called()
+
+    def check_buffered_destination_full(self, payload, *, on_close):
+        destination = "/tmp/training/data.jsonl"
+        raw = io.BytesIO()
+        failure = OSError(errno.ENOSPC, "No space left on device")
+        raw.write = Mock(side_effect=failure)
+        stream = io.BufferedWriter(raw, buffer_size=8)
+        self.open.return_value = stream
+        completed = Mock()
+
+        def download(output):
+            output.write(payload)
+            completed()
+
+        self.download.side_effect = download
+        expected = OSError(errno.ENOSPC, failure.strerror, destination)
+        self.check_failure(1, f"OSError: {expected}")
+        self.open.assert_called_once_with(destination, "wb")
+        self.download.assert_called_once()
+        self.assertEqual(completed.called, on_close)
+        raw.write.assert_called_once()
+        self.assertTrue(stream.closed)
+        self.sleep.assert_not_called()
+        self.train.assert_not_called()
+
+    def test_destination_full_during_write(self):
+        self.check_buffered_destination_full(b'{"messages":[]}\n', on_close=False)
+
+    def test_destination_full_during_buffered_close(self):
+        self.check_buffered_destination_full(b"{}\n", on_close=True)
+
+    def test_download_disk_full_without_confirmed_destination(self):
+        for filename in (None, "/tmp/other.jsonl"):
+            with self.subTest(filename=filename):
+                self.download.reset_mock()
+                self.sleep.reset_mock()
+                error = OSError(errno.ENOSPC, "No space left on device", filename)
+                self.download.side_effect = error
+                self.check_failure(2, f"OSError: {error}")
+                self.assertEqual(self.download.call_count, 3)
+                self.assertEqual(self.sleep.call_args_list, [call(5), call(10)])
 
     def test_training_interrupted(self):
         self.train.side_effect = RuntimeError("training interrupted")
