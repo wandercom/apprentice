@@ -9,7 +9,10 @@ import pytest
 from apprentice.cli.serve import ApprenticeServer
 from apprentice.config_loader import EvaluatorConfig, FinetuningConfig
 from apprentice.evaluators import ExactMatchEvaluator, StructuredMatchEvaluator
-from apprentice.local_model_server import InferenceRequest, PromotionResult, PromotionStatus
+from apprentice.factory import RouterLocalAdapter
+from apprentice.local_model_server import (
+    InferenceRequest, InferenceSuccess, LocalBackendType, PromotionResult, PromotionStatus,
+)
 from apprentice.model_validator import PromotionDecision, ValidationConfig
 from apprentice.task_validation import TaskValidator, ValidationAudit
 from apprentice.training_data_store import TrainingDataStore, TrainingDataStoreConfig, TrainingExample
@@ -20,6 +23,9 @@ class StandIn:
         self.calls = []
         self.promotions = []
 
+    async def get_active_model(self):
+        return self.promotions[-1] if self.promotions else ""
+
     async def infer(self, request):
         assert isinstance(request, InferenceRequest)
         self.calls.append(request)
@@ -28,7 +34,11 @@ class StandIn:
         if request.model_id == "offline":
             return SimpleNamespace(result_type="unavailable")
         text = "wrong" if request.model_id == "bad" else request.prompt
-        return SimpleNamespace(result_type="success", text=text)
+        return InferenceSuccess(
+            text=text, model_id="other" if request.model_id == "mismatch" else request.model_id,
+            tokens_generated=1, tokens_prompt=1, latency_ms=1.0,
+            backend=next(iter(LocalBackendType)), request_id=request.request_id or "sample",
+        )
 
     async def promote_model(self, new_model_id, smoke_test_prompt):
         self.promotions.append(new_model_id)
@@ -70,13 +80,28 @@ def test_scores_and_prior_judgments(setup, tmp_path):
     assert changed.validation_result.prior_candidate_count == 0
 
 
-@pytest.mark.parametrize("candidate", ["broken", "offline"])
+@pytest.mark.parametrize("candidate", ["broken", "offline", "mismatch"])
 def test_incomplete_inference_rejects(setup, tmp_path, candidate):
     validator, task = setup
     record = asyncio.run(validator.validate_task(candidate, task, tmp_path))
     assert record.final_decision == PromotionDecision.REJECTED_EVALUATION_ERROR
+    assert record.validation_result.per_metric_scores == {}
     assert not record.promotion_attempted
     assert not validator.model_server.promotions
+
+
+def test_routing_follows_successful_promotion_only_when_enabled(setup, tmp_path):
+    validator, task = setup
+    client = validator.model_server
+    router = RouterLocalAdapter(client, "base", follow_active=True)
+    default_router = RouterLocalAdapter(client, "base")
+    request = SimpleNamespace(prompt="sample", request_id="test")
+    assert asyncio.run(router.call(request)).model_id == "base"
+    asyncio.run(validator.validate_task("good", task, tmp_path))
+    assert asyncio.run(router.call(request)).model_id == "good"
+    asyncio.run(validator.validate_task("mismatch", task, tmp_path))
+    assert asyncio.run(router.call(request)).model_id == "good"
+    assert asyncio.run(default_router.call(request)).model_id == "base"
 
 
 def test_not_enough_pairs(setup, tmp_path):

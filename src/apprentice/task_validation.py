@@ -111,6 +111,8 @@ class TaskValidator(ModelValidator):
                     result = await self.model_server.infer(InferenceRequest(prompt=pair.input, model_id=candidate_id))
                     if result.result_type != "success":
                         raise RuntimeError("Candidate inference unavailable")
+                    if result.model_id != candidate_id:
+                        raise RuntimeError("Inference response did not match the candidate model ID")
                     for label, (evaluator, config) in metrics.items():
                         score = evaluator.evaluate(
                             response(name, result.text, pair.timestamp, config),

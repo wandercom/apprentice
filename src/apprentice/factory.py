@@ -169,17 +169,21 @@ class RouterSamplingAdapter:
 class RouterLocalAdapter:
     """Adapts OllamaClient to the Router's LocalModelBackend protocol."""
 
-    def __init__(self, ollama: Any, model_name: str):
+    def __init__(self, ollama: Any, model_name: str, *, follow_active: bool = False):
         self._ollama = ollama
         self._model_name = model_name
+        self._follow_active = follow_active
 
     async def call(self, request: Any) -> Any:
         from apprentice.local_model_server import InferenceRequest, InferenceSuccess
         from apprentice.router import ModelResponse
 
+        model_id = self._model_name
+        if self._follow_active:
+            model_id = await self._ollama.get_active_model() or model_id
         infer_req = InferenceRequest(
             prompt=request.prompt,
-            model_id=self._model_name,
+            model_id=model_id,
             request_id=request.request_id,
         )
         result = await self._ollama.infer(infer_req)
@@ -580,12 +584,13 @@ async def build_from_config(config_path: str) -> Any:
         confidence_engine, [t.task_name for t in cfg.tasks], tds, ollama_client,
     )
     sampling_adapter = RouterSamplingAdapter(sampling_scheduler, confidence_adapter, budget_adapter)
+    enabled = cfg.finetuning.enable_validation_and_promotion
     router = RequestRouter(
         config=RouterConfig(),
         budget_manager=budget_adapter,
         confidence_engine=confidence_adapter,
         sampling_scheduler=sampling_adapter,
-        local_model_backend=RouterLocalAdapter(ollama_client, cfg.local_model.model_name),
+        local_model_backend=RouterLocalAdapter(ollama_client, cfg.local_model.model_name, follow_active=enabled),
         remote_model_backend=RouterRemoteAdapter(remote_client, require_pii_guard=True),
         training_data_collector=RouterTrainingAdapter(tds),
         audit_logger=RouterAuditAdapter(audit_logger),
@@ -638,7 +643,6 @@ async def build_from_config(config_path: str) -> Any:
     from apprentice.model_validator import ModelValidator, ValidationConfig
     from apprentice.task_validation import TaskValidator, ValidationAudit
 
-    enabled = cfg.finetuning.enable_validation_and_promotion
     validator_type = TaskValidator if enabled else ModelValidator
     model_validator = validator_type(
         config=ValidationConfig(),
