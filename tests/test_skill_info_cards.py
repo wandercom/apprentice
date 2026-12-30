@@ -6,7 +6,7 @@ import random
 import sys
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from apprentice.wos_models import SkillInfo
 
@@ -16,14 +16,33 @@ def test_overflow_cannot_round_trip_as_null(literal):
     raw = '{"name":"","phase":"","confidence":' + literal + '}'
     with pytest.raises(ValidationError) as error:
         SkillInfo.model_validate_json(raw)
-    assert error.value.errors()[0]["loc"] == ("confidence",)
+    # Older JSON parsers reject the number before field validation.
+    detail = error.value.errors()[0]
+    assert (detail["loc"], detail["type"]) in {
+        ((), "json_invalid"),
+        (("confidence",), "finite_number"),
+    }
+
+
+def read_card(raw):
+    data = json.loads(raw)
+    value = data.get("confidence")
+    if isinstance(value, float) and 0 < abs(value) < sys.float_info.min:
+        # Some early v2 parsers reject subnormal literals even for a plain float.
+        # Probe independently so a SkillInfo validation error always fails the test.
+        try:
+            TypeAdapter(float).validate_json(json.dumps(value))
+        except ValidationError as error:
+            assert error.errors()[0]["type"] == "json_invalid"
+            return SkillInfo.model_validate(data)
+    return SkillInfo.model_validate_json(raw)
 
 
 def check_card(card, expected):
     assert card.model_dump() == expected
     raw = card.model_dump_json()
     assert json.loads(raw) == expected
-    restored = SkillInfo.model_validate_json(raw)
+    restored = read_card(raw)
     assert restored.model_dump() == expected
     return restored
 
@@ -70,7 +89,7 @@ def test_independent_card_histories(seed):
                 SkillInfo.model_validate_json(raw)
             assert error.value.errors()[0]["loc"] == (invalid,)
         else:
-            cards[index] = SkillInfo.model_validate_json(raw)
+            cards[index] = read_card(raw)
             assert ("confidence" in cards[index].model_fields_set) == ("confidence" in payload)
             expected[index] = {"confidence": None, **payload}
             histories[index].append(patch)
@@ -81,5 +100,5 @@ def test_independent_card_histories(seed):
             replay = SkillInfo(**initial[i])
             for change in histories[i]:
                 data = replay.model_dump(exclude={"confidence"})
-                replay = SkillInfo.model_validate_json(json.dumps(data | change))
+                replay = read_card(json.dumps(data | change))
             check_card(replay, expected[i])
