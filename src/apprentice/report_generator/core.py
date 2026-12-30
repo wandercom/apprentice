@@ -7,6 +7,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
+
 from .models import (
     SystemReport,
     ReportConfig,
@@ -231,17 +233,14 @@ class WebhookDelivery:
             except Exception as e:
                 duration_ms = int((time.time() - start_time) * 1000)
 
-                # Determine error type
-                error_str = str(e).lower()
-
-                # Check for timeout
-                if 'timeout' in error_str or 'timed out' in error_str:
+                if isinstance(e, (httpx.TimeoutException, TimeoutError)):
+                    detail = str(e).strip() or f"Exceeded the {timeout_seconds}s limit"
                     return DeliveryResult(
                         status=DeliveryStatus.timeout,
                         http_status_code=0,
                         url=webhook_url,
                         attempt_timestamp=attempt_timestamp,
-                        error_message=f"Request timeout: {e}",
+                        error_message=f"Request timeout: {detail}",
                         duration_ms=duration_ms,
                     )
 
