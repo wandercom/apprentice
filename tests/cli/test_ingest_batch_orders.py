@@ -3,7 +3,9 @@
 import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from random import Random
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +13,21 @@ import pytest
 from apprentice import config_loader
 from apprentice.cli.cli import execute_ingest
 from apprentice.cli.cli_models import IngestArgs
+from apprentice.training_data_store import TrainingDataStore
+
+
+@contextmanager
+def require_overlapping_imports():
+    barrier = Barrier(2, timeout=2)
+    add_examples = TrainingDataStore.add_examples
+
+    def synchronized_add(store, examples):
+        barrier.wait()
+        return add_examples(store, examples)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(TrainingDataStore, "add_examples", synchronized_add)
+        yield
 
 
 @pytest.fixture
@@ -104,10 +121,11 @@ def test_batch_orders(seed, tmp_path, ingest):
 
                 if action == "concurrent":
                     other = [example("sort_b", 1000 + step)]
-                    left = pool.submit(ingest, primary, batch)
-                    right = pool.submit(ingest, independent, other)
-                    result = left.result()
-                    reports.append((right.result(), other))
+                    with require_overlapping_imports():
+                        left = pool.submit(ingest, primary, batch)
+                        right = pool.submit(ingest, independent, other)
+                        result = left.result()
+                        reports.append((right.result(), other))
                     other_history.extend(other)
                 else:
                     result = ingest(primary, batch)
