@@ -5,14 +5,15 @@ Orchestrates the fine-tuning process with pluggable backends (Unsloth, OpenAI, H
 Manages model versions, handles failures, and provides full provenance tracking.
 """
 
+import fcntl
 import json
+import os
 import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
 from typing import Any, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -361,12 +362,9 @@ class LocalNoOpBackend(FineTuneBackend):
 class ModelVersionStore:
     """Persistent storage for ModelVersion artifacts."""
 
-    # Multiple instances can write the same file, including through aliases.
-    _save_lock = Lock()
-
     def __init__(self, store_path: str):
         """Initialize the store from its JSON file."""
-        self.store_path = Path(store_path)
+        self.store_path = Path(store_path).resolve()
         self._versions = self._load()
 
     def _load(self) -> dict[str, dict]:
@@ -382,14 +380,12 @@ class ModelVersionStore:
     def _write_snapshot(self, versions: dict[str, dict]) -> None:
         """Replace the store only after the complete snapshot closes successfully."""
         try:
-            target = self.store_path.resolve()
-            target.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(
-                mode="w", dir=target.parent, delete_on_close=False
+                mode="w", dir=self.store_path.parent, delete_on_close=False
             ) as f:
                 json.dump({"versions": versions}, f, indent=2)
                 f.close()
-                Path(f.name).replace(target)
+                Path(f.name).replace(self.store_path)
         except IOError as e:
             raise IOError(f"IOError writing model version to disk: {e}")
 
@@ -409,15 +405,20 @@ class ModelVersionStore:
         self._save(model_version)
 
     def _save(self, version: ModelVersion) -> None:
-        with self._save_lock:
-            # A path like missing/../versions.json must also work before resolution.
-            self.store_path.parent.mkdir(parents=True, exist_ok=True)
-            versions = self._load()
-            if version.version_id in versions:
+        parent = self.store_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        # Lock the directory because atomic replacement changes the file inode.
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            self._versions = self._load()
+            if version.version_id in self._versions:
                 raise ValueError(f"Duplicate version_id: {version.version_id}")
-            versions[version.version_id] = version.model_dump()
+            versions = {**self._versions, version.version_id: version.model_dump()}
             self._write_snapshot(versions)
             self._versions = versions
+        finally:
+            os.close(directory)
 
     def get_model_version(self, version_id: str) -> ModelVersion:
         """Retrieve a specific ModelVersion by its version_id.

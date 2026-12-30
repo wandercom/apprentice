@@ -133,6 +133,19 @@ def test_retry_preserves_intervening_save_from_another_store(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
+def test_failed_save_refreshes_records_from_another_store(tmp_path):
+    manifests = {}
+    path = str(tmp_path / "versions.json")
+    store = ModelVersionStore(path)
+    first = prepare_version(tmp_path, 0, ["p1"], manifests)
+    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    save_version(ModelVersionStore(path), first)
+    fail_save(store, second)
+    check_store(store, [first], [second], manifests)
+    save_version(store, second)
+    check_store(store, [first, second], [], manifests)
+
+
 def test_reopen_through_missing_parent_traversal(tmp_path):
     manifests = {}
     store = ModelVersionStore(str(tmp_path / "missing" / ".." / "versions.json"))
@@ -141,17 +154,19 @@ def test_reopen_through_missing_parent_traversal(tmp_path):
     check_store(store, [version], [], manifests)
 
 
-def test_save_through_relative_symlink_updates_backing_store(tmp_path):
+@pytest.mark.parametrize("destination", ["versions.json", "missing/../versions.json"])
+def test_save_through_relative_symlink_updates_backing_store(tmp_path, destination):
     manifests = {}
     target = tmp_path / "versions.json"
     first = prepare_version(tmp_path, 0, ["p1"], manifests)
     save_version(ModelVersionStore(str(target)), first)
     link = tmp_path / "current.json"
-    link.symlink_to(target.name)
+    link.symlink_to(destination)
     store = ModelVersionStore(str(link))
     second = prepare_version(tmp_path, 1, ["p2"], manifests)
     save_version(store, second)
     assert link.is_symlink()
+    check_store(ModelVersionStore(str(link)), [first, second], [], manifests)
     check_store(store, [first, second], [], manifests)
     check_store(ModelVersionStore(str(target)), [first, second], [], manifests)
 
