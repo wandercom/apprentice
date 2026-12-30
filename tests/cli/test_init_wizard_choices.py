@@ -18,6 +18,8 @@ from apprentice.cli.init_wizard import run_wizard
 )
 def test_wizard_evaluator_choice(answers, expected, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
+    # Keep unresolved API keys from the generated config out of shared loader state.
+    monkeypatch.setattr("apprentice.config_loader.load_config", lambda path, env: None)
     responses = iter(answers)
     prompts = []
 
