@@ -5,6 +5,7 @@ Wires all 9 components together following a strict initialization DAG.
 Teardown occurs in reverse order. No global mutable state is exposed publicly.
 """
 
+import asyncio
 import logging
 import uuid
 from contextlib import AsyncExitStack
@@ -564,6 +565,7 @@ async def shutdown_composition_root(
     """Tear down all components in reverse DAG order."""
     component_errors = {}
     components_ok = []
+    cancellation = None
 
     logger.info("Shutdown started")
 
@@ -586,18 +588,13 @@ async def shutdown_composition_root(
                 if hasattr(comp, "audit_logger"):
                     al = comp.audit_logger
                     if hasattr(al, "flush") and callable(al.flush):
-                        await al.flush()
+                        try:
+                            await al.flush()
+                        except asyncio.CancelledError as exc:
+                            # Still close the logger even if flushing was interrupted.
+                            cancellation = cancellation or exc
                     if hasattr(al, "close") and callable(al.close):
                         await al.close()
-
-            elif cid == "training_pipeline":
-                pass  # No special shutdown
-
-            elif cid == "router":
-                pass  # No special shutdown
-
-            elif cid == "sampling_scheduler":
-                pass  # No special shutdown
 
             elif cid == "external_interfaces":
                 if hasattr(comp, "close") and callable(comp.close):
@@ -611,12 +608,11 @@ async def shutdown_composition_root(
                 if hasattr(comp, "force_persist") and callable(comp.force_persist):
                     await comp.force_persist()
 
-            elif cid == "config_and_registry":
-                pass  # No special shutdown
-
             components_ok.append(cid)
             logger.debug(f"Component {cid} shut down")
 
+        except asyncio.CancelledError as exc:
+            cancellation = cancellation or exc
         except Exception as e:
             component_errors[cid] = str(e)
             logger.error(f"Component {cid} shutdown failed: {e}")
@@ -628,6 +624,9 @@ async def shutdown_composition_root(
     except Exception as e:
         component_errors["exit_stack"] = str(e)
         logger.error(f"Exit stack close failed: {e}")
+
+    if cancellation is not None:
+        raise cancellation
 
     message = "Shutdown complete" if not component_errors else "Shutdown completed with errors"
     logger.info(message)
