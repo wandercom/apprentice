@@ -371,14 +371,14 @@ class PhaseManager:
         return self._task_states[task_id].current_phase
 
     def get_task_state(self, task_id: str) -> OptionalTaskPhaseState:
-        """
-        Returns the full TaskPhaseState for a given task.
-        Returns None if the task_id has never been evaluated.
-        """
+        """Return a snapshot with its own history list, or None for an unseen task."""
         if not task_id:
             raise ValueError("task_id must be a non-empty string.")
 
-        return self._task_states.get(task_id)
+        state = self._task_states.get(task_id)
+        if state is None:
+            return None
+        return state.model_copy(update={"transition_history": state.transition_history.copy()})
 
     def get_transition_history(self, task_id: str) -> PhaseTransitionList:
         """
