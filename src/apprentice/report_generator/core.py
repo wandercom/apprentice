@@ -290,6 +290,8 @@ class WebhookDelivery:
                     detail = str(exc).strip() or f"Exceeded the {timeout_seconds}s limit"
                     return result(DeliveryStatus.timeout, message=f"Request timeout: {detail}")
                 detail = str(exc)
+                if isinstance(exc, (httpx.ConnectError, httpcore.ConnectError)) and not detail.strip():
+                    detail = "Webhook connection failed"
                 return result(DeliveryStatus.failure, message=detail if detail.strip() else type(exc).__name__)
         except Exception as exc:
             return result(DeliveryStatus.failure, message=f"Unexpected error: {exc}")
