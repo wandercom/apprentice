@@ -235,13 +235,13 @@ class WebhookDelivery:
                 error_str = str(e).lower()
 
                 # Check for timeout
-                if 'timeout' in error_str or 'timed out' in error_str:
+                if isinstance(e, TimeoutError) or 'timeout' in error_str or 'timed out' in error_str:
                     return DeliveryResult(
                         status=DeliveryStatus.timeout,
                         http_status_code=0,
                         url=webhook_url,
                         attempt_timestamp=attempt_timestamp,
-                        error_message=f"Request timeout: {e}",
+                        error_message=f"Request timeout: {e}" if error_str else "Request timeout",
                         duration_ms=duration_ms,
                     )
 
