@@ -854,3 +854,18 @@ def test_structured_field_presence(left, right, strict_score, legacy_score):
     assert evaluator.evaluate(local, remote, config).score == legacy_score
     strict = config.model_copy(update={"strict_structured_match": True})
     assert evaluator.evaluate(local, remote, strict).score == strict_score
+
+
+def test_deep_structured_match():
+    common = {"a": "2025-01-01T00:00:00+06:00", "b": "", "c": 1}
+
+    def response(leaf):
+        nested = json.loads("[" * 400 + leaf + "]" * 400)
+        return make_task_response(fields={**common, "d": nested})
+
+    config = TaskEvaluatorConfig(
+        evaluator_type="structured_match", match_fields=list("abcd"), strict_structured_match=True,
+    )
+    evaluator = StructuredMatchEvaluator()
+    assert evaluator.evaluate(response("0"), response("0"), config).score == 1.0
+    assert evaluator.evaluate(response("0"), response("false"), config).score == 0.75
