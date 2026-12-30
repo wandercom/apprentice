@@ -45,10 +45,10 @@ def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
 
 
 def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
-    """Abort on startup cleanup errors and only warn during final cleanup."""
     try:
         if work_dir.exists():
             shutil.rmtree(str(work_dir))
+            required = False  # Reporting success is best effort even at startup.
             print(f"[trainer] Cleaned up {work_dir}")
     except Exception as e:
         if required:

@@ -6,6 +6,7 @@ import json
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from itertools import chain, repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -63,31 +64,25 @@ class TrainerTests(unittest.TestCase):
         self.convert, self.quantize = root / "convert.py", root / "quantize"
         for tool in (self.convert, self.quantize):
             tool.touch()
-        self.env = {
-            "GCS_BUCKET": "test-bucket", "GCS_PREFIX": "runs", "RUN_ID": "r2",
-            "BASE_MODEL": "tiny", "QUANTIZATION_TYPE": "Q8_0", "LLAMA_CPP_PATH": str(self.quantize),
-        }
+        self.env = {"GCS_BUCKET": "test-bucket", "GCS_PREFIX": "runs", "RUN_ID": "r2",
+            "BASE_MODEL": "tiny", "QUANTIZATION_TYPE": "Q8_0", "LLAMA_CPP_PATH": str(self.quantize)}
         paths = {"/tmp/training": self.work, str(self.quantize): self.quantize,
                  "/opt/llama.cpp/convert_hf_to_gguf.py": self.convert}
         self.start_patch(patch.object(train, "Path", side_effect=paths.__getitem__))
         self.start_patch(patch.object(train, "os", SimpleNamespace(environ=self.env)))
         self.clock = self.start_patch(patch.object(train, "time"))
         self.clock.monotonic.side_effect = [100, 112]
-        self.run_tool = self.start_patch(patch.object(train, "subprocess")).run
-        self.run_tool.side_effect = self.convert_model
+        self.run_tool = self.start_patch(patch.object(train, "subprocess", run=Mock(side_effect=self.convert_model))).run
         self.failed_tool, self.quantized = None, b"quantized model"
         self.data = ('{"messages":[{"role":"user","content":"red"}]}\n  \n'
                      '{"messages":[{"role":"user","content":"blue"}]}\n')
-        self.client, self.uploads = Mock(), {}
-        self.download = Mock(wraps=self.write_data)
-        self.model_upload = Mock(wraps=self.save_model)
-        self.metrics_upload = Mock(wraps=self.save_metrics)
+        self.client, self.uploads, self.download = Mock(), {}, Mock(wraps=self.write_data)
+        self.model_upload, self.metrics_upload = Mock(wraps=self.save_model), Mock(wraps=self.save_metrics)
         self.client.return_value.bucket.return_value.blob.side_effect = {
             "runs/r2/data.jsonl": SimpleNamespace(download_to_filename=self.download),
             "runs/r2/model.gguf": SimpleNamespace(upload_from_filename=self.model_upload),
             "runs/r2/metrics.json": SimpleNamespace(upload_from_filename=self.metrics_upload),
         }.__getitem__
-
         self.model, self.dataset, self.trainer = Mock(), Mock(), Mock()
         self.model.from_pretrained.return_value = (Mock(), Mock())
         self.model.get_peft_model.return_value.save_pretrained_merged.side_effect = self.save_merged
@@ -155,6 +150,14 @@ class TrainerTests(unittest.TestCase):
         self.download.assert_not_called()
         self.trainer.assert_not_called()
 
+    def test_cleanup_output_failure_allows_training(self):
+        self.data, stdout = self.data.splitlines()[0], Mock(wraps=io.StringIO())
+        stdout.write.side_effect = chain([BlockingIOError("blocked")], repeat(DEFAULT))
+        with redirect_stdout(stdout), redirect_stderr(io.StringIO()) as stderr:
+            train.main(exit_on_error=True)
+        self.assertIn(f"Warning: cleanup of {self.work} failed: blocked", stderr.getvalue())
+        self.assertEqual(set(self.uploads), {"model", "metrics"})
+
     def test_missing_configuration(self):
         for name in ("GCS_BUCKET", "GCS_PREFIX", "RUN_ID"):
             with self.subTest(name=name), patch.dict(self.env):
@@ -185,8 +188,7 @@ class TrainerTests(unittest.TestCase):
         self.check_empty_data(" \n\t\n")
 
     def check_tool_failure(self, tool, status, calls):
-        self.failed_tool = tool
-        self.failure_status = status
+        self.failed_tool, self.failure_status = tool, status
         self.assert_exit(4, "tool error")
         self.assertEqual(self.run_tool.call_count, calls)
         self.assertFalse(self.work.exists())
@@ -238,11 +240,9 @@ class TrainerTests(unittest.TestCase):
         self.assertEqual(self.uploads["metrics"], {
             "final_loss": 0.25, "num_steps": 7, "num_epochs_completed": 3.0,
             "training_duration_seconds": 12,
-            "additional_metrics": {
-                "gguf_size_bytes": len(b"quantized model"), "quantization_type": "Q8_0",
-                "lora_rank": 16, "learning_rate": 0.0002,
-                "num_examples": 2, "base_model": "tiny",
-            },
+            "additional_metrics": {"gguf_size_bytes": len(b"quantized model"),
+                "quantization_type": "Q8_0", "lora_rank": 16, "learning_rate": 0.0002,
+                "num_examples": 2, "base_model": "tiny"},
         })
         self.clock.sleep.assert_not_called()
         self.assertFalse(self.work.exists())
