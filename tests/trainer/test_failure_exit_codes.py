@@ -8,6 +8,7 @@ import sys
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
+from subprocess import run as run_child
 from unittest.mock import Mock, call, mock_open, patch
 
 
@@ -25,7 +26,9 @@ class FailureExitTests(unittest.TestCase):
         self.train = self.trl.SFTTrainer.return_value.train
         self.train.return_value = Mock(training_loss=0.25, global_step=1)
 
-    def run_trainer(self, *, expect_exit=False, exists_effect=None, remove_effect=None, stderr=None):
+    def run_trainer(
+        self, *, expect_exit=False, exists_effect=None, remove_effect=None, stderr=None, direct=False
+    ):
         unsloth = Mock()
         unsloth.FastLanguageModel.from_pretrained.return_value = (Mock(), Mock())
         modules = {
@@ -52,7 +55,10 @@ class FailureExitTests(unittest.TestCase):
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) if expect_exit else nullcontext() as error,
         ):
-            runpy.run_path(str(self.script), run_name="__main__")
+            if direct:
+                runpy.run_path(str(self.script))["main"]()
+            else:
+                runpy.run_path(str(self.script), run_name="__main__")
 
         return stdout, stderr, error, exists, mkdir, remove
 
@@ -62,6 +68,7 @@ class FailureExitTests(unittest.TestCase):
         )
         self.assertEqual(error.exception.code, code)
         self.assertIn(f"[trainer] FATAL: {diagnostic}", stderr.getvalue())
+        self.assertEqual(stderr.getvalue().count("[trainer] FATAL:"), 1)
         self.assertNotIn("[trainer] Done", stdout.getvalue())
         self.bucket.blob.return_value.upload_from_filename.assert_not_called()
         if exists_effect is not None:
@@ -72,7 +79,6 @@ class FailureExitTests(unittest.TestCase):
             self.assertIn(
                 "Warning: cleanup of /tmp/training failed: cleanup stat failed", stderr.getvalue()
             )
-            self.assertEqual(stderr.getvalue().count("[trainer] FATAL:"), 1)
             remove.assert_called_once_with("/tmp/training")
         elif code != 1:
             # Startup removes stale files and finally removes this run's files.
@@ -144,6 +150,20 @@ class FailureExitTests(unittest.TestCase):
                 self.assertEqual(self.download.call_count, 3)
                 self.assertEqual(self.sleep.call_args_list, [call(5), call(10)])
 
+    def test_trainer_initialization_failure(self):
+        self.trl.SFTTrainer.side_effect = RuntimeError("out of memory")
+        self.check_failure(3, "RuntimeError: out of memory")
+        self.trl.SFTTrainer.assert_called_once()
+        self.train.assert_not_called()
+        self.run_tool.assert_not_called()
+
+    def test_direct_main_propagates_trainer_initialization_failure(self):
+        failure = RuntimeError("out of memory")
+        self.trl.SFTTrainer.side_effect = failure
+        with self.assertRaises(RuntimeError) as error:
+            self.run_trainer(direct=True)
+        self.assertIs(error.exception, failure)
+
     def test_training_interrupted(self):
         self.train.side_effect = RuntimeError("training interrupted")
         self.check_failure(3, "RuntimeError: training interrupted")
@@ -173,6 +193,22 @@ class FailureExitTests(unittest.TestCase):
 
     def test_conversion_failed(self):
         self.check_failure(4, "HF-to-GGUF conversion failed:\nbad model")
+
+    def fail_with_invalid_stderr(self, command, **kwargs):
+        if command[0] == "python" and self.quantizer_fails:
+            return Mock(returncode=0)
+        child = r"import os, sys; os.write(2, b'bad \xff model'); sys.exit(7)"
+        return run_child([sys.executable, "-c", child], **kwargs)
+
+    def test_converter_invalid_stderr(self):
+        self.quantizer_fails = False
+        self.run_tool.side_effect = self.fail_with_invalid_stderr
+        self.check_failure(4, "HF-to-GGUF conversion failed:\nbad \ufffd model")
+
+    def test_quantizer_invalid_stderr(self):
+        self.quantizer_fails = True
+        self.run_tool.side_effect = self.fail_with_invalid_stderr
+        self.check_failure(4, "Quantization failed:\nbad \ufffd model")
 
     def test_converted_output_stat_denied(self):
         self.run_tool.return_value = Mock(returncode=0)
