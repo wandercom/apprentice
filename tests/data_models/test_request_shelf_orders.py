@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone, tzinfo
 from random import Random
+from zoneinfo import ZoneInfo
 
 import pytest
 from pydantic import ValidationError
@@ -39,6 +40,20 @@ def test_constructor_rejects_missing_offset():
 def test_validate_model_reports_missing_offset():
     errors = validate_model(order("p0", MissingOffset()), "TaskRequest")
     assert [error.field for error in errors] == ["created_at"]
+
+
+@pytest.mark.parametrize(("month", "hours"), [(1, -5), (7, -4)])
+def test_accepts_date_dependent_offset(month, hours):
+    zone = ZoneInfo("America/New_York")
+    assert zone.utcoffset(None) is None
+    data = order("p0", zone)
+    data["created_at"] = data["created_at"].replace(month=month)
+
+    request = TaskRequest(**data)
+    assert validate_model(data, "TaskRequest") == []
+    assert request.created_at.utcoffset() == timedelta(hours=hours)
+    restored = deserialize_model(serialize_model(request), "TaskRequest")
+    assert restored.created_at.isoformat() == data["created_at"].isoformat()
 
 
 @pytest.mark.parametrize("seed", range(10))
