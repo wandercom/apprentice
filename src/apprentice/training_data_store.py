@@ -13,6 +13,7 @@ import struct
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
+from threading import Lock
 from typing import Any, Iterator, List
 
 from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict
@@ -139,6 +140,7 @@ class TrainingDataStore:
         """Initialize an empty store. Must call initialize() before use."""
         self._config: TrainingDataStoreConfig | None = None
         self._counts: dict[str, int] = {}  # task_type -> total count
+        self._counts_lock = Lock()
 
     def initialize(self, config: TrainingDataStoreConfig) -> None:
         """Initialize the store with the given configuration.
@@ -352,9 +354,16 @@ class TrainingDataStore:
     def _update_counts(self, task_type: str) -> tuple[int, int]:
         """Use the actual split totals and preserve other writers' task counts."""
         training, validation = self._compute_split_counts(task_type)
-        self._load_counts()
-        self._counts[task_type] = training + validation
-        self._save_counts()
+        total = training + validation
+        with self._counts_lock:
+            self._load_counts()
+            saved = self._counts.get(task_type)
+            if isinstance(saved, int) and saved > total:
+                # Another writer may have finished after our scan, or the
+                # file may have shrunk. Recheck before lowering the count.
+                total = sum(self._compute_split_counts(task_type))
+            self._counts[task_type] = total
+            self._save_counts()
         return training, validation
 
     def _load_or_reconcile_counts(self, counts_path: str) -> dict[str, int]:

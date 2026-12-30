@@ -1,5 +1,6 @@
 """Compare acknowledged writes, independently decoded JSONL and public store views."""
 
+import json
 from collections import Counter
 from random import Random
 
@@ -137,6 +138,42 @@ def test_reopen_after_removing_populated_file(tmp_path):
 
 def test_independent_writers_share_one_task(tmp_path):
     _exercise(tmp_path, [("two_writers", "alpha")])
+
+
+@pytest.mark.parametrize("overlap", [False, True], ids=["sequential", "overlap"])
+@pytest.mark.parametrize("bulk", [False, True], ids=["single", "batch"])
+def test_writer_finishing_last_preserves_newer_count(tmp_path, monkeypatch, bulk, overlap):
+    store = _open_store(tmp_path)
+
+    def write(output):
+        example = TrainingExample(
+            task_type="alpha",
+            input="x",
+            output=output,
+            timestamp="2025-01-01T00:00:00Z",
+            metadata={},
+        )
+        return store.add_examples([example])[0] if bulk else store.add_example(example)
+
+    compute = store._compute_split_counts
+
+    def pause_after_scan(task):
+        counts = compute(task)
+        monkeypatch.setattr(store, "_compute_split_counts", compute)
+        assert write("B").example_count == 2
+        return counts
+
+    if overlap:
+        monkeypatch.setattr(store, "_compute_split_counts", pause_after_scan)
+    assert write("A").example_count == 1
+    if not overlap:
+        assert write("B").example_count == 2
+
+    assert [row.output for row in store.iter_training_examples("alpha")] == ["A", "B"]
+    assert store.iter_validation_examples("alpha") == []
+    assert json.loads((tmp_path / "_counts.json").read_text(encoding="utf-8")) == {"alpha": 2}
+    count = store.get_example_count("alpha")
+    assert (count.total, count.training, count.validation) == (2, 2, 0)
 
 
 def test_reopen_with_only_empty_object(tmp_path):
