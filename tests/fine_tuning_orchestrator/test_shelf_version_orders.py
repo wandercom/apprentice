@@ -17,21 +17,17 @@ from src.fine_tuning_orchestrator import FineTuneRequest, LocalNoOpBackend, Mode
 
 
 @pytest.fixture
-def manifests():
-    return {}
+def manifests(): return {}
 
 
 @pytest.fixture
-def store(tmp_path):
-    return ModelVersionStore(str(tmp_path / "versions.json"))
+def store(tmp_path): return ModelVersionStore(str(tmp_path / "versions.json"))
 
 
 def prepare_version(root, index, example_ids, manifests):
     expected_ids = example_ids.copy()
-    examples = [TrainingExample(
-        example_id=eid, user_prompt=f"Repeat {eid}", assistant_response=eid,
-        collected_at="2025-01-01T00:00:00+00:00", source="test",
-    ) for eid in example_ids]
+    examples = [TrainingExample(example_id=eid, user_prompt=f"Repeat {eid}", assistant_response=eid,
+                                collected_at="2025-01-01T00:00:00+00:00", source="test") for eid in example_ids]
     request = FineTuneRequest(run_id=f"b{index}", base_model="toy", training_examples=examples)
     version = LocalNoOpBackend(str(root / "artifacts")).fine_tune(request)
     assert isinstance(version, ModelVersion)
@@ -87,7 +83,7 @@ def check_store(store, saved, pending, manifests):
 
 
 @pytest.mark.parametrize("mask,keep_mask,target", [
-    (None, False, None), (0o777, False, "os.fchmod"), *((m, k, "json.dump") for m in (0o222, 0o777) for k in (False, True)),
+    (0o222, False, None), (None, False, None), (0o777, False, "os.fchmod"), *((m, k, "json.dump") for m in (0o222, 0o777) for k in (False, True)),
 ])
 def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, mask, keep_mask, target):
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
@@ -97,7 +93,9 @@ def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, mask, 
             fail_save(store, version)
         else:
             cleanup.callback(os.umask, os.umask(mask))
-            with patch(target, side_effect=OSError("write failed")), pytest.raises(OSError, match="write failed"):
+            if target is None:
+                store = ModelVersionStore(str(tmp_path / "new" / "nested" / "versions.json"))
+            with patch(target, side_effect=OSError("write failed")) if target else nullcontext(), pytest.raises(OSError, match="write failed" if target else None):
                 save_version(store, version)
             if not keep_mask:
                 cleanup.close()
@@ -121,7 +119,10 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path, manif
     third = prepare_version(tmp_path, 2, ["p4"], manifests)
     third.metadata["shape"] = (2, 3)
     save_version(store, third)
-    fail_save(store, prepare_version(tmp_path, 3, ["p5"], manifests))
+    fourth = prepare_version(tmp_path, 3, ["p5"], manifests)
+    fail_save(store, fourth)
+    assert store.get_model_version(third.version_id) == third
+    save_version(store, fourth)
     assert store.get_model_version(third.version_id) == third
 
 
@@ -192,8 +193,7 @@ def test_failed_save_refreshes_records_from_another_store(tmp_path, manifests, s
 
 @pytest.mark.parametrize("directory", ["store", "missing/.."])
 def test_save_and_reopen_in_directory(tmp_path, manifests, directory):
-    root = tmp_path / directory
-    version = prepare_version(tmp_path, 0, ["p1"], manifests)
+    root, version = tmp_path / directory, prepare_version(tmp_path, 0, ["p1"], manifests)
     if directory == "store":
         root.mkdir(mode=0o300)
     try:

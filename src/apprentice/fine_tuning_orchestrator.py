@@ -349,11 +349,29 @@ class _VersionFile:
     def __init__(self, path: str):
         self.store_path = Path(path)
 
+    @staticmethod
+    def _ensure_directory(directory: Path) -> None:
+        if directory.is_dir():
+            return
+        if directory != directory.parent:
+            _VersionFile._ensure_directory(directory.parent)
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            if not directory.is_dir():
+                raise
+            return
+        # A restrictive umask must not strand a directory that blocks retries.
+        if directory.stat().st_mode & 0o300 != 0o300:
+            with suppress(OSError):
+                directory.rmdir()
+            raise PermissionError(f"Cannot write to new version directory: {directory}")
+
     @contextmanager
     def locked(self):
         # Resolving first can hide a missing directory traversed before "..".
         for _ in range(40):
-            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_directory(self.store_path.parent)
             if not self.store_path.is_symlink():
                 break
             self.store_path = self.store_path.parent / self.store_path.readlink()
@@ -443,18 +461,23 @@ class ModelVersionStore:
     def _refresh(self) -> None:
         # A delayed read must not overwrite a newer save.
         previous, current = self._versions, self._load()
+        self._retain_metadata(previous, current)
+        with self._cache_lock:
+            if self._versions is previous:
+                self._versions = current
+
+    @staticmethod
+    def _retain_metadata(previous: dict, current: dict) -> None:
         # Keep Python metadata types when the persisted representation is unchanged.
         for key, record in previous.items():
             if key in current and json.dumps(record) == json.dumps(current[key]):
                 current[key] = record
-        with self._cache_lock:
-            if self._versions is previous:
-                self._versions = current
 
     def _save(self, version: ModelVersion) -> None:
         storage = self._storage
         with storage.locked():
             current = storage.load()
+            self._retain_metadata(self._versions, current)
             if version.version_id in current:
                 with self._cache_lock:
                     self._versions = current
