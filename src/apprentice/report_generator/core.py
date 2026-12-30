@@ -1,6 +1,7 @@
 """
 Core classes for report generation, formatting, and webhook delivery.
 """
+import asyncio
 import json
 import time
 import uuid
@@ -204,11 +205,17 @@ class WebhookDelivery:
 
             # Attempt HTTP POST
             try:
-                response = await self.client.post(
-                    webhook_url,
-                    json=json_data,
-                    timeout=timeout_seconds,
-                )
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout_seconds
+                async with asyncio.timeout_at(deadline):
+                    response = await self.client.post(
+                        webhook_url,
+                        json=json_data,
+                        timeout=timeout_seconds,
+                    )
+                # A transport can suppress cancellation or block the event loop.
+                if loop.time() >= deadline:
+                    raise TimeoutError
 
                 duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
 

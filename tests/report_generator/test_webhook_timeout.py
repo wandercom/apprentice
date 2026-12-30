@@ -1,3 +1,5 @@
+import asyncio
+
 import httpcore
 import httpx
 import pytest
@@ -105,6 +107,23 @@ async def test_dns_failure_with_timeout_in_hostname():
     assert result.status == DeliveryStatus.failure
     assert result.http_status_code == 0
     assert result.error_message == message
+
+
+@pytest.mark.asyncio
+async def test_late_no_content_times_out_without_retry():
+    attempts = 0
+
+    async def handler(request):
+        nonlocal attempts
+        attempts += 1
+        await asyncio.sleep(1.25)
+        return httpx.Response(204)
+
+    result = await deliver(handler, task_count=1, timeout_seconds=1)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+    assert attempts == 1
 
 
 @pytest.mark.asyncio
