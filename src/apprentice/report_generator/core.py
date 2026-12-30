@@ -186,7 +186,16 @@ class WebhookDelivery:
 
     async def _post(self, url, data, timeout, deadline):
         async def post():
-            return await self.client.post(url, json=data, timeout=timeout)
+            # Check completion here, before unrelated callbacks can delay the waiter.
+            try:
+                response = await self.client.post(url, json=data, timeout=timeout)
+            except Exception as exc:
+                if anyio.current_time() >= deadline:
+                    raise TimeoutError from exc
+                raise
+            if anyio.current_time() >= deadline:
+                raise TimeoutError
+            return response
 
         try:
             loop = asyncio.get_running_loop()
@@ -235,7 +244,7 @@ class WebhookDelivery:
         try:
             with trio.move_on_at(deadline) as wait:
                 await ready.wait()
-            if wait.cancelled_caught:
+            if wait.cancelled_caught and not ready.is_set():
                 raise TimeoutError
             if error is not None:
                 raise error
@@ -269,21 +278,15 @@ class WebhookDelivery:
             deadline = anyio.current_time() + timeout_seconds
             try:
                 response = await self._post(webhook_url, json_data, timeout_seconds, deadline)
-                # A blocked event loop can deliver a response before the overdue timer runs.
-                if anyio.current_time() >= deadline:
-                    raise TimeoutError
                 code = response.status_code
                 if 200 <= code <= 299:
                     return result(DeliveryStatus.success, code)
                 return result(DeliveryStatus.failure, code, f"Webhook returned non-2xx status code: {code}")
             except Exception as exc:
-                expired = anyio.current_time() >= deadline
-                if expired or isinstance(
-                    exc, (httpx.TimeoutException, httpcore.ReadTimeout, httpcore.WriteTimeout, TimeoutError)
-                ):
-                    detail = "" if expired else str(exc).strip()
-                    detail = detail or f"Exceeded the {timeout_seconds}s limit"
+                if isinstance(exc, (httpx.TimeoutException, httpcore.TimeoutException, TimeoutError)):
+                    detail = str(exc).strip() or f"Exceeded the {timeout_seconds}s limit"
                     return result(DeliveryStatus.timeout, message=f"Request timeout: {detail}")
-                return result(DeliveryStatus.failure, message=str(exc))
+                detail = str(exc)
+                return result(DeliveryStatus.failure, message=detail if detail.strip() else type(exc).__name__)
         except Exception as exc:
             return result(DeliveryStatus.failure, message=f"Unexpected error: {exc}")

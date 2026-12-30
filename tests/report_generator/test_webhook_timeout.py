@@ -86,6 +86,35 @@ async def test_httpcore_read_timeout():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (httpcore.ConnectTimeout("dial stalled"), "Request timeout: dial stalled"),
+        (httpcore.PoolTimeout(), "Request timeout: Exceeded the 2s limit"),
+    ],
+)
+async def test_httpcore_connection_and_pool_timeouts(error, message):
+    def handler(request):
+        raise error
+
+    result = await deliver(handler, timeout_seconds=2)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == message
+
+
+@pytest.mark.asyncio
+async def test_httpcore_connection_error_remains_failure():
+    def handler(request):
+        raise httpcore.ConnectError("connection refused")
+
+    result = await deliver(handler)
+    assert result.status == DeliveryStatus.failure
+    assert result.http_status_code == 0
+    assert result.error_message == "connection refused"
+
+
+@pytest.mark.asyncio
 async def test_read_timeout_without_message():
     def handler(request):
         raise httpx.ReadTimeout("")
@@ -96,6 +125,21 @@ async def test_read_timeout_without_message():
     assert result.error_message
     assert "timeout" in result.error_message.lower()
     assert "2s" in result.error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["", " \t\n", "  connection reset by peer  "])
+async def test_webhook_read_failure(message):
+    def handler(request):
+        raise httpx.ReadError(message)
+
+    result = await deliver(handler, task_count=1)
+    assert result.status == DeliveryStatus.failure
+    assert result.http_status_code == 0
+    if message.strip():
+        assert result.error_message == message
+    else:
+        assert "read" in result.error_message.lower()
 
 
 @pytest.mark.asyncio
@@ -164,11 +208,16 @@ async def test_no_content_after_suppressed_cancellation_is_timeout():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("task_count", "timeout_seconds"), [(0, 2), (1, 1)])
-async def test_no_content_is_success(task_count, timeout_seconds):
-    result = await deliver(
-        lambda request: httpx.Response(204), task_count=task_count, timeout_seconds=timeout_seconds
-    )
+@pytest.mark.parametrize(
+    ("task_count", "timeout_seconds", "block_after"), [(0, 2, False), (1, 1, False), (1, 1, True)]
+)
+async def test_no_content_is_success(task_count, timeout_seconds, block_after):
+    async def queue_delay(request):
+        asyncio.get_running_loop().call_soon(time.sleep, 1.1)
+        return httpx.Response(204)
+
+    handler = queue_delay if block_after else (lambda request: httpx.Response(204))
+    result = await deliver(handler, task_count=task_count, timeout_seconds=timeout_seconds)
     assert result.status == DeliveryStatus.success
     assert result.http_status_code == 204
     assert result.error_message is None
