@@ -1,5 +1,6 @@
 """Offline behavior tests for the container trainer."""
 
+import importlib.util
 import io
 import json
 import sys
@@ -10,10 +11,25 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock, call, patch
 
-from docker.trainer import train
+# The installed Docker SDK can shadow the repository's docker directory.
+spec = importlib.util.spec_from_file_location(
+    "offline_trainer", Path(__file__).resolve().parents[2] / "docker/trainer/train.py"
+)
+train = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(train)
 
 
 class RetryTests(unittest.TestCase):
+    @patch.object(train, "time")
+    def test_exhausts_custom_retry_limit(self, clock):
+        last = OSError("second")
+        operation = Mock(side_effect=[OSError(), last])
+        with self.assertRaises(OSError) as error:
+            train._retry(operation, retries=2)
+        self.assertIs(error.exception, last)
+        self.assertEqual(operation.call_count, 2)
+        clock.sleep.assert_called_once_with(2)
+
     @patch.object(train, "time")
     def test_returns_successful_result(self, clock):
         result = object()
@@ -87,6 +103,7 @@ class TrainerTests(unittest.TestCase):
 
         self.model = Mock()
         self.model.from_pretrained.return_value = (Mock(), Mock())
+        self.model.get_peft_model.return_value.save_pretrained_merged.side_effect = self.save_merged
         self.dataset = Mock()
         self.trainer = Mock()
         self.trainer.return_value.train.return_value = SimpleNamespace(training_loss=0.25, global_step=7)
@@ -104,9 +121,14 @@ class TrainerTests(unittest.TestCase):
         self.assertFalse((self.work / "stale").exists())
         Path(filename).write_text(self.data)
 
+    def save_merged(self, directory, tokenizer, save_method):
+        self.assertEqual(save_method, "merged_16bit")
+        (Path(directory) / "weights").write_bytes(b"merged model")
+
     def convert_model(self, args, **kwargs):
         if args[0] == "python":
             self.assertEqual(args[1:3], [str(self.convert), str(self.work / "merged")])
+            self.assertEqual((Path(args[2]) / "weights").read_bytes(), b"merged model")
             self.assertEqual(args[-2:], ["--outtype", "f16"])
             output = Path(args[args.index("--outfile") + 1])
             content = b"intermediate"
@@ -119,7 +141,8 @@ class TrainerTests(unittest.TestCase):
             content = b"quantized model"
             tool = "quantize"
         if tool == self.failed_tool:
-            return SimpleNamespace(returncode=9, stderr="tool error")
+            stderr = "tool error" if kwargs.get("capture_output") else None
+            return SimpleNamespace(returncode=self.failure_status, stderr=stderr)
         output.write_bytes(content)
         return SimpleNamespace(returncode=0)
 
@@ -172,17 +195,24 @@ class TrainerTests(unittest.TestCase):
     def test_whitespace_only(self):
         self.check_empty_data(" \n\t\n")
 
-    def test_conversion_failure(self):
-        self.failed_tool = "convert"
+    def check_tool_failure(self, tool, status, calls):
+        self.failed_tool = tool
+        self.failure_status = status
         self.assert_exit(4, "tool error")
-        self.run_tool.assert_called_once()
+        self.assertEqual(self.run_tool.call_count, calls)
         self.assertFalse(self.work.exists())
 
+    def test_conversion_failure(self):
+        self.check_tool_failure("convert", 9, 1)
+
+    def test_conversion_status_one(self):
+        self.check_tool_failure("convert", 1, 1)
+
     def test_quantization_failure(self):
-        self.failed_tool = "quantize"
-        self.assert_exit(4, "tool error")
-        self.assertEqual(self.run_tool.call_count, 2)
-        self.assertFalse(self.work.exists())
+        self.check_tool_failure("quantize", 9, 2)
+
+    def test_quantization_status_one(self):
+        self.check_tool_failure("quantize", 1, 2)
 
     def test_success(self):
         train.main()
