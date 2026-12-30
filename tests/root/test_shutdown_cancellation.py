@@ -9,11 +9,32 @@ from src.root.composition import shutdown_composition_root
 
 class TestShutdownCancellation(IsolatedAsyncioTestCase):
     async def test_cancel_during_audit_flush_finishes_teardown(self):
+        await self.check_shutdown(cancel_again=False)
+
+    async def test_repeat_cancellation_waits_for_exit_stack(self):
+        await self.check_shutdown(cancel_again=True)
+
+    async def check_shutdown(self, *, cancel_again):
         started = asyncio.Event()
+        closing = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def gated_cleanup():
+            closing.set()
+            await release.wait()
+            finished.set()
+
+        original = None
 
         async def flush():
+            nonlocal original
             started.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as exc:
+                original = exc
+                raise
 
         audit = SimpleNamespace(flush=flush, close=AsyncMock())
         external = SimpleNamespace(close=AsyncMock())
@@ -29,12 +50,39 @@ class TestShutdownCancellation(IsolatedAsyncioTestCase):
         lock = asyncio.Lock()
         await stack.enter_async_context(lock)
 
-        task = asyncio.create_task(shutdown_composition_root(components, stack))
-        await asyncio.wait_for(started.wait(), timeout=2)
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
+        stack.push_async_callback(gated_cleanup)
 
+        async def shutdown():
+            try:
+                await shutdown_composition_root(components, stack)
+            except asyncio.CancelledError as exc:
+                self.assertIs(exc, original)
+                self.assertTrue(finished.is_set())
+                self.assertFalse(lock.locked())
+                raise
+
+        with self.assertLogs("apprentice.root", level="DEBUG") as logs:
+            task = asyncio.create_task(shutdown())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                task.cancel("flush interrupted")
+                await asyncio.wait_for(closing.wait(), timeout=2)
+                if cancel_again:
+                    task.cancel("second cancellation")
+                done, _ = await asyncio.wait({task}, timeout=0.05)
+                self.assertFalse(done)
+                self.assertTrue(lock.locked())
+            finally:
+                release.set()
+
+            done, _ = await asyncio.wait({task}, timeout=2)
+            self.assertIn(task, done)
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertTrue(finished.is_set())
+        self.assertTrue(any("Audit flush cancelled" in line for line in logs.output))
+        self.assertFalse(any("Component reporting shut down" in line for line in logs.output))
         self.assertFalse(lock.locked())
         audit.close.assert_awaited_once_with()
         external.close.assert_awaited_once_with()
