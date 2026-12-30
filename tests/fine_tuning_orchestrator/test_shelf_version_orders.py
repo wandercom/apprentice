@@ -90,8 +90,10 @@ def check_store(store, saved, pending, manifests):
                 reader.get_model_version(version.version_id)
 
 
-@pytest.mark.parametrize("mask,keep_mask", [(None, False), (0o222, False), (0o777, False), (0o222, True), (0o777, True)])
-def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, mask, keep_mask):
+@pytest.mark.parametrize("mask,keep_mask,target", [
+    (None, False, None), (0o777, False, "os.fchmod"), *((m, k, "json.dump") for m in (0o222, 0o777) for k in (False, True)),
+])
+def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, mask, keep_mask, target):
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
     assert version.version_id == "noop-b0"
     with ExitStack() as cleanup:
@@ -99,7 +101,7 @@ def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, mask, 
             fail_save(store, version)
         else:
             cleanup.callback(os.umask, os.umask(mask))
-            with patch("json.dump", side_effect=OSError("write failed")), pytest.raises(OSError, match="write failed"):
+            with patch(target, side_effect=OSError("write failed")), pytest.raises(OSError, match="write failed"):
                 save_version(store, version)
             if not keep_mask:
                 cleanup.close()

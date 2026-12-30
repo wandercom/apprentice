@@ -12,7 +12,7 @@ import os
 import unicodedata
 import uuid
 from abc import ABC, abstractmethod
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -369,13 +369,13 @@ class _VersionFile:
         completed = False
         try:
             path = parent / f".{key}.lock"
-            try:
-                handle = path.open("x")
-            except FileExistsError:
-                handle = path.open("r")
-            with handle as lock:
-                if lock.mode == "x":  # Keep the owner able to retry even under umask 0777.
-                    os.fchmod(lock.fileno(), os.fstat(lock.fileno()).st_mode & 0o777 | 0o600)
+            if not path.exists():
+                # Publish only a usable lock, without replacing a concurrent creator's lock.
+                with NamedTemporaryFile(dir=parent) as candidate:
+                    os.fchmod(candidate.fileno(), 0o600)
+                    with suppress(FileExistsError):
+                        os.link(candidate.name, path)
+            with path.open("r") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 yield
                 completed = True
