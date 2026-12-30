@@ -12,7 +12,7 @@ import os
 import unicodedata
 import uuid
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -393,14 +393,17 @@ class _VersionFile:
     def write_snapshot(self, versions: dict[str, dict]) -> None:
         """Replace the store only after the complete snapshot closes successfully."""
         try:
-            with NamedTemporaryFile(mode="w", dir=self.store_path.parent, delete_on_close=False) as f:
-                json.dump({"versions": versions}, f, indent=2)
-                # Replacement alone checks directory permissions, not file writability.
-                if self.store_path.exists():
-                    with self.store_path.open("r+b") as current:
-                        os.fchmod(f.fileno(), os.fstat(current.fileno()).st_mode & 0o777)
-                f.close()
-                Path(f.name).replace(self.store_path)
+            with ExitStack() as cleanup:
+                with NamedTemporaryFile(mode="w", dir=self.store_path.parent, delete=False) as f:
+                    temporary = Path(f.name)
+                    cleanup.callback(temporary.unlink, missing_ok=True)
+                    json.dump({"versions": versions}, f, indent=2)
+                    # Replacement alone checks directory permissions, not file writability.
+                    if self.store_path.exists():
+                        with self.store_path.open("r+b") as current:
+                            os.fchmod(f.fileno(), os.fstat(current.fileno()).st_mode & 0o777)
+                temporary.replace(self.store_path)
+                cleanup.pop_all()  # Replacement consumed the temporary name.
         except IOError as e:
             raise IOError(f"IOError writing model version to disk: {e}")
 

@@ -35,15 +35,13 @@ def prepare_version(root, index, example_ids, manifests):
             collected_at="2025-01-01T00:00:00+00:00", source="test",
         ) for eid in example_ids
     ]
-    version = LocalNoOpBackend(str(root / "artifacts")).fine_tune(
-        FineTuneRequest(run_id=f"b{index}", base_model="toy", training_examples=examples)
-    )
+    request = FineTuneRequest(run_id=f"b{index}", base_model="toy", training_examples=examples)
+    version = LocalNoOpBackend(str(root / "artifacts")).fine_tune(request)
     assert isinstance(version, ModelVersion)
     manifest = Path(version.artifact_location) / "manifest.json"
     manifests[manifest] = expected_ids
     assert json.loads(manifest.read_text())["training_example_ids"] == expected_ids
     assert version.training_example_ids == expected_ids
-    # Give each run a distinct completion time even on a coarse clock.
     return version.model_copy(update={
         "started_at": "2025-01-02T00:00:00+00:00",
         "completed_at": f"2025-01-02T00:01:{index:02d}+00:00",
@@ -55,7 +53,6 @@ def prepare_pair(tmp_path, manifests):
 
 
 def save_version(store, expected):
-    # Keep the oracle independent of nested lists even on failed attempts.
     submitted = expected.model_copy(deep=True)
     try:
         store.save_model_version(submitted)
@@ -80,8 +77,7 @@ def fail_save(store, version):
         return real_os_open(path, flags, *args, **kwargs)
 
     with (
-        patch("builtins.open", fail_store_write),
-        patch("io.open", fail_store_write),
+        patch("builtins.open", fail_store_write), patch("io.open", fail_store_write),
         patch("os.open", fail_descriptor_write),
     ):
         with pytest.raises(OSError, match="injected store write failure"):
@@ -124,27 +120,35 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path, manif
     check_store(store, [first, second], [], manifests)
 
 
-def test_save_preserves_existing_store_permissions(tmp_path, manifests):
-    path = tmp_path / "versions.json"
-    store = ModelVersionStore(str(path))
+@pytest.mark.parametrize("revoke", [False, True])
+def test_save_preserves_existing_store_permissions(tmp_path, manifests, revoke):
+    store = ModelVersionStore(str(tmp_path / "versions.json"))
     first, second = prepare_pair(tmp_path, manifests)
     save_version(store, first)
-    path.chmod(0o640)
-    save_version(store, second)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    store.store_path.chmod(0o640)
+
+    def revoke_after_replace(src, dst, replace=os.replace):
+        replace(src, dst)
+        tmp_path.chmod(0o400)
+
+    try:
+        with patch("os.replace", revoke_after_replace) if revoke else nullcontext():
+            save_version(store, second)
+    finally:
+        tmp_path.chmod(0o700)
+    assert stat.S_IMODE(store.store_path.stat().st_mode) == 0o640
     check_store(store, [first, second], [], manifests)
 
 
 def test_read_only_store_rejects_save_until_writable(tmp_path, manifests):
-    path = tmp_path / "versions.json"
-    store = ModelVersionStore(str(path))
+    store = ModelVersionStore(str(tmp_path / "versions.json"))
     first, second = prepare_pair(tmp_path, manifests)
     save_version(store, first)
-    path.chmod(0o444)
+    store.store_path.chmod(0o444)
     with pytest.raises(OSError):
         save_version(store, second)
     check_store(store, [first], [second], manifests)
-    path.chmod(0o600)
+    store.store_path.chmod(0o600)
     save_version(store, second)
     check_store(store, [first, second], [], manifests)
 
@@ -155,7 +159,6 @@ def test_retry_preserves_intervening_save_from_another_store(tmp_path, manifests
     first, second = prepare_pair(tmp_path, manifests)
     fail_save(store, first)
     check_store(store, [], [first], manifests)
-    # A retry must contend with differently cased names even before the file exists.
     alias = ModelVersionStore(str(tmp_path / "MODEL_VERSIONS.json"))
     flock = fcntl.flock
     with alias._storage.locked(), patch("fcntl.flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB)):
@@ -168,10 +171,9 @@ def test_retry_preserves_intervening_save_from_another_store(tmp_path, manifests
 
 
 def test_failed_save_refreshes_records_from_another_store(tmp_path, manifests):
-    path = str(tmp_path / "versions.json")
-    store = ModelVersionStore(path)
+    store = ModelVersionStore(str(tmp_path / "versions.json"))
     first, second = prepare_pair(tmp_path, manifests)
-    save_version(ModelVersionStore(path), first)
+    save_version(ModelVersionStore(str(store.store_path)), first)
     fail_save(store, second)
     check_store(store, [first], [second], manifests)
     save_version(store, second)
@@ -193,10 +195,9 @@ def test_save_in_write_search_directory(tmp_path, manifests):
 
 def test_search_only_directory_refreshes_after_failed_save(tmp_path, manifests):
     root = tmp_path / "store"
-    path = str(root / "versions.json")
-    store = ModelVersionStore(path)
+    store = ModelVersionStore(str(root / "versions.json"))
     first, second = prepare_pair(tmp_path, manifests)
-    save_version(ModelVersionStore(path), first)
+    save_version(ModelVersionStore(str(store.store_path)), first)
     root.chmod(0o100)
     try:
         with pytest.raises(OSError):
@@ -269,8 +270,7 @@ def test_overlapping_saves_preserve_successes(tmp_path, manifests, failure):
 @pytest.mark.parametrize("seed", range(10))
 def test_version_save_orders(tmp_path, manifests, seed):
     rng = random.Random(seed)
-    path = tmp_path / "versions.json"
-    store = ModelVersionStore(str(path))
+    store = ModelVersionStore(str(tmp_path / "versions.json"))
     saved, pending = [], []
     batches = [["p1"], ["p2", "p1"], ["p3", "p2", "p4"]]
 
@@ -280,7 +280,7 @@ def test_version_save_orders(tmp_path, manifests, seed):
             weights=[4, 3, 2 if pending else 0, 1 if saved else 0, 1],
         )[0]
         if action == "reopen":
-            store = ModelVersionStore(str(path))
+            store = ModelVersionStore(str(tmp_path / "versions.json"))
         elif action == "duplicate":
             with pytest.raises(ValueError):
                 save_version(store, rng.choice(saved))
