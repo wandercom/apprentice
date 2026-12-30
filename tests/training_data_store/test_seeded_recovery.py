@@ -77,7 +77,7 @@ def append_concurrently(path, rows):
             ready.wait()
             # Isolate lost updates from overlapping writes to the JSON file.
             with save_lock:
-                save()
+                return save()
 
         with patch.object(writer, "_save_counts", synchronized_save):
             writer.add_example(row)
@@ -98,6 +98,32 @@ def test_concurrent_count_updates(tmp_path):
     rows = [example(0), example(1)]
     writer = append_concurrently(tmp_path, rows)
     check_store(writer, Counter(row.model_dump_json() for row in rows))
+
+
+@pytest.mark.parametrize("during_save", [True, False])
+def test_task_types_during_count_update(tmp_path, during_save):
+    store = open_store(tmp_path)
+    row = example(0)
+    observed = []
+
+    @contextmanager
+    def read_after_close(filename, mode, **kwargs):
+        with open(filename, mode, **kwargs) as stream:
+            yield stream
+        if during_save and mode == "w" and Path(filename) == tmp_path / "_counts.json.tmp":
+            observed.append(pool.submit(store.get_task_types).result(timeout=5))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with patch.object(storage, "open", read_after_close, create=True):
+            result = store.add_example(row)
+        if not during_save:
+            observed.append(pool.submit(store.get_task_types).result(timeout=5))
+
+    assert observed == [["sample"]]
+    assert (result.example_count, result.training_count, result.validation_count) == (1, 0, 1)
+    assert result.batch_ready is False
+    assert json.loads((tmp_path / "_counts.json").read_text(encoding="utf-8")) == {"sample": 1}
+    check_store(store, Counter([row.model_dump_json()]))
 
 
 @pytest.mark.parametrize("action", ["retry", "concurrent", "sequential"])

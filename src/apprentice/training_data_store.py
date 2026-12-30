@@ -140,7 +140,7 @@ class TrainingDataStore:
     def __init__(self):
         """Initialize an empty store. Must call initialize() before use."""
         self._config: TrainingDataStoreConfig | None = None
-        self._counts: dict[str, int] = {}  # task_type -> total count
+        self._pending_counts: dict[str, int] | None = None
 
     def initialize(self, config: TrainingDataStoreConfig) -> None:
         """Initialize the store with the given configuration.
@@ -205,7 +205,7 @@ class TrainingDataStore:
 
         # Update counts
         try:
-            self._save_counts()
+            counts = self._save_counts()
         except (OSError, IOError, PermissionError) as e:
             counts_path = self._get_counts_path()
             raise IOError(
@@ -213,7 +213,7 @@ class TrainingDataStore:
             )
 
         # Compute split counts
-        total = self._counts[task_type]
+        total = counts[task_type]
         training_count, validation_count = self._compute_split_counts(task_type)
 
         # Check batch readiness
@@ -251,9 +251,9 @@ class TrainingDataStore:
                 lines.append(json.dumps(ex.model_dump()) + "\n")
 
             self._append_lines(jsonl_path, "".join(lines))
-            self._save_counts()
+            counts = self._save_counts()
 
-            total = self._counts[task_type]
+            total = counts[task_type]
             training_count, validation_count = self._compute_split_counts(task_type)
             batch_ready = training_count >= self._config.fine_tune_batch_size
 
@@ -286,14 +286,14 @@ class TrainingDataStore:
 
         # Load counts
         try:
-            self._load_counts()
+            counts = self._load_counts()
         except (OSError, IOError, PermissionError) as e:
             counts_path = self._get_counts_path()
             raise IOError(
                 f"io_error_counts: Cannot read '{counts_path}': {e}"
             )
 
-        total = self._counts.get(task_type, 0)
+        total = counts.get(task_type, 0)
 
         if total == 0:
             return ExampleCount(
@@ -318,7 +318,7 @@ class TrainingDataStore:
             raise RuntimeError("Store not initialized")
 
         try:
-            self._load_counts()
+            counts = self._load_counts()
         except (OSError, IOError, PermissionError) as e:
             counts_path = self._get_counts_path()
             raise IOError(
@@ -326,7 +326,7 @@ class TrainingDataStore:
             )
 
         # Return sorted list of task types with count > 0
-        task_types = sorted([tt for tt, count in self._counts.items() if count > 0])
+        task_types = sorted([tt for tt, count in counts.items() if count > 0])
         return task_types
 
     # ------------------------------------------------------------------------
@@ -453,34 +453,43 @@ class TrainingDataStore:
                     )
         return count
 
-    def _save_counts(self) -> None:
+    def _save_counts(self) -> dict[str, int]:
         """Reconcile under the lock so a stale writer cannot overwrite newer totals."""
         counts_path = self._get_counts_path()
         try:
             with self._write_lock():
-                self._counts = self._load_or_reconcile_counts(counts_path)
+                counts = self._load_or_reconcile_counts(counts_path)
                 temp_path = counts_path + ".tmp"
-                with open(temp_path, "w", encoding="utf-8") as f:
-                    json.dump(self._counts, f, indent=2)
-                os.replace(temp_path, counts_path)
+                # Same-instance readers can already see the appended JSONL rows.
+                self._pending_counts = counts
+                try:
+                    with open(temp_path, "w", encoding="utf-8") as f:
+                        json.dump(counts, f, indent=2)
+                    os.replace(temp_path, counts_path)
+                finally:
+                    self._pending_counts = None
+                return counts
         except (OSError, IOError, PermissionError) as e:
             raise IOError(
                 f"io_error_counts: Cannot write '{counts_path}': {e}"
             )
 
-    def _load_counts(self) -> None:
-        """Reload counts from _counts.json."""
+    def _load_counts(self) -> dict[str, int]:
+        """Read the pending snapshot or reload the published counts."""
+        pending = self._pending_counts
+        if pending is not None:
+            return pending
         counts_path = self._get_counts_path()
         if os.path.exists(counts_path):
             try:
                 with open(counts_path, "r", encoding="utf-8") as f:
-                    self._counts = json.load(f)
+                    return json.load(f)
             except (json.JSONDecodeError, OSError, IOError, PermissionError) as e:
                 raise IOError(
                     f"io_error_counts: Cannot read '{counts_path}': {e}"
                 )
         else:
-            self._counts = {}
+            return {}
 
     def _iter_examples(
         self, task_type: str, split: SplitKind
