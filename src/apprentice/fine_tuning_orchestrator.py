@@ -384,12 +384,10 @@ class ModelVersionStore:
                 mode="w", dir=self.store_path.parent, delete_on_close=False
             ) as f:
                 json.dump({"versions": versions}, f, indent=2)
-                try:
-                    mode = self.store_path.stat().st_mode
-                except FileNotFoundError:
-                    pass  # New stores keep the temporary file's private mode.
-                else:
-                    os.fchmod(f.fileno(), mode & 0o777)
+                # Replacement alone checks directory permissions, not file writability.
+                if self.store_path.exists():
+                    with self.store_path.open("r+b") as current:
+                        os.fchmod(f.fileno(), os.fstat(current.fileno()).st_mode & 0o777)
                 f.close()
                 Path(f.name).replace(self.store_path)
         except IOError as e:
@@ -397,9 +395,6 @@ class ModelVersionStore:
 
     def save_model_version(self, model_version: ModelVersion) -> None:
         """Persist a ModelVersion artifact to durable storage.
-
-        Args:
-            model_version: The ModelVersion to save.
 
         Raises:
             ValueError: If a ModelVersion with the same version_id already exists.

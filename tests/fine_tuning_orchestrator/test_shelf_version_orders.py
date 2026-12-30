@@ -133,6 +133,22 @@ def test_save_preserves_existing_store_permissions(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
+def test_read_only_store_rejects_save_until_writable(tmp_path):
+    manifests = {}
+    path = tmp_path / "versions.json"
+    store = ModelVersionStore(str(path))
+    first = prepare_version(tmp_path, 0, ["p1"], manifests)
+    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    save_version(store, first)
+    path.chmod(0o444)
+    with pytest.raises(OSError):
+        save_version(store, second)
+    check_store(store, [first], [second], manifests)
+    path.chmod(0o600)
+    save_version(store, second)
+    check_store(store, [first, second], [], manifests)
+
+
 def test_retry_preserves_intervening_save_from_another_store(tmp_path):
     manifests = {}
     path = str(tmp_path / "model_versions.json")
