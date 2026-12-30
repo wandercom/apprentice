@@ -49,6 +49,22 @@ def test_valid_defaults_complete_setup(monkeypatch, capsys, generated_config):
     assert f"apprentice serve --config {path}" in output
 
 
+def test_piped_crlf_prompt_completes_setup(monkeypatch, capsys, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    answers = "\r\n" * 2 + "Classify this:\r\n{text}\r\n" + "\r\n" * 12
+    monkeypatch.setattr("sys.stdin", StringIO(answers))
+
+    def validate(path, env):
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert config["tasks"][0]["prompt_template"] == "Classify this:\n{text}\n"
+
+    monkeypatch.setattr(config_loader, "load_config", validate)
+    assert run_wizard("custom.yaml") == "custom.yaml"
+    output = capsys.readouterr().out
+    assert "Config validation: PASSED" in output
+    assert "Setup complete!" in output
+
+
 def test_overwritten_config_stops_first_wizard(monkeypatch, capsys, generated_config):
     shared = Path("shared.yaml")
     monkeypatch.setattr("builtins.input", lambda prompt: "[" if "Daily limit USD" in prompt else "")

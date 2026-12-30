@@ -6,6 +6,7 @@ Uses only input() and print() — no external TUI dependencies.
 
 import os
 import sys
+from io import StringIO
 from pathlib import Path
 
 
@@ -222,7 +223,8 @@ training_data:
     class WizardOutput(Path):
         def read_text(self, *args, **kwargs):
             content = super().read_text(*args, **kwargs)
-            if content != config_yaml:
+            # Match read_text's universal newline handling for piped CRLF answers.
+            if content != StringIO(config_yaml, newline=None).read():
                 raise ValueError(f"{self} changed before validation")
             return content
 
