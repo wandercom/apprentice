@@ -84,10 +84,10 @@ async def test_httpcore_read_timeout():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "message"),
-    [
+@pytest.mark.parametrize(("error", "message"), [
         (httpcore.ConnectTimeout("dial stalled"), "Request timeout: dial stalled"),
+        (httpcore.ConnectTimeout(""), "Request timeout: Exceeded the 2s limit"),
+        (httpcore.PoolTimeout(""), "Request timeout: Exceeded the 2s limit"),
         (httpcore.PoolTimeout(), "Request timeout: Exceeded the 2s limit"),
     ],
 )
