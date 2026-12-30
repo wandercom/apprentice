@@ -4,6 +4,7 @@ import json
 import logging
 import random
 from copy import deepcopy
+from itertools import zip_longest
 
 import pytest
 
@@ -51,6 +52,27 @@ def test_opening_b_preserves_a_destination(tmp_path):
     assert second.entries_by_task("footpath_classification") == []
 
 
+def test_equal_timestamp_range_is_local_to_each_file(tmp_path):
+    batches = []
+    # Write before opening the next batch to isolate range reads from redirection.
+    for name in ("east", "west"):
+        logger = JsonLinesAuditLogger(AuditConfig(log_path=str(tmp_path / f"{name}.jsonl")))
+        row = classification(0, name, "paved")
+        logger.log(AuditEntry(**deepcopy(row)))
+        batches.append((logger, row))
+
+    for logger, row in batches:
+        stamp = row["timestamp"]
+        entries = logger.entries_in_range(stamp, stamp)
+        assert [entry.model_dump(mode="json") for entry in entries] == [row]
+
+
+def first_difference(expected, actual):
+    for index, (wanted, found) in enumerate(zip_longest(expected, actual, fillvalue="<missing>")):
+        if wanted != found:
+            return f"row[{index}] expected {wanted!r}, got {found!r}"
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_batch_file_orders(tmp_path, seed):
     rng = random.Random(seed)
@@ -94,15 +116,21 @@ def test_batch_file_orders(tmp_path, seed):
             if expected:
                 stamp = expected[-1]["timestamp"]
                 tied = logger.entries_in_range(stamp, stamp)
-                if [entry.model_dump(mode="json") for entry in tied] != [
+                expected_range = [
                     record for record in expected if record["timestamp"] == stamp
-                ]:
-                    failures.append(f"step {step}, {destination.name}: range at {stamp}")
+                ]
+                actual_range = [entry.model_dump(mode="json") for entry in tied]
+                if actual_range != expected_range:
+                    failures.append(
+                        f"step {step}, {destination.name}: range at {stamp}, "
+                        f"{first_difference(expected_range, actual_range)}"
+                    )
             for name, actual in reports.items():
                 if len(actual) != len(expected) or actual != expected:
                     failures.append(
                         f"step {step}, {action} on {path.name}, {destination.name} {name}: "
-                        f"expected {len(expected)} ordered records, got {len(actual)}"
+                        f"expected {len(expected)} ordered records, got {len(actual)}, "
+                        f"{first_difference(expected, actual)}"
                     )
 
-    assert not failures, failures[:6]
+    assert not failures, "\n".join(failures[:6])
