@@ -13,6 +13,8 @@ from unittest.mock import Mock, call, mock_open, patch
 class FailureExitTests(unittest.TestCase):
     def setUp(self):
         self.env = {"GCS_BUCKET": "demo", "GCS_PREFIX": "runs", "RUN_ID": "r1"}
+        self.script = Path(__file__).resolve().parents[2] / "docker/trainer/train.py"
+        self.run_tool = Mock(return_value=Mock(returncode=1, stderr="bad model"))
         self.cloud = Mock()
         self.bucket = self.cloud.storage.Client.return_value.bucket.return_value
         self.download = self.bucket.blob.return_value.download_to_filename
@@ -21,7 +23,6 @@ class FailureExitTests(unittest.TestCase):
         self.train.return_value = Mock(training_loss=0.25, global_step=1)
 
     def check_failure(self, code, diagnostic, *, cleanup_stat_failed=False, exists_effect=None):
-        script = Path(__file__).resolve().parents[2] / "docker/trainer/train.py"
         unsloth = Mock()
         unsloth.FastLanguageModel.from_pretrained.return_value = (Mock(), Mock())
         modules = {
@@ -41,16 +42,17 @@ class FailureExitTests(unittest.TestCase):
             patch("shutil.rmtree") as remove,
             patch("builtins.open", mock_open(read_data='{"messages":[]}\n')),
             patch("time.sleep"),
-            patch("subprocess.run", return_value=Mock(returncode=1, stderr="bad model")),
+            patch("subprocess.run", self.run_tool),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as error,
         ):
-            runpy.run_path(str(script), run_name="__main__")
+            runpy.run_path(str(self.script), run_name="__main__")
 
         self.assertEqual(error.exception.code, code)
         self.assertIn(f"[trainer] FATAL: {diagnostic}", stderr.getvalue())
         self.assertNotIn("[trainer] Done", stdout.getvalue())
+        self.bucket.blob.return_value.upload_from_filename.assert_not_called()
         if exists_effect is not None:
             exists.assert_called_once_with()
             mkdir.assert_not_called()
@@ -108,3 +110,19 @@ class FailureExitTests(unittest.TestCase):
 
     def test_conversion_failed(self):
         self.check_failure(4, "HF-to-GGUF conversion failed:\nbad model")
+
+    def test_converted_output_stat_denied(self):
+        self.run_tool.return_value = Mock(returncode=0)
+        path = Path("/tmp/training/model.gguf")
+        error = PermissionError(13, "Permission denied", str(path))
+        with patch.object(Path, "stat", autospec=True, side_effect=error) as stat:
+            self.check_failure(4, f"PermissionError: {error}")
+        stat.assert_called_once_with(path)
+        self.assertEqual(self.run_tool.call_count, 2)
+
+    def test_quantizer_disappears_after_existence_check(self):
+        quantizer = "/usr/local/bin/llama-quantize"
+        error = FileNotFoundError(2, "No such file or directory", quantizer)
+        self.run_tool.side_effect = [Mock(returncode=0), error]
+        self.check_failure(4, f"FileNotFoundError: {error}")
+        self.assertEqual(self.run_tool.call_args.args[0][0], quantizer)
