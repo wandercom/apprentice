@@ -61,7 +61,7 @@ class TestClientInjection(unittest.TestCase):
 
 
 class TestClientExit(unittest.TestCase):
-    def run_client(self, feedback_status, skills_status, *, detail="unavailable", env=None):
+    def run_client(self, feedback_status, skills_status, *, detail="unavailable", env=None, reply=""):
         # Substitute the HTTP boundary in the child so the real entry point decides the exit code.
         script = """
 import json
@@ -80,14 +80,17 @@ sys.modules["httpx"] = httpx
 client = httpx.AsyncClient.return_value.__aenter__.return_value
 client.post = AsyncMock(side_effect=[
     response(200, {}),
-    response(200, {"recommendation_id": "req-demo-1"}),
+    response(200, {"recommendation_id": "req-demo-1", "output": {"reply": sys.argv[5]}}),
     response(int(sys.argv[2]), {}),
 ])
 client.get = AsyncMock(return_value=response(int(sys.argv[3]), []))
 runpy.run_path(sys.argv[1], run_name="__main__")
 """
         return subprocess.run(
-            [sys.executable, "-c", script, str(EXAMPLE), str(feedback_status), str(skills_status), detail],
+            [
+                sys.executable, "-c", script, str(EXAMPLE),
+                str(feedback_status), str(skills_status), detail, reply,
+            ],
             env=env,
             capture_output=True,
             text=True,
@@ -97,6 +100,16 @@ runpy.run_path(sys.argv[1], run_name="__main__")
         result = self.run_client(503, 200)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Feedback: 503", result.stdout + result.stderr)
+
+    def test_unicode_recommendation_on_ascii_stdout(self):
+        for feedback, skills in [(503, 200), (200, 503), (200, 200)]:
+            with self.subTest(feedback=feedback, skills=skills):
+                result = self.run_client(
+                    feedback, skills, reply="Café", env={**os.environ, "PYTHONIOENCODING": "ascii"}
+                )
+                self.assertEqual(result.returncode, int(503 in (feedback, skills)), result.stderr)
+                self.assertIn(f"Feedback: {feedback}", result.stdout)
+                self.assertIn(f"Skills: {skills}", result.stdout)
 
     def test_unicode_feedback_failure_on_ascii_stdout(self):
         result = self.run_client(

@@ -18,18 +18,20 @@ HEADERS = {
 }
 
 
+def write_message(output: Callable[[str], None], message: str) -> None:
+    try:
+        output(message)
+    except UnicodeEncodeError:
+        output(message.encode("ascii", errors="backslashreplace").decode("ascii"))
+
+
 def report_response(
     operation: str, response: httpx.Response, output: Callable[[str], None]
 ) -> bool:
-    if not 200 <= response.status_code < 300:
-        message = f"{operation}: {response.status_code} {response.text}"
-        try:
-            output(message)
-        except UnicodeEncodeError:
-            output(message.encode("ascii", errors="backslashreplace").decode("ascii"))
-        return False
-    output(f"{operation}: {response.status_code} {response.json()}")
-    return True
+    success = 200 <= response.status_code < 300
+    body = response.json() if success else response.text
+    write_message(output, f"{operation}: {response.status_code} {body}")
+    return success
 
 
 def create_client() -> httpx.AsyncClient:
@@ -56,7 +58,7 @@ async def main(
                 "role": "GUEST",
             },
         })
-        output(f"Event: {event_resp.status_code} {event_resp.json()}")
+        write_message(output, f"Event: {event_resp.status_code} {event_resp.json()}")
 
         # 2. Get a recommendation
         rec_resp = await client.post("/v1/recommendations", json={
@@ -70,11 +72,11 @@ async def main(
             "request_id": "req-demo-1",
         })
         if not 200 <= rec_resp.status_code < 300:
-            output(f"Recommendation failed: {rec_resp.status_code}")
+            write_message(output, f"Recommendation failed: {rec_resp.status_code}")
             return None
 
         recommendation = rec_resp.json()
-        output(f"Recommendation: {rec_resp.status_code} {recommendation}")
+        write_message(output, f"Recommendation: {rec_resp.status_code} {recommendation}")
 
         # 3. Submit feedback on the recommendation
         feedback_resp = await client.post("/v1/feedback", json={
