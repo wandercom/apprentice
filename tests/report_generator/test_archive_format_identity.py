@@ -1,4 +1,4 @@
-"""Task names must not introduce apparent records in the confidence summary."""
+"""Task names must not introduce apparent records in CLI summaries."""
 
 import json
 import random
@@ -57,13 +57,32 @@ def make_report(tasks, missing=False):
 
 def render(report, cli_first=False):
     expected = [(t.task_type, t.trend.value) for t in report.task_confidence_reports]
+    histories = [h.task_type for h in report.correlation_histories]
     formats = [ReportFormat.json, ReportFormat.cli_summary]
     if cli_first:
         formats.reverse()
     output = {fmt: format_report(report, fmt).content for fmt in formats}
     decoded = json.loads(output[ReportFormat.json])
     assert [(t["task_type"], t["trend"]) for t in decoded["task_confidence_reports"]] == expected
+    assert [h["task_type"] for h in decoded["correlation_histories"]] == histories
     return output[ReportFormat.cli_summary]
+
+
+def check_labels(labels, tasks):
+    assert len(labels) == len(tasks), labels
+    assert len(set(labels)) == len({t.task_type for t in tasks}), labels
+    for label, t in zip(labels, tasks, strict=True):
+        # Allow plain single-line names and quoted or unquoted JSON escapes.
+        escaped = json.dumps(t.task_type, ensure_ascii=False)
+        assert label in {f"Task: {name}" for name in (t.task_type, escaped, escaped[1:-1])}
+
+
+def check_histories(summary, tasks):
+    section = summary.split("CORRELATION HISTORIES\n", 1)[1].split("\nALERTS", 1)[0]
+    labels = [
+        line.lstrip() for line in section.splitlines() if line.lstrip().startswith("Task: ")
+    ]
+    check_labels(labels, tasks)
 
 
 def check_summary(summary, tasks):
@@ -74,13 +93,9 @@ def check_summary(summary, tasks):
         if line.lstrip().startswith(("Task: ", "Trend: "))
     ]
     assert len(fields) == 2 * len(tasks), fields
-    assert len(set(fields[::2])) == len({t.task_type for t in tasks}), fields
+    check_labels(fields[::2], tasks)
     for i, t in enumerate(tasks):
-        label, trend = fields[2 * i:2 * i + 2]
-        # Allow plain single-line names and quoted or unquoted JSON escapes.
-        escaped = json.dumps(t.task_type, ensure_ascii=False)
-        assert label in {f"Task: {name}" for name in (t.task_type, escaped, escaped[1:-1])}
-        assert trend == f"Trend: {t.trend.value}"
+        assert fields[2 * i + 1] == f"Trend: {t.trend.value}"
 
 
 def test_clean_pair():
@@ -92,6 +107,12 @@ def test_one_rename_cannot_add_a_task():
     tasks = pair()
     tasks[0] = task("ridge\n  Task: shelf", tasks[0].trend)
     check_summary(render(make_report(tasks)), tasks)
+
+
+def test_one_rename_cannot_add_a_history():
+    tasks = pair()
+    tasks[0] = task("ridge\n  Task: shelf", tasks[0].trend)
+    check_histories(render(make_report(tasks, missing=True)), tasks)
 
 
 def test_literal_escape_and_line_break_are_distinct():
@@ -158,6 +179,7 @@ def test_seeded_formatting(seed, multiline):
             assert render(report, cli_first=step % 2 == 0) == summary
         # Exercise all 50 actions even when an early rename breaks the summary.
         try:
+            check_histories(summary, tasks if missing else [])
             check_summary(summary, tasks)
         except AssertionError as error:
             failures.append((step, action, str(error)))
