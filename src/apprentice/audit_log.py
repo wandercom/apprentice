@@ -180,9 +180,8 @@ class JsonLinesAuditLogger:
 
         log_level = getattr(logging, config.log_level.upper(), logging.INFO)
 
-        audit_logger = logging.getLogger('apprentice.audit')
-        audit_logger.propagate = False
-        self._logger = _BatchLogger(audit_logger.name, level=log_level)
+        self._logger = _BatchLogger("apprentice.audit", level=log_level)
+        self._logger.parent = logging.getLogger("apprentice")
         self._logger.propagate = False
 
         max_bytes = config.max_file_size_mb * 1024 * 1024

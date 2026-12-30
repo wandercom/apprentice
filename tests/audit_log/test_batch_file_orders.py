@@ -60,6 +60,28 @@ def test_opening_b_preserves_a_destination(tmp_path):
     assert second.entries_by_task("footpath_classification") == []
 
 
+def test_batch_preserves_shared_propagation(tmp_path, caplog):
+    shared = logging.getLogger("apprentice.audit")
+    shared.propagate = True
+    batch = JsonLinesAuditLogger(AuditConfig(log_path=str(tmp_path / "private.jsonl")))
+    assert shared.propagate is True
+    with caplog.at_level(logging.INFO):
+        batch.log(AuditEntry(**classification(0, "trail-0", "paved")))
+    assert "trail-0" not in caplog.text
+
+
+def test_notset_batch_follows_parent_level(tmp_path, caplog):
+    path = tmp_path / "inherited.jsonl"
+    expected = classification(1, "trail-1", "gravel")
+    with caplog.at_level(logging.WARNING, logger="apprentice"):
+        batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path), log_level="NOTSET"))
+        batch.log(AuditEntry(**classification(0, "trail-0", "paved")))
+        assert read_rows(path) == []
+    with caplog.at_level(logging.INFO, logger="apprentice"):
+        batch.log(AuditEntry(**deepcopy(expected)))
+        assert read_rows(path) == [expected]
+
+
 def test_batch_resumes_after_info_logging_is_restored(tmp_path):
     path = tmp_path / "resumed.jsonl"
     batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path)))
