@@ -11,6 +11,7 @@ All scoring methods are pure functions with no side effects.
 import logging
 import math
 from dataclasses import dataclass, field, fields
+from fractions import Fraction
 from typing import Any, Optional
 
 _PACT_KEY = "PACT:journey_evaluator"
@@ -35,17 +36,16 @@ class Weights:
     consistency: float
 
     def __post_init__(self):
-        values = {f.name: getattr(self, f.name) for f in fields(Weights)}
-        for name, value in values.items():
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError(f"All weight components must be finite and strictly positive. {name}={value}")
-
-        # Scale before adding so even four maximum floats have a finite total.
-        scale = max(values.values())
-        total = math.fsum(value / scale for value in values.values())
-        for name, value in values.items():
+        ratios = {}
+        for component in fields(Weights):
+            value = getattr(self, component.name)
+            if value <= 0 or (not isinstance(value, int) and not math.isfinite(value)):
+                raise ValueError(f"All weight components must be finite and strictly positive. {component.name}={value}")
+            ratios[component.name] = Fraction(value)  # Divide before converting large integers to float.
+        total = sum(ratios.values())
+        for name, value in ratios.items():
             # Preserve positivity when an extreme ratio underflows.
-            object.__setattr__(self, name, max(value / scale / total, math.ulp(0.0)))
+            object.__setattr__(self, name, max(float(value / total), math.ulp(0.0)))
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,7 @@ class EvaluatorConfig:
             if len(self.weights) != 4:
                 raise ValueError("weights tuple must have exactly 4 elements")
             object.__setattr__(self, "weights", Weights(*self.weights))
-        elif not isinstance(self.weights, Weights):
+        elif type(self.weights) is not Weights:  # Subclasses may override __post_init__.
             object.__setattr__(self, "weights", Weights(*(getattr(self.weights, f.name) for f in fields(Weights))))
 
 

@@ -15,7 +15,7 @@ def test_direct_normalization():
     assert astuple(Weights(1., 1., 1., 1.)) == (0.25,) * 4
 
 
-@pytest.mark.parametrize("scale", [1., 1e308])
+@pytest.mark.parametrize("scale", [1., 1e308, 10**400])
 def test_equal_weights(scale):
     config = EvaluatorConfig(weights=(scale,) * 4)
     evaluator = JourneyEvaluator(config)
@@ -81,3 +81,21 @@ def test_subclass_metadata_does_not_affect_scoring():
     story = Story([Step("vase", 0.4)])
     assert evaluator.evaluate(story) == 0.875
     assert astuple(weights) == (0.25, 0.25, 0.25, 0.25, 4)
+
+
+def test_mixed_scale_preserves_positive_weights():
+    weights = EvaluatorConfig(weights=(math.ulp(0.0), 1e308, 1e308, 1e308)).weights
+    assert 0 < weights.goal_completion < weights.step_efficiency
+    assert math.fsum(astuple(weights)) == pytest.approx(1., abs=1e-15)
+
+
+def test_config_validates_subclass_with_custom_initialization():
+    class CustomWeights(Weights):
+        def __post_init__(self):
+            pass
+
+    config = EvaluatorConfig(weights=CustomWeights(1., 1., 1., 1.))
+    assert JourneyEvaluator(config).evaluate(Story([Step("vase", 0.4)])) == 0.875
+    assert astuple(config.weights) == (0.25,) * 4
+    with pytest.raises(ValueError):
+        EvaluatorConfig(weights=CustomWeights(math.nan, 1., 1., 1.))
