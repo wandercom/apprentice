@@ -227,3 +227,47 @@ def test_cli_failure_returns(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "configure_logging", lambda verbose: None)
     assert cli.main(["report", "--unknown-option"]) == 2
     assert cli.main(["--config", str(tmp_path / "missing.yaml"), "report"]) == 1
+
+
+def test_append_after_counts_truncated(tmp_path):
+    store = _open_store(tmp_path)
+    counts = tmp_path / "_counts.json"
+    counts.write_bytes(b"")
+    example = TrainingExample(
+        task_type="alpha", input="x", output="A", timestamp="2025-01-01T00:00:00Z"
+    )
+    errors = []
+    for _ in range(2):
+        try:
+            result = store.add_example(example)
+        except IOError as exc:
+            errors.append(str(exc))
+        else:
+            break
+
+    records = _read_records(tmp_path / "alpha.jsonl")
+    assert (errors, records) == ([], Counter([example.model_dump_json()]))
+    assert result.example_count == 1
+    assert json.loads(counts.read_text(encoding="utf-8")) == {"alpha": 1}
+    assert _differences(tmp_path, store, {"alpha": records}) == []
+
+
+def test_independent_writers_overlap_before_count_save(tmp_path, monkeypatch):
+    first = _open_store(tmp_path)
+    second = _open_store(tmp_path)
+    a = TrainingExample(
+        task_type="alpha", input="x", output="A", timestamp="2025-01-01T00:00:00Z"
+    )
+    b = a.model_copy(update={"output": "B"})
+    save = first._save_counts
+
+    def finish_second_before_first():
+        # Both rows reach disk before the first writer saves its stale total.
+        second.add_example(b)
+        save()
+
+    monkeypatch.setattr(first, "_save_counts", finish_second_before_first)
+    first.add_example(a)
+    expected = Counter([a.model_dump_json(), b.model_dump_json()])
+    assert _differences(tmp_path, first, {"alpha": expected}) == []
+    assert _differences(tmp_path, second, {"alpha": expected}) == []
