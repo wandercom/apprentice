@@ -66,7 +66,7 @@ def _validate_plugin_name(name: str) -> None:
     """Validate that a plugin name matches the required pattern."""
     if not name:
         raise ValueError("Plugin name must be non-empty")
-    if not _PLUGIN_NAME_RE.match(name):
+    if not _PLUGIN_NAME_RE.fullmatch(name):
         raise ValueError(
             f"Plugin name '{name}' must match ^[a-z][a-z0-9_]*$ "
             f"(lowercase letters, digits, underscores, starting with a letter)"
