@@ -305,28 +305,27 @@ _components: Optional[dict] = None
 
 def _parse_config(config_path: str, env: dict) -> dict:
     """Parse and validate config from YAML file, resolving env vars."""
-    import os
-
-    def parse_error(message: str, cause: str | None = None) -> InitializationError:
-        detail = message if cause is None else cause
-        return InitializationError(message, InitializationPhase.CONFIG_PARSE, "CONFIG_AND_REGISTRY", [], detail)
-
-    if not os.path.exists(config_path):
-        raise parse_error(f"Config file not found: {config_path}")
-
     diagnostic = None
     try:
         with open(config_path, "r") as f:
             raw_config = yaml.safe_load(f)
-    except OSError as e:
-        raise parse_error(f"Config parse error: {e}", str(e))
+    except FileNotFoundError:
+        diagnostic = f"Config file not found: {config_path}"
+    except PermissionError:
+        diagnostic = "Config read error: permission denied"
+    except IsADirectoryError:
+        diagnostic = "Config read error: path is a directory"
+    except OSError:
+        diagnostic = "Config read error: I/O failure"
     except Exception as e:
         # Parser messages and source excerpts can include credentials.
         diagnostic = "Config parse error"
         if (mark := getattr(e, "problem_mark", None)) is not None:
             diagnostic += f" at line {mark.line + 1}, column {mark.column + 1}"
     if diagnostic is not None:
-        raise parse_error(diagnostic) from None
+        raise InitializationError(
+            diagnostic, InitializationPhase.CONFIG_PARSE, "CONFIG_AND_REGISTRY", [], diagnostic
+        ) from None
 
     if raw_config is None:
         raw_config = {}

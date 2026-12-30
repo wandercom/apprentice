@@ -37,20 +37,40 @@ async def test_config_parse_error_without_location_hides_input(tmp_path):
 
     error = caught.value
     assert error.failed_phase == InitializationPhase.CONFIG_PARSE
-    assert error.message == "Config parse error"
+    assert error.message == error.cause == "Config parse error"
     assert key not in error.cause
     assert key not in "".join(traceback.format_exception(error))
 
 
-async def test_config_directory_preserves_filesystem_error():
+async def test_config_directory_reports_read_error():
     with pytest.raises(InitializationError) as caught:
         await initialize_composition_root(".", env={})
 
     error = caught.value
     assert error.failed_phase == InitializationPhase.CONFIG_PARSE
-    assert isinstance(error.__context__, IsADirectoryError)
-    assert error.message == f"Config parse error: {error.__context__}"
-    assert error.cause == str(error.__context__)
+    assert error.message == error.cause == "Config read error: path is a directory"
+    assert error.__context__ is None
+
+
+@pytest.mark.parametrize("failure, reason", [(PermissionError, "permission denied"), (OSError, "I/O failure")])
+async def test_config_read_error_hides_raw_details(monkeypatch, tmp_path, failure, reason):
+    config = tmp_path / "config.yaml"
+    config.touch()
+    key = "FAKE-PLUM-42"
+
+    def fail_open(*args, **kwargs):
+        raise failure(key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("apprentice.root.composition.open", fail_open, raising=False)
+        with pytest.raises(InitializationError) as caught:
+            await initialize_composition_root(str(config), env={})
+
+    error = caught.value
+    assert error.failed_phase == InitializationPhase.CONFIG_PARSE
+    assert error.message == error.cause == f"Config read error: {reason}"
+    assert error.__context__ is None
+    assert key not in "".join(traceback.format_exception(error))
 
 
 async def test_quoted_alias_reaches_config_validation(tmp_path):
