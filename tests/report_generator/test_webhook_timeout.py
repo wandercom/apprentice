@@ -95,6 +95,28 @@ async def test_read_timeout_without_message():
 
 
 @pytest.mark.asyncio
+async def test_httpcore_connect_timeout_without_message():
+    def handler(request):
+        raise httpcore.ConnectTimeout()
+
+    result = await deliver(handler)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: Exceeded the 2s limit"
+
+
+@pytest.mark.asyncio
+async def test_httpcore_pool_timeout_preserves_detail():
+    def handler(request):
+        raise httpcore.PoolTimeout("pool busy")
+
+    result = await deliver(handler)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: pool busy"
+
+
+@pytest.mark.asyncio
 async def test_dns_failure_with_timeout_in_hostname():
     message = "DNS lookup failed for timeout.invalid"
 
