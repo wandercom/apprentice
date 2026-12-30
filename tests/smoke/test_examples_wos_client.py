@@ -18,6 +18,7 @@ def test_import_examples_wos_client():
     mod = importlib.import_module("examples.wos_client")
     assert mod is not None
 
+
 def test_main_is_callable():
     """Function main exists and is callable."""
     import importlib
@@ -28,6 +29,10 @@ def test_main_is_callable():
 
 
 class TestResponseReporting(unittest.TestCase):
+    def test_component_traceability(self):
+        module = runpy.run_path(str(EXAMPLE))
+        self.assertEqual(module["_PACT_KEY"], "PACT:examples_wos_client")
+
     def test_reports_to_injected_output(self):
         report = runpy.run_path(str(EXAMPLE))["report_response"]
 

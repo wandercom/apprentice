@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import httpx
 
+_PACT_KEY = "PACT:examples_wos_client"
+
 BASE_URL = "http://localhost:8710"
 API_KEY = "your-api-key-here"
 
