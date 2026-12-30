@@ -25,15 +25,14 @@ def _prompt(label: str, default: str = "") -> str:
 def _prompt_choice(label: str, choices: list[str], default: str = "") -> str:
     """Prompt user to choose from a list."""
     choices_str = "/".join(choices)
-    if default:
-        raw = input(f"  {label} [{choices_str}] ({default}): ").strip()
-        return raw if raw in choices else default
-    else:
-        while True:
-            raw = input(f"  {label} [{choices_str}]: ").strip()
-            if raw in choices:
-                return raw
-            print(f"    Must be one of: {choices_str}")
+    hint = f" ({default})" if default else ""
+    while True:
+        raw = input(f"  {label} [{choices_str}]{hint}: ").strip()
+        if not raw and default:
+            return default
+        if raw in choices:
+            return raw
+        print(f"    Must be one of: {choices_str}")
 
 
 def _prompt_multiline(label: str) -> str:
