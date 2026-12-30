@@ -15,6 +15,7 @@ from apprentice.report_generator import (
     TrendDirection,
     format_report,
 )
+from apprentice.report_generator.core import ReportFormatter
 
 
 def task(name, trend, score=0.5):
@@ -115,6 +116,18 @@ def test_reporting_rename_cannot_add_a_task():
     tasks[0] = task("ridge\n  Task: shelf", tasks[0].trend)
     summary = reporting.format_report(make_report(tasks), ReportFormat.cli_summary)
     check_summary(summary.content, tasks)
+
+
+def test_core_rename_cannot_add_a_task():
+    tasks = pair()
+    tasks[0] = task("ridge\n  Task: shelf", tasks[0].trend)
+    report = make_report(tasks)
+    formatter = ReportFormatter()
+    records = json.loads(formatter.format_report(report, ReportFormat.json).content)
+    assert [(t["task_type"], t["trend"]) for t in records["task_confidence_reports"]] == [
+        (t.task_type, t.trend.value) for t in tasks
+    ]
+    check_summary(formatter.format_report(report, ReportFormat.cli_summary).content, tasks)
 
 
 def test_one_rename_cannot_add_a_history():
