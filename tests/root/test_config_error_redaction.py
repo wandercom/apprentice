@@ -1,0 +1,26 @@
+import traceback
+
+import pytest
+
+from apprentice.root.composition import (
+    InitializationError,
+    InitializationPhase,
+    initialize_composition_root,
+)
+
+
+async def test_config_parse_error_hides_alias_and_keeps_location(tmp_path):
+    config = tmp_path / "config.yaml"
+    key = "FAKE-PLUM-42"
+    config.write_text(f"external:\n  remote:\n    api_key: *{key}\n", encoding="utf-8")
+
+    with pytest.raises(InitializationError) as caught:
+        await initialize_composition_root(str(config), env={})
+
+    error = caught.value
+    assert error.failed_phase == InitializationPhase.CONFIG_PARSE
+    assert "Config parse error" in error.message
+    assert "line 3, column 14" in error.message
+    assert key not in error.message
+    assert key not in error.cause
+    assert key not in "".join(traceback.format_exception(error))
