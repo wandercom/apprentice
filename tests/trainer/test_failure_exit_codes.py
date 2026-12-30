@@ -26,7 +26,9 @@ class FailureExitTests(unittest.TestCase):
         self.train = self.trl.SFTTrainer.return_value.train
         self.train.return_value = Mock(training_loss=0.25, global_step=1)
 
-    def run_trainer(self, *, expect_exit=False, exists_effect=None, remove_effect=None, stderr=None):
+    def run_trainer(
+        self, *, expect_exit=False, exists_effect=None, remove_effect=None, stderr=None, direct=False
+    ):
         unsloth = Mock()
         unsloth.FastLanguageModel.from_pretrained.return_value = (Mock(), Mock())
         modules = {
@@ -53,7 +55,10 @@ class FailureExitTests(unittest.TestCase):
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) if expect_exit else nullcontext() as error,
         ):
-            runpy.run_path(str(self.script), run_name="__main__")
+            if direct:
+                runpy.run_path(str(self.script))["main"]()
+            else:
+                runpy.run_path(str(self.script), run_name="__main__")
 
         return stdout, stderr, error, exists, mkdir, remove
 
@@ -63,6 +68,7 @@ class FailureExitTests(unittest.TestCase):
         )
         self.assertEqual(error.exception.code, code)
         self.assertIn(f"[trainer] FATAL: {diagnostic}", stderr.getvalue())
+        self.assertEqual(stderr.getvalue().count("[trainer] FATAL:"), 1)
         self.assertNotIn("[trainer] Done", stdout.getvalue())
         self.bucket.blob.return_value.upload_from_filename.assert_not_called()
         if exists_effect is not None:
@@ -73,7 +79,6 @@ class FailureExitTests(unittest.TestCase):
             self.assertIn(
                 "Warning: cleanup of /tmp/training failed: cleanup stat failed", stderr.getvalue()
             )
-            self.assertEqual(stderr.getvalue().count("[trainer] FATAL:"), 1)
             remove.assert_called_once_with("/tmp/training")
         elif code != 1:
             # Startup removes stale files and finally removes this run's files.
@@ -144,6 +149,20 @@ class FailureExitTests(unittest.TestCase):
                 self.check_failure(2, f"OSError: {error}")
                 self.assertEqual(self.download.call_count, 3)
                 self.assertEqual(self.sleep.call_args_list, [call(5), call(10)])
+
+    def test_trainer_initialization_failure(self):
+        self.trl.SFTTrainer.side_effect = RuntimeError("out of memory")
+        self.check_failure(3, "RuntimeError: out of memory")
+        self.trl.SFTTrainer.assert_called_once()
+        self.train.assert_not_called()
+        self.run_tool.assert_not_called()
+
+    def test_direct_main_propagates_trainer_initialization_failure(self):
+        failure = RuntimeError("out of memory")
+        self.trl.SFTTrainer.side_effect = failure
+        with self.assertRaises(RuntimeError) as error:
+            self.run_trainer(direct=True)
+        self.assertIs(error.exception, failure)
 
     def test_training_interrupted(self):
         self.train.side_effect = RuntimeError("training interrupted")

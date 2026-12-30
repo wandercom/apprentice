@@ -204,11 +204,11 @@ def main(*, exit_on_error: bool = False) -> None:
             fp16=True, logging_steps=10, save_strategy="no", optim="adamw_8bit",
         )
 
-        trainer = SFTTrainer(
-            model=model, tokenizer=tokenizer, train_dataset=dataset,
+        create_trainer = partial(
+            SFTTrainer, model=model, tokenizer=tokenizer, train_dataset=dataset,
             args=training_args, dataset_text_field="text", max_seq_length=max_seq_length, packing=False,
         )
-
+        trainer = run_operation(EXIT_TRAINING_ERROR, create_trainer)
         train_result = run_operation(EXIT_TRAINING_ERROR, trainer.train)
         train_loss = train_result.training_loss
         train_steps = train_result.global_step
