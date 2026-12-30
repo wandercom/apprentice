@@ -20,7 +20,7 @@ class FailureExitTests(unittest.TestCase):
         self.train = self.trl.SFTTrainer.return_value.train
         self.train.return_value = Mock(training_loss=0.25, global_step=1)
 
-    def check_failure(self, code, diagnostic):
+    def check_failure(self, code, diagnostic, *, cleanup_stat_failed=False):
         script = Path(__file__).resolve().parents[2] / "docker/trainer/train.py"
         unsloth = Mock()
         unsloth.FastLanguageModel.from_pretrained.return_value = (Mock(), Mock())
@@ -51,7 +51,13 @@ class FailureExitTests(unittest.TestCase):
         self.assertEqual(error.exception.code, code)
         self.assertIn(f"[trainer] FATAL: {diagnostic}", stderr.getvalue())
         self.assertNotIn("[trainer] Done", stdout.getvalue())
-        if code != 1:
+        if cleanup_stat_failed:
+            self.assertIn(
+                "Warning: cleanup of /tmp/training failed: cleanup stat failed", stderr.getvalue()
+            )
+            self.assertEqual(stderr.getvalue().count("[trainer] FATAL:"), 1)
+            remove.assert_called_once_with("/tmp/training")
+        elif code != 1:
             # Startup removes stale files and finally removes this run's files.
             self.assertEqual(remove.call_args_list, [call("/tmp/training")] * 2)
 
@@ -64,6 +70,24 @@ class FailureExitTests(unittest.TestCase):
     def test_training_interrupted(self):
         self.train.side_effect = RuntimeError("training interrupted")
         self.check_failure(3, "RuntimeError: training interrupted")
+        self.train.assert_called_once_with()
+
+    def test_cleanup_stat_preserves_download_failure(self):
+        def fail_download(filename):
+            Path.exists.side_effect = OSError("cleanup stat failed")
+            raise OSError("offline")
+
+        self.download.side_effect = fail_download
+        self.check_failure(2, "OSError: offline", cleanup_stat_failed=True)
+        self.assertEqual(self.download.call_count, 3)
+
+    def test_cleanup_stat_preserves_training_failure(self):
+        def fail_training():
+            Path.exists.side_effect = OSError("cleanup stat failed")
+            raise RuntimeError("training interrupted")
+
+        self.train.side_effect = fail_training
+        self.check_failure(3, "RuntimeError: training interrupted", cleanup_stat_failed=True)
         self.train.assert_called_once_with()
 
     def test_missing_configuration(self):

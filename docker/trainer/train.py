@@ -46,12 +46,12 @@ def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
 
 def _cleanup_work_dir(work_dir: Path) -> None:
     """Remove the work directory if it exists."""
-    if work_dir.exists():
-        try:
+    try:
+        if work_dir.exists():
             shutil.rmtree(str(work_dir))
             print(f"[trainer] Cleaned up {work_dir}")
-        except Exception as e:
-            print(f"[trainer] Warning: cleanup of {work_dir} failed: {e}", file=sys.stderr)
+    except Exception as e:
+        print(f"[trainer] Warning: cleanup of {work_dir} failed: {e}", file=sys.stderr)
 
 
 def _fatal(error: Exception, code: int) -> None:
