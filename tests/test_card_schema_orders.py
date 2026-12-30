@@ -33,6 +33,29 @@ def test_replace_only_properties(schema_adapter, path):
     assert accepted == expected
 
 
+@pytest.mark.parametrize("field", ["input_schema", "output_schema"])
+@pytest.mark.parametrize("path", ["python", "json"])
+def test_schema_field_validation(field, path):
+    # Omit required task metadata and prompts. Only errors on the two
+    # supplied fields can establish whether their validators ran.
+    def schema_errors(data):
+        with pytest.raises(ValidationError) as exc:
+            if path == "json":
+                TaskConfig.model_validate_json(json.dumps(data))
+            else:
+                TaskConfig.model_validate(data)
+        return [
+            error["loc"] for error in exc.value.errors()
+            if error["loc"] and error["loc"][0] in data
+        ]
+
+    schema = {"type": "object", "properties": {"card": {"type": "string"}, "tray": {"type": "string"}}}
+    data = {"input_schema": schema, "output_schema": deepcopy(schema)}
+    assert schema_errors(data) == []
+    data[field] = {**schema, "properties": ["card", "tray"]}
+    assert schema_errors(data) == [(field,)]
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_edit_sequence(seed, schema_adapter):
     rng = random.Random(seed)
