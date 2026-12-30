@@ -74,4 +74,5 @@ async def main() -> int | None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    if exit_code := asyncio.run(main()):
+        raise SystemExit(exit_code)

@@ -6,7 +6,6 @@ import unittest
 from pathlib import Path
 
 
-
 def test_import_examples_wos_client():
     """Module imports without error."""
     import importlib
@@ -34,7 +33,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 def response(status, body):
     if status == 503:
         body = {"detail": "unavailable"}
-    return Mock(status_code=status, text=json.dumps(body), json=Mock(return_value=body))
+    text = "Gateway timeout" if status == 504 else json.dumps(body)
+    return Mock(status_code=status, text=text, json=lambda: json.loads(text))
 
 httpx = MagicMock()
 sys.modules["httpx"] = httpx
@@ -58,6 +58,12 @@ runpy.run_path(sys.argv[1], run_name="__main__")
         result = self.run_client(503, 200)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Feedback: 503", result.stdout + result.stderr)
+
+    def test_plain_text_feedback_failure_still_lists_skills(self):
+        result = self.run_client(504, 200)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Feedback: 504 Gateway timeout", result.stdout)
+        self.assertIn("Skills: 200 []", result.stdout)
 
     def test_skills_failure(self):
         result = self.run_client(200, 503)
