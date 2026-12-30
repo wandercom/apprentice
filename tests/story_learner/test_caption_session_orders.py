@@ -56,7 +56,8 @@ def test_untouched_session_after_restore(tmp_path):
     check_outcomes(fresh, "inkdot", [])
     for label, expected in (("ink.dot", [original]), ("inkdot", [])):
         actual = fresh.get_training_batch(label, "train")
-        assert actual == expected, f"{label}: {first_difference(expected, actual)}"
+        if actual != expected:
+            pytest.fail(f"{label}: {first_difference(expected, actual)}")
 
 
 @pytest.mark.parametrize("second", ["inkdot", "charcoal"])
@@ -65,14 +66,17 @@ def test_corrected_caption(tmp_path, second):
     original = write_caption(learner, "ink.dot", 0, "sky fold")
     learner = restore(tmp_path, learner)
     correction = write_caption(learner, second, 1, "soft glow")
-    for view in (learner, restore(tmp_path, learner)):
+    mismatches = []
+    for stage, view in (("current", learner), ("restored", restore(tmp_path, learner))):
         check_outcomes(view, None, [False, True])
         check_outcomes(view, "ink.dot", [False])
         check_outcomes(view, second, [True])
-        batches = {label: view.get_training_batch(label, "train") for label in ("ink.dot", second)}
         for label, expected in (("ink.dot", [original]), (second, [correction])):
-            actual = batches[label]
-            assert actual == expected, f"{label}: {first_difference(expected, actual)}"
+            actual = view.get_training_batch(label, "train")
+            if actual != expected:
+                mismatches.append(f"{stage} {label}: {first_difference(expected, actual)}")
+    if mismatches:
+        pytest.fail("\n".join(mismatches))
 
 
 def first_difference(expected, actual):
@@ -125,4 +129,5 @@ def test_caption_orders(tmp_path, seed, second):
                 location = (stage, *key)
                 if actual != examples and location not in mismatches:
                     mismatches[location] = f"action {index} ({action}), {first_difference(examples, actual)}"
-    assert not mismatches, "\n".join(f"{key}: {detail}" for key, detail in mismatches.items())
+    if mismatches:
+        pytest.fail("\n".join(f"{key}: {detail}" for key, detail in mismatches.items()))
