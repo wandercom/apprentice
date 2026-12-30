@@ -237,3 +237,16 @@ def test_paused_rollover_check_does_not_block_another_file(tmp_path, monkeypatch
         finally:
             resume.set()
         pending.result()
+
+
+@pytest.mark.parametrize("filename", ["x" * 245 + ".jsonl", "b.jsonl"], ids=["long", "occupied"])
+def test_batch_write_needs_no_sibling_lock(tmp_path, filename):
+    path = tmp_path / filename
+    if filename == "b.jsonl":
+        (tmp_path / ".b.jsonl.lock").mkdir()
+    batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path)))
+    expected = classification(0, "trail-0", "paved")
+
+    batch.log(AuditEntry(**deepcopy(expected)))
+
+    assert read_rows(path) == [expected]

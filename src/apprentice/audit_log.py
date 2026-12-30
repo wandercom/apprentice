@@ -135,25 +135,26 @@ class _BatchLogger(logging.Logger):
 
 class _AuditFileHandler(RotatingFileHandler):
     def emit(self, record):
-        # A sibling lock stays stable when rotation replaces the active file.
-        path = Path(self.baseFilename)
-        with path.with_name(f".{path.name}.lock").open("ab") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            super().emit(record)
-
-    def shouldRollover(self, record):
-        # Another writer may have rotated this stream into a backup.
-        if self.stream is not None:
-            try:
-                current = os.path.samefile(self.stream.fileno(), self.baseFilename)
-            except FileNotFoundError:
-                current = False
-            if current:
-                self.stream.seek(0, os.SEEK_END)
-            else:
-                self.stream.close()
-                self.stream = None
-        return super().shouldRollover(record)
+        while True:
+            with self._open() as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                # A writer ahead of us may have moved this file to a backup.
+                try:
+                    if not os.path.samefile(stream.fileno(), self.baseFilename):
+                        continue
+                except FileNotFoundError:
+                    continue
+                self.stream = stream
+                try:
+                    stream.seek(0, os.SEEK_END)
+                    if self.shouldRollover(record) and stream.tell() and self.backupCount > 0:
+                        self.stream = None  # Keep the lock until rotation finishes.
+                        self.doRollover()
+                        continue  # Lock the replacement before appending.
+                    logging.FileHandler.emit(self, record)
+                    return
+                finally:
+                    self.stream = None
 
 
 class JsonLinesAuditLogger:
@@ -187,7 +188,8 @@ class JsonLinesAuditLogger:
 
         max_bytes = config.max_file_size_mb * 1024 * 1024
         file_handler = _AuditFileHandler(
-            config.log_path, maxBytes=max_bytes, backupCount=config.backup_count, encoding='utf-8',
+            config.log_path, maxBytes=max_bytes, backupCount=config.backup_count,
+            encoding='utf-8', delay=True,
         )
         file_handler.setLevel(log_level)
         json_formatter = JsonFormatter()
