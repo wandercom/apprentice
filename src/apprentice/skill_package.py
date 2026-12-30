@@ -467,27 +467,35 @@ def load_skill_package(
         overlay_data = _read_package_yaml(overlay_path)
         data = merge_package_data(data, overlay_data)
     package = SkillPackage(**data)
+    _validate_catalog_uniqueness([package])
     if environment and environment not in package.environments and environment != package.runtime.name:
         raise ValueError(f"skill package environment '{environment}' is not defined")
     return package
 
 
-def compose_skill_packages(packages: list[SkillPackage]) -> SkillPackage:
-    """Compose independent packages into one runtime registry package."""
-    if not packages:
-        raise ValueError("at least one skill package is required")
+def _validate_catalog_uniqueness(packages: list[SkillPackage]) -> None:
     seen_skills: set[str] = set()
-    seen_events: set[str] = set()
+    event_owners: dict[str, SkillPackage] = {}
     for package in packages:
         for skill in package.skills:
             if skill.name in seen_skills:
                 raise ValueError(f"duplicate skill '{skill.name}' across skill packages")
             seen_skills.add(skill.name)
         for mapping in package.event_mappings:
-            if mapping.event_type in seen_events:
-                raise ValueError(f"duplicate event mapping '{mapping.event_type}' across skill packages")
-            seen_events.add(mapping.event_type)
+            owner = event_owners.get(mapping.event_type)
+            if owner is not None:
+                location = f"in skill package '{package.package_id}'"
+                if owner is not package:
+                    location = f"across skill packages '{owner.package_id}' and '{package.package_id}'"
+                raise ValueError(f"duplicate event mapping '{mapping.event_type}' {location}")
+            event_owners[mapping.event_type] = package
 
+
+def compose_skill_packages(packages: list[SkillPackage]) -> SkillPackage:
+    """Compose independent packages into one runtime registry package."""
+    if not packages:
+        raise ValueError("at least one skill package is required")
+    _validate_catalog_uniqueness(packages)
     if len(packages) == 1:
         return packages[0]
 

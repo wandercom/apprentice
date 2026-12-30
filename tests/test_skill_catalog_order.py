@@ -1,8 +1,11 @@
 """Offline catalog assembly and lookup checks."""
 
 import random
+import subprocess
+import sys
 
 import pytest
+import yaml
 
 from apprentice.skill_package import SkillPackage, compose_skill_packages
 
@@ -23,8 +26,25 @@ def test_duplicate_event_within_package(order):
     fold = package("fold", ("mark", "fold", "crease"), ("mark", "fold", "pleat"))
     cut = SkillPackage(package_id="paper.cut", skills=[{"name": "cut"}])
     packages = {"alone": [fold], "first": [fold, cut], "last": [cut, fold]}[order]
-    with pytest.raises(ValueError, match="duplicate event mapping 'mark'"):
+    with pytest.raises(ValueError, match=r"duplicate event mapping 'mark' in skill package 'paper\.fold'"):
         compose_skill_packages(packages)
+
+
+def test_package_validate_rejects_duplicate_events(tmp_path):
+    path = tmp_path / "fold.yaml"
+    fold = package("fold", ("mark", "fold", "crease"), ("mark", "fold", "pleat"))
+    path.write_text(yaml.safe_dump(fold.model_dump(exclude_unset=True)), encoding="utf-8")
+
+    # Isolate the CLI's process-wide logging and signal handlers.
+    result = subprocess.run(
+        [sys.executable, "-c", "from apprentice.cli import main; raise SystemExit(main())",
+         "package", "validate", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    assert "duplicate event mapping 'mark' in skill package 'paper.fold'" in result.stderr
 
 
 def test_duplicate_event_without_actions_preserves_package():
