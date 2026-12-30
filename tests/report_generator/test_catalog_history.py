@@ -41,6 +41,7 @@ def test_history_round_trips(seed):
                     make_window(day + 1, 1, 1.0, 1.0),
                 ]
 
+        expected = tuple(windows)
         history = CorrelationHistory(
             task_type="radish",
             windows_requested=3,
@@ -50,13 +51,17 @@ def test_history_round_trips(seed):
         restored = CorrelationHistory.model_validate_json(history.model_dump_json())
         assert restored == history
         for snapshot in (history, restored):
-            assert snapshot.windows_available == len(snapshot.windows) == len(windows)
-            assert list(snapshot.windows) == windows
+            assert snapshot.windows_available == len(snapshot.windows) == len(expected)
+            assert tuple(snapshot.windows) == expected
+
+
+class StaleWindowCount(AssertionError):
+    """Both snapshots retain the appended window but still report zero."""
 
 
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=StaleWindowCount,
     reason="Appending to a frozen history leaves windows_available stale, even after JSON reconstruction",
 )
 def test_frozen_history_resists_append():
@@ -73,7 +78,9 @@ def test_frozen_history_resists_append():
         # An immutable collection may omit append or reject the operation.
         pass
 
-    before = (history.windows_available, len(history.windows))
+    before = (history.windows_available, tuple(history.windows))
     restored = CorrelationHistory.model_validate_json(history.model_dump_json())
-    after = (restored.windows_available, len(restored.windows))
-    assert (before, after) == ((0, 0), (0, 0))
+    after = (restored.windows_available, tuple(restored.windows))
+    if before == after == (0, (window,)):
+        raise StaleWindowCount(before, after)
+    assert before == after == (0, ())
