@@ -403,23 +403,25 @@ class ModelVersionStore:
         if model_version.status != "success":
             raise ValueError("Can only save ModelVersions with status='success'")
 
-        self._save(model_version)
+        try:
+            self._save(model_version)
+        except OSError:
+            # Lock creation can fail before we see another writer's snapshot.
+            self._versions = self._load()
+            raise
 
     def _save(self, version: ModelVersion) -> None:
         parent = self.store_path.parent
         parent.mkdir(parents=True, exist_ok=True)
-        # Lock the directory because atomic replacement changes the file inode.
-        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(directory, fcntl.LOCK_EX)
+        # Keep a stable lock across replacements without reading the directory.
+        with (parent / f".{self.store_path.name}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             self._versions = self._load()
             if version.version_id in self._versions:
                 raise ValueError(f"Duplicate version_id: {version.version_id}")
             versions = {**self._versions, version.version_id: version.model_dump()}
             self._write_snapshot(versions)
             self._versions = versions
-        finally:
-            os.close(directory)
 
     def get_model_version(self, version_id: str) -> ModelVersion:
         """Retrieve a specific ModelVersion by its version_id.

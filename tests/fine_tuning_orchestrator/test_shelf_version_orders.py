@@ -176,6 +176,39 @@ def test_failed_save_refreshes_records_from_another_store(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
+def test_save_in_write_search_directory(tmp_path):
+    manifests = {}
+    root = tmp_path / "store"
+    root.mkdir()
+    version = prepare_version(tmp_path, 0, ["p1"], manifests)
+    root.chmod(0o300)
+    try:
+        store = ModelVersionStore(str(root / "versions.json"))
+        save_version(store, version)
+        check_store(store, [version], [], manifests)
+    finally:
+        root.chmod(0o700)
+
+
+def test_search_only_directory_refreshes_after_failed_save(tmp_path):
+    manifests = {}
+    root = tmp_path / "store"
+    path = str(root / "versions.json")
+    store = ModelVersionStore(path)
+    first = prepare_version(tmp_path, 0, ["p1"], manifests)
+    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    save_version(ModelVersionStore(path), first)
+    root.chmod(0o100)
+    try:
+        with pytest.raises(OSError):
+            save_version(store, second)
+        check_store(store, [first], [second], manifests)
+    finally:
+        root.chmod(0o700)
+    save_version(store, second)
+    check_store(store, [first, second], [], manifests)
+
+
 def test_reopen_through_missing_parent_traversal(tmp_path):
     manifests = {}
     store = ModelVersionStore(str(tmp_path / "missing" / ".." / "versions.json"))
