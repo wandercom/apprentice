@@ -25,7 +25,7 @@ import signal
 import ssl
 import sys
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 
@@ -160,6 +160,35 @@ class SecurityConfig:
 
 
 # ── HTTP Server ───────────────────────────────────────────────────────────
+
+
+def _comparison_fields(body: str, names: list[str]) -> dict[str, Any]:
+    """Defer decimal conversion until after selecting the configured fields."""
+    class NumberToken(str):
+        pass
+
+    data = json.loads(body, parse_float=NumberToken)
+
+    def select(output):
+        if not isinstance(output, dict):
+            return {}
+        fields = {name: output[name] for name in names if name in output}
+        pending = [fields]
+        while pending:
+            container = pending.pop()
+            items = container.items() if isinstance(container, dict) else enumerate(container)
+            for key, value in items:
+                if isinstance(value, NumberToken):
+                    container[key] = Decimal(value)
+                elif isinstance(value, (dict, list)):
+                    pending.append(value)
+        return fields
+
+    return {
+        "labeled_example": True,
+        "local_fields": select(data.get("draft_output", data.get("agent_draft"))),
+        "remote_fields": select(data.get("final_output", data.get("operator_final", data.get("edited_output")))),
+    }
 
 
 class ApprenticeServer:
@@ -465,6 +494,18 @@ class ApprenticeServer:
             await self._send_response(writer, 400, {"error": "final_output is required"})
             return
 
+        ce = getattr(self._apprentice, "_confidence_engine", None)
+        cfg = getattr(self._apprentice, "_real_config", None)
+        comparison_fields = {}
+        if ce is not None and getattr(cfg, "strict_structured_match", False) is True:
+            names = ce.labeled_match_fields(task_name)
+            if names is not None:
+                try:
+                    comparison_fields = _comparison_fields(body, names)
+                except InvalidOperation:
+                    await self._send_response(writer, 400, {"error": "Comparison number out of range"})
+                    return
+
         try:
             from apprentice.training_data_store import TrainingExample
 
@@ -490,25 +531,10 @@ class ApprenticeServer:
                 )
                 tds.add_example(example)
 
-            ce = getattr(self._apprentice, "_confidence_engine", None)
             match_score = self._feedback_score(str(data.get("feedback_type", "edit")))
             self._record_package_feedback(task_name, match_score)
             if ce is not None and hasattr(ce, "record_comparison"):
                 try:
-                    comparison_fields = {}
-                    cfg = getattr(self._apprentice, "_real_config", None)
-                    if getattr(cfg, "strict_structured_match", False) is True:
-                        # Keep the usual JSON representation for storage and text outputs.
-                        # Only comparison fields need the original decimal precision.
-                        exact_data = json.loads(body, parse_float=Decimal)
-                        exact_draft = exact_data.get("draft_output", exact_data.get("agent_draft", {}))
-                        exact_final = exact_data.get(
-                            "final_output", exact_data.get("operator_final", exact_data.get("edited_output", {}))
-                        )
-                        comparison_fields = {
-                            "local_fields": exact_draft if isinstance(exact_draft, dict) else {},
-                            "remote_fields": exact_final if isinstance(exact_final, dict) else {},
-                        }
                     ce.record_comparison(
                         task_id=task_name,
                         input_data=json.dumps(input_data, sort_keys=True),

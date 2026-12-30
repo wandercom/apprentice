@@ -512,11 +512,13 @@ async def build_from_config(config_path: str) -> Any:
         mfields = [mf.name for ev in task.evaluators for mf in ev.match_fields]
         task_eval_configs[task.task_name] = {
             "evaluator_type": ev_type,
-            "params": {
-                "match_fields": mfields,
-                "strict_structured_match": cfg.strict_structured_match,
-            },
+            "params": {"match_fields": mfields},
         }
+        if cfg.strict_structured_match and ev_type == "structured_match":
+            task_eval_configs[task.task_name]["labeled_params"] = {
+                "match_fields": [mf.name for mf in task.evaluators[0].match_fields],
+                "strict_structured_match": True,
+            }
 
     confidence_engine = ConfidenceEngine(
         ConfidenceEngineConfig(

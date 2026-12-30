@@ -200,24 +200,7 @@ class ConfidenceEngine:
 
         _log("info", f"ConfidenceEngine initialized with {len(config.task_evaluator_configs)} tasks")
 
-    def record_comparison(
-        self,
-        task_id: str,
-        input_data: str,
-        local_output: str,
-        remote_output: str,
-        local_fields: dict[str, Any] = None,
-        remote_fields: dict[str, Any] = None,
-    ) -> EvaluationOutcome:
-        """
-        Records a comparison between a local model response and a remote model response.
-        """
-        # Validate inputs
-        if not task_id:
-            raise ValueError("task_id must be a non-empty string")
-        if not input_data:
-            raise ValueError("input_data must be a non-empty string")
-
+    def _task_config(self, task_id: str) -> Optional[dict[str, Any]]:
         # Resolve the evaluator config. Exact match first; then the
         # multi-tenant ``${prefix}:${task}`` fallback that mirrors
         # TaskRegistry.get_task. Per-tenant state is still tracked by
@@ -229,14 +212,40 @@ class ConfidenceEngine:
             suffix = config_key.split(":", 1)[1]
             if suffix in self._config.task_evaluator_configs:
                 config_key = suffix
-        if config_key not in self._config.task_evaluator_configs:
+        return self._config.task_evaluator_configs.get(config_key)
+
+    def labeled_match_fields(self, task_id: str) -> Optional[list[str]]:
+        config = self._task_config(task_id) or {}
+        return config.get("labeled_params", {}).get("match_fields")
+
+    def record_comparison(
+        self,
+        task_id: str,
+        input_data: str,
+        local_output: str,
+        remote_output: str,
+        local_fields: dict[str, Any] = None,
+        remote_fields: dict[str, Any] = None,
+        *,
+        labeled_example: bool = False,
+    ) -> EvaluationOutcome:
+        """
+        Records a comparison between a local model response and a remote model response.
+        """
+        # Validate inputs
+        if not task_id:
+            raise ValueError("task_id must be a non-empty string")
+        if not input_data:
+            raise ValueError("input_data must be a non-empty string")
+
+        task_config = self._task_config(task_id)
+        if task_config is None:
             raise ValueError(
                 f"No evaluator config found for task_id '{task_id}'. "
                 f"All task types must be declared in task_evaluator_configs at startup."
             )
 
         # Get evaluator for this task
-        task_config = self._config.task_evaluator_configs[config_key]
         eval_type = task_config.get("evaluator_type")
 
         if eval_type not in self._evaluator_registry:
@@ -267,10 +276,10 @@ class ConfidenceEngine:
         )
 
         # Build evaluator config
-        eval_config = TaskEvaluatorConfig(
-            evaluator_type=EvaluatorType(eval_type),
-            **task_config.get("params", {})
-        )
+        params = task_config.get("params", {})
+        if labeled_example:
+            params = task_config.get("labeled_params", params)
+        eval_config = TaskEvaluatorConfig(evaluator_type=EvaluatorType(eval_type), **params)
 
         # Call evaluator
         try:

@@ -31,6 +31,7 @@ def _build_mock_apprentice():
     # Confidence engine
     a._confidence_engine = MagicMock()
     a._confidence_engine.record_comparison = MagicMock()
+    a._confidence_engine.labeled_match_fields.return_value = list("abcd")
     snap = MagicMock()
     snap.correlation_score = 0.85
     snap.phase = "COACHING"
@@ -640,3 +641,90 @@ async def test_strict_labeled_example_preserves_decimal_precision():
     args = apprentice._confidence_engine.record_comparison.call_args.kwargs
     assert args["local_fields"]["d"] == 9007199254740992
     assert args["remote_fields"]["d"] == 9007199254740993
+
+
+def _example_config():
+    from pathlib import Path
+
+    import yaml
+
+    return yaml.safe_load((Path(__file__).resolve().parents[1] / "examples/apprentice.yaml").read_text())
+
+
+def test_factory_scoring_example():
+    cfg = _example_config()
+    assert cfg["strict_structured_match"] is False
+    evaluator = cfg["tasks"][0]["evaluators"][0]
+    assert evaluator["type"] == "structured_match"
+    assert [field["name"] for field in evaluator["match_fields"]] == ["category", "priority"]
+
+
+@pytest.mark.parametrize(("strict", "case", "expected"), [
+    (True, "ignored", 0.75),
+    (True, "unused_output", 0.75),
+    (True, "invalid_field", None),
+    (True, "ordinary", 0.75),
+    (True, "decimal", 0.75),
+    (False, "ordinary", 1.0),
+    (True, "missing", 0.75),
+    (False, "missing", 1.0),
+    (True, "secondary", 1.0),
+    (True, "semantic_similarity", 1.0),
+    (True, "feedback", 1.0),
+    (False, "feedback", 1.0),
+])
+def test_factory_scoring(tmp_path, monkeypatch, strict, case, expected):
+    import yaml
+
+    from apprentice.factory import build_from_config
+
+    cfg = _example_config()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-test-key")
+    monkeypatch.setattr("apprentice.remote_api_client.create_remote_client", MagicMock())
+    cfg.pop("skill_package", None)
+    cfg["strict_structured_match"] = strict
+    task = cfg["tasks"][0]
+    task["task_name"] = "shape"
+    task["output_schema"] = [{"name": key, "type": "string", "required": True} for key in "abcde"]
+    primary = {"type": "structured_match", "match_fields": [{"name": key} for key in "abcd"]}
+    task["evaluators"] = [primary]
+    if case == "secondary":
+        task["evaluators"].append({"type": "exact_match", "match_fields": [{"name": "e"}]})
+    if case == "semantic_similarity":
+        primary.update(type=case, semantic_model="fake")
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    apprentice = asyncio.run(build_from_config(str(path)))
+    apprentice._training_data_store = MagicMock()
+    server = ApprenticeServer(apprentice, pipeline_interval=9999)
+    route = "/v1/labeled-examples"
+    body = (
+        '{"skill":"shape","draft_output":{"a":1,"b":2,"c":3,"d":4},'
+        '"final_output":{"a":1,"b":2,"c":3,"d":5}}'
+    )
+    if case == "ignored":
+        body = body[:-1] + ',"extra":0e99999999999999999999}'
+    elif case == "unused_output":
+        body = body[:-2] + ',"extra":0e99999999999999999999}}'
+    elif case == "invalid_field":
+        body = body.replace('"d":5', '"d":[1e99999999999999999999]')
+    elif case == "decimal":
+        body = body.replace('"d":4', '"d":9007199254740992.0').replace('"d":5', '"d":9007199254740993.0')
+    elif case == "missing":
+        body = body.replace(',"d":4', '').replace(',"d":5', '')
+    elif case == "secondary":
+        body = body.replace('"d":5', '"d":4')
+    elif case == "feedback":
+        route = "/v1/feedback"
+        body = {"request_id": "req-1", "skill": "shape", "feedback_type": "accept"}
+
+    status, _ = asyncio.run(_send_request(server, "POST", route, body))
+    if expected is None:
+        assert status == 400
+        apprentice._training_data_store.add_example.assert_not_called()
+    else:
+        assert status == 200
+        if case != "feedback":
+            apprentice._training_data_store.add_example.assert_called_once()
+    assert apprentice._confidence_engine.get_snapshot("shape", 1, False).correlation_score == expected
