@@ -50,3 +50,24 @@ async def test_config_directory_preserves_filesystem_error():
     assert isinstance(error.__context__, IsADirectoryError)
     assert error.message == f"Config parse error: {error.__context__}"
     assert error.cause == str(error.__context__)
+
+
+async def test_quoted_alias_reaches_config_validation(tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text('external:\n  remote:\n    api_key: "*FAKE-PLUM-42"\n', encoding="utf-8")
+
+    with pytest.raises(InitializationError, match="Config validation failed: missing required sections"):
+        await initialize_composition_root(str(config), env={})
+
+
+async def test_invalid_timestamp_hides_constructor_error(tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text("api_key: 2025-13-01\n", encoding="utf-8")
+
+    with pytest.raises(InitializationError) as caught:
+        await initialize_composition_root(str(config), env={})
+
+    error = caught.value
+    assert error.failed_phase == InitializationPhase.CONFIG_PARSE
+    assert error.message == error.cause == "Config parse error"
+    assert "ValueError" not in "".join(traceback.format_exception(error))

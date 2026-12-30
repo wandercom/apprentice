@@ -307,34 +307,24 @@ def _parse_config(config_path: str, env: dict) -> dict:
     """Parse and validate config from YAML file, resolving env vars."""
     import os
 
+    def parse_error(message: str, cause: str | None = None) -> InitializationError:
+        detail = message if cause is None else cause
+        return InitializationError(message, InitializationPhase.CONFIG_PARSE, "CONFIG_AND_REGISTRY", [], detail)
+
     if not os.path.exists(config_path):
-        raise InitializationError(
-            message=f"Config file not found: {config_path}",
-            failed_phase=InitializationPhase.CONFIG_PARSE,
-            failed_component_id="CONFIG_AND_REGISTRY",
-            component_statuses=[],
-            cause=f"Config file not found: {config_path}",
-        )
+        raise parse_error(f"Config file not found: {config_path}")
 
     try:
         with open(config_path, "r") as f:
             raw_config = yaml.safe_load(f)
     except OSError as e:
-        raise InitializationError(
-            message=f"Config parse error: {e}",
-            failed_phase=InitializationPhase.CONFIG_PARSE,
-            failed_component_id="CONFIG_AND_REGISTRY",
-            component_statuses=[],
-            cause=str(e),
-        )
+        raise parse_error(f"Config parse error: {e}", str(e))
     except Exception as e:
         # Parser messages and source excerpts can include credentials.
         diagnostic = "Config parse error"
         if (mark := getattr(e, "problem_mark", None)) is not None:
             diagnostic += f" at line {mark.line + 1}, column {mark.column + 1}"
-        raise InitializationError(
-            diagnostic, InitializationPhase.CONFIG_PARSE, "CONFIG_AND_REGISTRY", [], cause=diagnostic
-        ) from None
+        raise parse_error(diagnostic) from None
 
     if raw_config is None:
         raw_config = {}
