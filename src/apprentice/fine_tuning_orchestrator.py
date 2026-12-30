@@ -370,11 +370,12 @@ class _VersionFile:
         try:
             path = parent / f".{key}.lock"
             try:
-                handle = path.open("a")
-            except PermissionError:
-                # A restrictive umask can leave a readable lock. flock needs no writes.
+                handle = path.open("x")
+            except FileExistsError:
                 handle = path.open("r")
             with handle as lock:
+                if lock.mode == "x":  # Keep the owner able to retry even under umask 0777.
+                    os.fchmod(lock.fileno(), os.fstat(lock.fileno()).st_mode & 0o777 | 0o600)
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 yield
                 completed = True
@@ -429,9 +430,7 @@ class ModelVersionStore:
         """Persist a version durably, raising ValueError for duplicates or IOError on write failure."""
         if model_version.status != "success":
             raise ValueError("Can only save ModelVersions with status='success'")
-
-        # A readable archive may not permit lock creation. Confirm cached hits
-        # against the current destination in case the store link has rotated.
+        # Check cached hits against the current link target before requesting write access.
         if model_version.version_id in self._versions:
             self._refresh()
             if model_version.version_id in self._versions:
@@ -444,8 +443,7 @@ class ModelVersionStore:
 
     def _refresh(self) -> None:
         # A delayed read must not overwrite a newer save.
-        with self._cache_lock:
-            previous = self._versions
+        previous = self._versions
         current = self._load()
         with self._cache_lock:
             if self._versions is previous:
@@ -468,11 +466,9 @@ class ModelVersionStore:
         """Return the stored version or raise ValueError for an empty or unknown ID."""
         if not version_id:
             raise ValueError("version_id must be non-empty")
-
-        try:
-            record = self._versions[version_id]
-        except KeyError:
-            raise ValueError(f"ModelVersion not found: {version_id}") from None
+        record = self._versions.get(version_id)
+        if record is None:
+            raise ValueError(f"ModelVersion not found: {version_id}")
         return ModelVersion(**record)
 
     def get_latest_model_version(self) -> Optional[ModelVersion]:

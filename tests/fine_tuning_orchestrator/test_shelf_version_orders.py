@@ -93,12 +93,12 @@ def check_store(store, saved, pending, manifests):
                 reader.get_model_version(version.version_id)
 
 
-@pytest.mark.parametrize("read_only_lock", [False, True])
-def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, read_only_lock):
+@pytest.mark.parametrize("mask", [None, 0o222, 0o777])
+def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, mask):
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
     assert version.version_id == "noop-b0"
-    if read_only_lock:
-        previous = os.umask(0o222)
+    if mask is not None:
+        previous = os.umask(mask)
         try:
             with patch("json.dump", side_effect=OSError("write failed")), pytest.raises(OSError, match="write failed"):
                 save_version(store, version)
