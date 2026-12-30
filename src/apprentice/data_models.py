@@ -99,7 +99,7 @@ class TaskRequest(BaseModel):
     @field_validator('created_at')
     @classmethod
     def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
+        if v.tzinfo is None or v.utcoffset() is None:
             raise ValueError("created_at must be timezone-aware")
         return v
 

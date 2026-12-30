@@ -239,7 +239,8 @@ class ApprenticeStoryLearner:
     ) -> TrainingExampleList:
         """Retrieve training examples for a story type and split."""
         try:
-            normalized = sanitize_story_type(story_type)
+            normalized = self._phase_tracker.normalize_story_type(story_type) or ""
+            sanitize_story_type(normalized)
         except ValueError:
             raise ValueError("story_type must be non-empty after sanitization")
 

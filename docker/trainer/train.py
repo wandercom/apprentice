@@ -204,11 +204,11 @@ def main(*, exit_on_error: bool = False) -> None:
             fp16=True, logging_steps=10, save_strategy="no", optim="adamw_8bit",
         )
 
-        trainer = SFTTrainer(
-            model=model, tokenizer=tokenizer, train_dataset=dataset,
+        create_trainer = partial(
+            SFTTrainer, model=model, tokenizer=tokenizer, train_dataset=dataset,
             args=training_args, dataset_text_field="text", max_seq_length=max_seq_length, packing=False,
         )
-
+        trainer = run_operation(EXIT_TRAINING_ERROR, create_trainer)
         train_result = run_operation(EXIT_TRAINING_ERROR, trainer.train)
         train_loss = train_result.training_loss
         train_steps = train_result.global_step
@@ -224,7 +224,7 @@ def main(*, exit_on_error: bool = False) -> None:
             convert_result = subprocess.run(
                 ["python", str(convert_script), str(merged_dir),
                  "--outfile", str(f16_gguf), "--outtype", "f16"],
-                check=False, capture_output=True, text=True,
+                check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             if convert_result.returncode != 0:
                 print(f"[trainer] FATAL: HF-to-GGUF conversion failed:\n{convert_result.stderr}", file=sys.stderr)
@@ -232,7 +232,7 @@ def main(*, exit_on_error: bool = False) -> None:
 
             quant_result = subprocess.run(
                 [llama_quantize, str(f16_gguf), str(gguf_path), quantization_type],
-                check=False, capture_output=True, text=True,
+                check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             if quant_result.returncode != 0:
                 print(f"[trainer] FATAL: Quantization failed:\n{quant_result.stderr}", file=sys.stderr)
@@ -286,7 +286,7 @@ def main(*, exit_on_error: bool = False) -> None:
         )
 
         print(f"[trainer] Done. Artifacts at gs://{gcs_bucket}/{gcs_prefix}/{run_id}/")
-        print(f"[trainer] Total duration: {train_duration:.0f}s")
+        print(f"[trainer] Total duration: {time.monotonic() - train_start:.0f}s")
 
     finally:
         _cleanup_work_dir(work_dir)

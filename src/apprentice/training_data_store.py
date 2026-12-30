@@ -787,7 +787,8 @@ class StoryCollector:
                     try:
                         data = json.loads(line)
                         story = CollectorStory.from_dict(data)
-                        if compute_split(story.story_id) == split_enum:
+                        # Distinct story types can share a sanitized filename.
+                        if story.story_type == story_type and compute_split(story.story_id) == split_enum:
                             stories.append(story)
                     except (json.JSONDecodeError, KeyError, TypeError) as e:
                         _log("warning", f"Corrupt JSONL line {line_num} in {jsonl_path}: {e}")

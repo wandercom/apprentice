@@ -4,6 +4,7 @@ confidence_engine, budget_manager, and audit_log.
 
 This module serves as the main entry point, re-exporting all public types and functions.
 """
+import json
 import re
 
 from .models import (
@@ -30,7 +31,7 @@ from .exceptions import (
 )
 from .core import (
     ReportGenerator,
-    ReportFormatter,
+    ReportFormatter as _CoreReportFormatter,
     WebhookDelivery,
 )
 
@@ -81,6 +82,35 @@ def generate_report(config: ReportConfig) -> SystemReport:
     raise NotImplementedError(
         "Use ReportGenerator.generate_report() with injected data sources"
     )
+
+
+def _cli_task_name(name: str) -> str:
+    # Reserve a leading quote for JSON strings so literal escapes stay distinct.
+    if name.startswith('"') or not name.isprintable():
+        return json.dumps(name)
+    return name
+
+
+class ReportFormatter(_CoreReportFormatter):
+    """Keep task names on one line for both public reporting interfaces."""
+
+    def _format_cli_summary(self, report: SystemReport) -> str:
+        report = report.model_copy(update={
+            "task_confidence_reports": [
+                task.model_copy(update={"task_type": _cli_task_name(task.task_type)})
+                for task in report.task_confidence_reports
+            ],
+            "correlation_histories": [
+                history.model_copy(update={"task_type": _cli_task_name(history.task_type)})
+                for history in report.correlation_histories
+            ],
+            "alerts": [
+                alert.model_copy(update={"task_type": _cli_task_name(alert.task_type)})
+                if alert.task_type else alert
+                for alert in report.alerts
+            ],
+        })
+        return super()._format_cli_summary(report)
 
 
 def format_report(report: SystemReport, output_format: ReportFormat) -> FormattedReport:
