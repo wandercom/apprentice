@@ -6,7 +6,7 @@ import os
 import random
 import stat
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -71,12 +71,9 @@ def fail_save(store, version):
             raise OSError("injected store write failure")
         return real_os_open(path, flags, *args, **kwargs)
 
-    with (
-        patch("builtins.open", fail_store_write), patch("io.open", fail_store_write),
-        patch("os.open", fail_descriptor_write),
-        pytest.raises(OSError, match="injected store write failure"),
-    ):
-        save_version(store, version)
+    with patch("builtins.open", fail_store_write), patch("io.open", fail_store_write), patch("os.open", fail_descriptor_write):
+        with pytest.raises(OSError, match="injected store write failure"):
+            save_version(store, version)
 
 
 def check_store(store, saved, pending, manifests):
@@ -93,22 +90,23 @@ def check_store(store, saved, pending, manifests):
                 reader.get_model_version(version.version_id)
 
 
-@pytest.mark.parametrize("mask", [None, 0o222, 0o777])
-def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, mask):
+@pytest.mark.parametrize("mask,keep_mask", [(None, False), (0o222, False), (0o777, False), (0o222, True), (0o777, True)])
+def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, mask, keep_mask):
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
     assert version.version_id == "noop-b0"
-    if mask is not None:
-        previous = os.umask(mask)
-        try:
+    with ExitStack() as cleanup:
+        if mask is None:
+            fail_save(store, version)
+        else:
+            cleanup.callback(os.umask, os.umask(mask))
             with patch("json.dump", side_effect=OSError("write failed")), pytest.raises(OSError, match="write failed"):
                 save_version(store, version)
-        finally:
-            os.umask(previous)
-    else:
-        fail_save(store, version)
-    check_store(store, [], [version], manifests)
-    save_version(store, version)
-    check_store(store, [version], [], manifests)
+            if not keep_mask:
+                cleanup.close()
+        check_store(store, [], [version], manifests)
+        save_version(store, version)
+        check_store(store, [version], [], manifests)
+        assert stat.S_IMODE(store.store_path.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("name", ["versions.json", "v" * 250 + ".json"])

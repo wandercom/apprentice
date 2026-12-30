@@ -400,10 +400,11 @@ class _VersionFile:
                     temporary = Path(f.name)
                     cleanup.callback(temporary.unlink, missing_ok=True)
                     json.dump({"versions": versions}, f, indent=2)
-                    # Replacement alone checks directory permissions, not file writability.
+                    mode = 0o600  # A restrictive umask can strip even owner access.
                     if self.store_path.exists():
                         with self.store_path.open("r+b") as current:
-                            os.fchmod(f.fileno(), os.fstat(current.fileno()).st_mode & 0o777)
+                            mode = os.fstat(current.fileno()).st_mode & 0o777
+                    os.fchmod(f.fileno(), mode)
                 temporary.replace(self.store_path)
                 cleanup.pop_all()  # Replacement consumed the temporary name.
         except IOError as e:
@@ -443,8 +444,7 @@ class ModelVersionStore:
 
     def _refresh(self) -> None:
         # A delayed read must not overwrite a newer save.
-        previous = self._versions
-        current = self._load()
+        previous, current = self._versions, self._load()
         with self._cache_lock:
             if self._versions is previous:
                 self._versions = current
