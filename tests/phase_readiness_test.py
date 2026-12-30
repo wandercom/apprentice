@@ -24,6 +24,17 @@ def reproduction_thresholds():
     )
 
 
+def assert_missing_prerequisite_reason(result):
+    # Correlation is high, but missing prerequisites block promotion.
+    assert result.phase == Phase.REMOTE_ONLY
+    assert result.trigger not in {
+        TransitionTrigger.EXAMPLE_COUNT_AND_MODEL_READY,
+        TransitionTrigger.CORRELATION_BELOW_EMERGENCY_THRESHOLD,
+        TransitionTrigger.CORRELATION_BELOW_COACHING_TRIGGER,
+        TransitionTrigger.SUSTAINED_CORRELATION_ABOVE_THRESHOLD,
+    }
+
+
 def test_unavailable_model_cannot_be_reported_ready():
     metrics = PhaseMetrics(
         task_id="synthetic-unavailable",
@@ -36,8 +47,7 @@ def test_unavailable_model_cannot_be_reported_ready():
 
     result = compute_phase(metrics, reproduction_thresholds())
 
-    assert result.phase == Phase.REMOTE_ONLY
-    assert result.trigger != TransitionTrigger.EXAMPLE_COUNT_AND_MODEL_READY
+    assert_missing_prerequisite_reason(result)
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -88,8 +98,7 @@ def test_prerequisites_in_both_orders(seed, thresholds):
         name: expected for name, _, _, _, expected in cases
     }
     assert forward["sustained"].trigger == TransitionTrigger.SUSTAINED_CORRELATION_ABOVE_THRESHOLD
-    reported_ready = {
-        name for name, result in forward.items()
-        if result.trigger == TransitionTrigger.EXAMPLE_COUNT_AND_MODEL_READY
-    }
-    assert reported_ready == {"ready"}
+    assert forward["ready"].trigger == TransitionTrigger.EXAMPLE_COUNT_AND_MODEL_READY
+    for name, _, _, _, expected in cases:
+        if expected == Phase.REMOTE_ONLY:
+            assert_missing_prerequisite_reason(forward[name])
