@@ -20,7 +20,7 @@ class FailureExitTests(unittest.TestCase):
         self.train = self.trl.SFTTrainer.return_value.train
         self.train.return_value = Mock(training_loss=0.25, global_step=1)
 
-    def check_failure(self, code, diagnostic, *, cleanup_stat_failed=False):
+    def check_failure(self, code, diagnostic, *, cleanup_stat_failed=False, exists_effect=None):
         script = Path(__file__).resolve().parents[2] / "docker/trainer/train.py"
         unsloth = Mock()
         unsloth.FastLanguageModel.from_pretrained.return_value = (Mock(), Mock())
@@ -36,8 +36,8 @@ class FailureExitTests(unittest.TestCase):
         with (
             patch.dict(os.environ, self.env, clear=True),
             patch.dict(sys.modules, modules),
-            patch.object(Path, "exists", return_value=True),
-            patch.object(Path, "mkdir"),
+            patch.object(Path, "exists", return_value=True, side_effect=exists_effect) as exists,
+            patch.object(Path, "mkdir") as mkdir,
             patch("shutil.rmtree") as remove,
             patch("builtins.open", mock_open(read_data='{"messages":[]}\n')),
             patch("time.sleep"),
@@ -51,7 +51,11 @@ class FailureExitTests(unittest.TestCase):
         self.assertEqual(error.exception.code, code)
         self.assertIn(f"[trainer] FATAL: {diagnostic}", stderr.getvalue())
         self.assertNotIn("[trainer] Done", stdout.getvalue())
-        if cleanup_stat_failed:
+        if exists_effect is not None:
+            exists.assert_called_once_with()
+            mkdir.assert_not_called()
+            remove.assert_not_called()
+        elif cleanup_stat_failed:
             self.assertIn(
                 "Warning: cleanup of /tmp/training failed: cleanup stat failed", stderr.getvalue()
             )
@@ -60,6 +64,14 @@ class FailureExitTests(unittest.TestCase):
         elif code != 1:
             # Startup removes stale files and finally removes this run's files.
             self.assertEqual(remove.call_args_list, [call("/tmp/training")] * 2)
+
+    def test_startup_stat_failure_leaves_active_run_untouched(self):
+        self.env["RUN_ID"] = "r2"
+        self.download.side_effect = OSError("offline")
+        self.check_failure(
+            1, "OSError: stat failed", exists_effect=[OSError("stat failed"), True, True, True]
+        )
+        self.download.assert_not_called()
 
     def test_download_exhausted(self):
         self.download.side_effect = OSError("offline")
