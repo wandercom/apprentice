@@ -200,10 +200,10 @@ class ConfidenceSnapshot(BaseModel):
         try:
             return value.astimezone(timezone.utc)
         except OverflowError:
-            # UTC falls outside years 1–9999. Round the offset away from zero
-            # and shift local time by the same amount to stay in range.
-            shift = (-offset) % minute if offset > timedelta(0) else -(offset % minute)
-            return (value + shift).replace(tzinfo=timezone(offset + shift))
+            # UTC is out of range. Use the legal minute offset that gives the most room.
+            limit = timedelta(hours=23, minutes=59)
+            target = limit if offset > timedelta(0) else -limit
+            return (value + (target - offset)).replace(tzinfo=timezone(target))
 
     @field_validator('score')
     @classmethod

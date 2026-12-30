@@ -92,7 +92,12 @@ def test_weekly_cards(seed, round_trip):
 @pytest.mark.parametrize("round_trip", [_direct, _wrapped])
 @pytest.mark.parametrize(
     "timestamp",
-    ["0001-01-01T00:00:00+00:00:30", "9999-12-31T23:59:59-00:00:30"],
+    [
+        "0001-01-01T00:00:00+00:00:30",
+        "9999-12-31T23:59:59-00:00:30",
+        "0001-01-01T00:01:00+23:59:30",
+        "9999-12-31T23:58:59-23:59:30",
+    ],
 )
 def test_offset_seconds_at_datetime_limits(round_trip, timestamp):
     original = ConfidenceSnapshot(
