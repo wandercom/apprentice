@@ -79,19 +79,24 @@ def test_prerequisites_in_both_orders(seed, thresholds):
     ]
     rng.shuffle(cases)
     snapshots = tuple(
-        PhaseMetrics(
-            task_id=name,
-            example_count=count,
-            rolling_correlation=rng.uniform(thresholds.phase2_to_phase3_correlation, 1.0),
-            local_model_available=available,
-            consecutive_windows_above_threshold=streak,
-            trend_direction=TrendDirection.STABLE,
+        (
+            name,
+            PhaseMetrics(
+                task_id="synthetic-readiness",
+                example_count=count,
+                rolling_correlation=rng.uniform(thresholds.phase2_to_phase3_correlation, 1.0),
+                local_model_available=available,
+                consecutive_windows_above_threshold=streak,
+                trend_direction=TrendDirection.STABLE,
+            ),
         )
         for name, count, available, streak, _ in cases
     )
 
-    forward = {m.task_id: compute_phase(m, thresholds) for m in snapshots}
-    backward = {m.task_id: compute_phase(m, thresholds) for m in reversed(snapshots)}
+    forward = {name: compute_phase(metrics, thresholds) for name, metrics in snapshots}
+    backward = {
+        name: compute_phase(metrics, thresholds) for name, metrics in reversed(snapshots)
+    }
 
     assert forward == backward
     assert {name: result.phase for name, result in forward.items()} == {
