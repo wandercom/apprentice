@@ -16,7 +16,8 @@ from src.fine_tuning_orchestrator import (
 )
 
 
-def prepare_version(root, index, example_ids):
+def prepare_version(root, index, example_ids, manifests):
+    expected_ids = example_ids.copy()
     examples = [
         TrainingExample(
             example_id=example_id,
@@ -32,8 +33,9 @@ def prepare_version(root, index, example_ids):
     )
     assert isinstance(version, ModelVersion)
     manifest = Path(version.artifact_location) / "manifest.json"
-    assert json.loads(manifest.read_text())["training_example_ids"] == example_ids
-    assert version.training_example_ids == example_ids
+    manifests[manifest] = expected_ids
+    assert json.loads(manifest.read_text())["training_example_ids"] == expected_ids
+    assert version.training_example_ids == expected_ids
     # Give each run a distinct completion time even on a coarse clock.
     return version.model_copy(update={
         "started_at": "2025-01-02T00:00:00+00:00",
@@ -54,7 +56,10 @@ def fail_save(store, version):
             store.save_model_version(version)
 
 
-def check_store(store, saved, pending):
+def check_store(store, saved, pending, manifests):
+    for manifest, expected_ids in manifests.items():
+        assert json.loads(manifest.read_text())["training_example_ids"] == expected_ids
+
     expected = sorted(saved, key=lambda version: version.completed_at, reverse=True)
     for reader in (ModelVersionStore(str(store.store_path)), store):
         assert reader.list_model_versions() == expected
@@ -67,22 +72,25 @@ def check_store(store, saved, pending):
 
 
 def test_failed_first_save_leaves_empty_store(tmp_path):
+    manifests = {}
     store = ModelVersionStore(str(tmp_path / "versions.json"))
-    version = prepare_version(tmp_path, 0, ["p1"])
+    version = prepare_version(tmp_path, 0, ["p1"], manifests)
     assert version.version_id == "noop-b0"
     fail_save(store, version)
-    check_store(store, [], [version])
+    check_store(store, [], [version], manifests)
 
 
 def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path):
+    manifests = {}
     store = ModelVersionStore(str(tmp_path / "versions.json"))
-    first = prepare_version(tmp_path, 0, ["p1"])
-    second = prepare_version(tmp_path, 1, ["p2", "p3"])
+    first = prepare_version(tmp_path, 0, ["p1"], manifests)
     store.save_model_version(first)
+    check_store(store, [first], [], manifests)
+    second = prepare_version(tmp_path, 1, ["p2", "p3"], manifests)
     fail_save(store, second)
-    check_store(store, [first], [second])
+    check_store(store, [first], [second], manifests)
     store.save_model_version(second)
-    check_store(store, [first, second], [])
+    check_store(store, [first, second], [], manifests)
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -90,6 +98,7 @@ def test_version_save_orders(tmp_path, seed):
     rng = random.Random(seed)
     path = tmp_path / "versions.json"
     store = ModelVersionStore(str(path))
+    manifests = {}
     saved = []
     pending = []
     batches = [["p1"], ["p2", "p1"], ["p3", "p2", "p4"]]
@@ -105,15 +114,15 @@ def test_version_save_orders(tmp_path, seed):
             with pytest.raises(ValueError):
                 store.save_model_version(rng.choice(saved))
         elif action == "fail":
-            version = prepare_version(tmp_path, index, rng.choice(batches))
+            version = prepare_version(tmp_path, index, rng.choice(batches), manifests)
             fail_save(store, version)
             pending.append(version)
         else:
             if action == "retry":
                 version = pending.pop(rng.randrange(len(pending)))
             else:
-                version = prepare_version(tmp_path, index, rng.choice(batches))
+                version = prepare_version(tmp_path, index, rng.choice(batches), manifests)
             store.save_model_version(version)
             saved.append(version)
 
-        check_store(store, saved, pending)
+        check_store(store, saved, pending, manifests)
