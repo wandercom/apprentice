@@ -174,10 +174,9 @@ class JsonLinesAuditLogger:
         if not os.access(parent, os.W_OK):
             raise PermissionError(f"Cannot write to audit log path: {config.log_path}")
 
-        if not log_path.exists():
-            log_path.touch()
-        if log_path.exists() and not os.access(log_path, os.W_OK):
-            raise PermissionError(f"Cannot write to audit log path: {config.log_path}")
+        # Validate append access now even though the handler opens each write separately.
+        with log_path.open("a", encoding="utf-8"):
+            pass
 
         log_level = getattr(logging, config.log_level.upper(), logging.INFO)
 

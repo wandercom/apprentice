@@ -42,6 +42,12 @@ def classification(step, path_id, label):
     }
 
 
+def test_directory_destination_fails_at_construction(tmp_path):
+    config = AuditConfig(log_path=str(tmp_path))
+    with pytest.raises(IsADirectoryError):
+        JsonLinesAuditLogger(config)
+
+
 def test_opening_b_preserves_a_destination(tmp_path):
     a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
     first = JsonLinesAuditLogger(AuditConfig(log_path=str(a)))
