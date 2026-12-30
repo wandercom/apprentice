@@ -1,5 +1,6 @@
 """Training batches must stay with the session that supplied each caption."""
 
+from itertools import zip_longest
 from random import Random
 from types import SimpleNamespace
 
@@ -71,6 +72,15 @@ def test_corrected_caption(tmp_path, second):
         assert batches == {"ink.dot": [original], second: [correction]}
 
 
+def first_difference(expected, actual):
+    for position, (want, got) in enumerate(zip_longest(expected, actual)):
+        if want != got:
+            return (
+                f"batch[{position}] expected {vars(want) if want is not None else None}, "
+                f"got {vars(got) if got is not None else None}"
+            )
+
+
 @pytest.mark.parametrize("second", ["inkdot", "charcoal"])
 @pytest.mark.parametrize("seed", range(10))
 def test_caption_orders(tmp_path, seed, second):
@@ -103,6 +113,6 @@ def test_caption_orders(tmp_path, seed, second):
                 check_outcomes(view, session, results)
             for key, examples in expected.items():
                 actual = view.get_training_batch(*key)
-                if actual != examples:
-                    mismatches.setdefault((stage, *key), (index, list(examples), actual))
-    assert not mismatches
+                if actual != examples and (stage, *key) not in mismatches:
+                    mismatches[stage, *key] = f"action {index} ({action}), {first_difference(examples, actual)}"
+    assert not mismatches, "\n".join(f"{key}: {detail}" for key, detail in mismatches.items())
