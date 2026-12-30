@@ -409,10 +409,14 @@ class ModelVersionStore:
     """Persistent storage for ModelVersion artifacts."""
 
     def __init__(self, store_path: str, *, storage_factory=_VersionFile):
-        self._storage = storage_factory(store_path)
-        self.store_path = self._storage.store_path
+        self.store_path = Path(store_path).absolute()
+        self._storage_factory = storage_factory
         self._cache_lock = Lock()
         self._versions = self._load()
+
+    @property
+    def _storage(self):
+        return self._storage_factory(str(self.store_path))
 
     def _load(self) -> dict[str, dict]:
         return self._storage.load()
@@ -444,14 +448,16 @@ class ModelVersionStore:
             raise
 
     def _save(self, version: ModelVersion) -> None:
-        with self._storage.locked():
-            current = self._load()
+        # Follow rotated links on retry, keeping one target for the whole transaction.
+        storage = self._storage
+        with storage.locked():
+            current = storage.load()
             if version.version_id in current:
                 with self._cache_lock:
                     self._versions = current
                 raise ValueError(f"Duplicate version_id: {version.version_id}")
             versions = {**current, version.version_id: version.model_dump()}
-            self._storage.write_snapshot(versions)
+            storage.write_snapshot(versions)
             with self._cache_lock:
                 self._versions = versions
 
