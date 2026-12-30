@@ -1,0 +1,74 @@
+"""Exercise the trainer as the container entry point, entirely offline."""
+
+import io
+import os
+import runpy
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, call, mock_open, patch
+
+
+class FailureExitTests(unittest.TestCase):
+    def setUp(self):
+        self.env = {"GCS_BUCKET": "demo", "GCS_PREFIX": "runs", "RUN_ID": "r1"}
+        self.cloud = Mock()
+        self.bucket = self.cloud.storage.Client.return_value.bucket.return_value
+        self.download = self.bucket.blob.return_value.download_to_filename
+        self.trl = Mock()
+        self.train = self.trl.SFTTrainer.return_value.train
+        self.train.return_value = Mock(training_loss=0.25, global_step=1)
+
+    def check_failure(self, code, diagnostic):
+        script = Path(__file__).resolve().parents[2] / "docker/trainer/train.py"
+        unsloth = Mock()
+        unsloth.FastLanguageModel.from_pretrained.return_value = (Mock(), Mock())
+        modules = {
+            "google": Mock(cloud=self.cloud),
+            "google.cloud": self.cloud,
+            "unsloth": unsloth,
+            "datasets": Mock(),
+            "transformers": Mock(),
+            "trl": self.trl,
+        }
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.dict(sys.modules, modules),
+            patch.object(Path, "exists", return_value=True),
+            patch.object(Path, "mkdir"),
+            patch("shutil.rmtree") as remove,
+            patch("builtins.open", mock_open(read_data='{"messages":[]}\n')),
+            patch("time.sleep"),
+            patch("subprocess.run", return_value=Mock(returncode=1, stderr="bad model")),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as error,
+        ):
+            runpy.run_path(str(script), run_name="__main__")
+
+        self.assertEqual(error.exception.code, code)
+        self.assertIn(f"[trainer] FATAL: {diagnostic}", stderr.getvalue())
+        self.assertNotIn("[trainer] Done", stdout.getvalue())
+        if code != 1:
+            # Startup removes stale files and finally removes this run's files.
+            self.assertEqual(remove.call_args_list, [call("/tmp/training")] * 2)
+
+    def test_download_exhausted(self):
+        self.download.side_effect = OSError("offline")
+        self.check_failure(2, "OSError: offline")
+        self.assertEqual(self.download.call_count, 3)
+        self.train.assert_not_called()
+
+    def test_training_interrupted(self):
+        self.train.side_effect = RuntimeError("training interrupted")
+        self.check_failure(3, "RuntimeError: training interrupted")
+        self.train.assert_called_once_with()
+
+    def test_missing_configuration(self):
+        del self.env["RUN_ID"]
+        self.check_failure(1, "Required environment variable RUN_ID is not set")
+
+    def test_conversion_failed(self):
+        self.check_failure(4, "HF-to-GGUF conversion failed:\nbad model")

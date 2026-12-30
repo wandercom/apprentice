@@ -3,13 +3,7 @@
 Performs QLoRA fine-tuning via Unsloth, merges LoRA adapters, converts to
 GGUF, and uploads the artifact + metrics to GCS.
 
-All configuration is passed via environment variables set by the
-KubernetesLoRABackend when creating the K8s Job.
-
-Production features:
-  - GCS operations with exponential backoff retry
-  - /tmp cleanup before and after training
-  - Validation of required tools (convert script, llama-quantize)
+The KubernetesLoRABackend supplies configuration via environment variables.
   - Structured error exit codes (1=general, 2=GCS, 3=training, 4=conversion)
 """
 
@@ -21,14 +15,9 @@ import sys
 import time
 from pathlib import Path
 
-
-# ── Exit codes ──────────────────────────────────────────────────────────────
 EXIT_GCS_ERROR = 2
 EXIT_TRAINING_ERROR = 3
 EXIT_CONVERSION_ERROR = 4
-
-
-# ── Retry helper ────────────────────────────────────────────────────────────
 
 
 def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
@@ -55,9 +44,6 @@ def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
     raise last_exc
 
 
-# ── Cleanup helper ──────────────────────────────────────────────────────────
-
-
 def _cleanup_work_dir(work_dir: Path) -> None:
     """Remove the work directory if it exists."""
     if work_dir.exists():
@@ -68,11 +54,23 @@ def _cleanup_work_dir(work_dir: Path) -> None:
             print(f"[trainer] Warning: cleanup of {work_dir} failed: {e}", file=sys.stderr)
 
 
-# ── Main ────────────────────────────────────────────────────────────────────
+def _fatal(error: Exception, code: int) -> None:
+    print(f"[trainer] FATAL: {type(error).__name__}: {error}", file=sys.stderr)
+    sys.exit(code)
 
 
-def main() -> None:
-    # ── Parse environment variables ──────────────────────────────────────
+def main(*, exit_on_error: bool = False) -> None:
+    def run_operation(code, fn):
+        try:
+            return fn()
+        except Exception as error:
+            if exit_on_error:
+                _fatal(error, code)
+            raise
+
+    def retry_storage(fn, **kwargs):
+        return run_operation(EXIT_GCS_ERROR, lambda: _retry(fn, **kwargs))
+
     required_vars = ["GCS_BUCKET", "GCS_PREFIX", "RUN_ID"]
     for var in required_vars:
         if var not in os.environ:
@@ -91,7 +89,6 @@ def main() -> None:
 
     work_dir = Path("/tmp/training")
 
-    # Clean up any leftover state from a previous run (spot preemption retry)
     _cleanup_work_dir(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -110,7 +107,6 @@ def main() -> None:
     print(f"[trainer] Quantization: {quantization_type}")
     print(f"[trainer] LoRA rank: {lora_rank}, LR: {learning_rate}, Epochs: {num_epochs}")
 
-    # ── Validate required tools ──────────────────────────────────────────
     convert_script = Path("/opt/llama.cpp/convert_hf_to_gguf.py")
     llama_quantize = os.environ.get("LLAMA_CPP_PATH", "/usr/local/bin/llama-quantize")
 
@@ -125,26 +121,19 @@ def main() -> None:
     train_start = time.time()
 
     try:
-        # ── 1. Download training data from GCS ───────────────────────────
         print("[trainer] Downloading training data from GCS...")
         from google.cloud import storage
 
-        gcs_client = _retry(
-            lambda: storage.Client(),
-            retries=3,
-            operation="GCS client init",
-        )
+        gcs_client = retry_storage(storage.Client, operation="GCS client init")
         bucket = gcs_client.bucket(gcs_bucket)
         blob = bucket.blob(gcs_data_blob)
 
-        _retry(
+        retry_storage(
             lambda: blob.download_to_filename(str(data_path)),
-            retries=3,
             base_delay=5.0,
             operation=f"GCS download gs://{gcs_bucket}/{gcs_data_blob}",
         )
 
-        # Parse JSONL into dataset
         examples = []
         with open(data_path) as f:
             for line in f:
@@ -158,7 +147,6 @@ def main() -> None:
 
         print(f"[trainer] Loaded {len(examples)} training examples")
 
-        # ── 2. Load model and tokenizer ──────────────────────────────────
         print("[trainer] Loading model and tokenizer...")
         from unsloth import FastLanguageModel
 
@@ -168,7 +156,6 @@ def main() -> None:
             load_in_4bit=True,
         )
 
-        # ── 3. Apply LoRA adapters ───────────────────────────────────────
         print("[trainer] Applying LoRA adapters...")
         model = FastLanguageModel.get_peft_model(
             model,
@@ -183,7 +170,6 @@ def main() -> None:
             use_gradient_checkpointing="unsloth",
         )
 
-        # ── 4. Prepare dataset ───────────────────────────────────────────
         from datasets import Dataset
 
         def format_chat(example: dict) -> dict:
@@ -195,7 +181,6 @@ def main() -> None:
         dataset = Dataset.from_list(examples)
         dataset = dataset.map(format_chat)
 
-        # ── 5. Train with SFTTrainer ─────────────────────────────────────
         print("[trainer] Starting training...")
         from trl import SFTTrainer
         from transformers import TrainingArguments
@@ -223,20 +208,17 @@ def main() -> None:
             packing=False,
         )
 
-        train_result = trainer.train()
+        train_result = run_operation(EXIT_TRAINING_ERROR, trainer.train)
         train_loss = train_result.training_loss
         train_steps = train_result.global_step
         print(f"[trainer] Training complete. Loss: {train_loss:.4f}, Steps: {train_steps}")
 
-        # ── 6. Merge LoRA adapters ───────────────────────────────────────
         print("[trainer] Merging LoRA adapters...")
         merged_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
 
-        # ── 7. Convert to GGUF ───────────────────────────────────────────
         print(f"[trainer] Converting to GGUF ({quantization_type})...")
 
-        # First convert HF model to f16 GGUF
         f16_gguf = work_dir / "model-f16.gguf"
         convert_result = subprocess.run(
             ["python", str(convert_script), str(merged_dir),
@@ -249,7 +231,6 @@ def main() -> None:
             print(f"[trainer] FATAL: HF-to-GGUF conversion failed:\n{convert_result.stderr}", file=sys.stderr)
             sys.exit(EXIT_CONVERSION_ERROR)
 
-        # Then quantize
         quant_result = subprocess.run(
             [llama_quantize, str(f16_gguf), str(gguf_path), quantization_type],
             check=False,
@@ -263,14 +244,12 @@ def main() -> None:
         gguf_size = gguf_path.stat().st_size
         print(f"[trainer] GGUF created: {gguf_size / 1024 / 1024:.1f} MB")
 
-        # Clean up intermediate files to free disk space before upload
         if f16_gguf.exists():
             f16_gguf.unlink()
         if merged_dir.exists():
             shutil.rmtree(str(merged_dir))
         print("[trainer] Cleaned up intermediate files")
 
-        # ── 8. Write metrics ─────────────────────────────────────────────
         train_duration = time.time() - train_start
         metrics = {
             "final_loss": train_loss,
@@ -289,21 +268,18 @@ def main() -> None:
         with open(metrics_path, "w") as f:
             json.dump(metrics, f, indent=2)
 
-        # ── 9. Upload GGUF + metrics to GCS ──────────────────────────────
         print("[trainer] Uploading GGUF to GCS...")
         gguf_blob = bucket.blob(gcs_gguf_blob)
-        _retry(
+        retry_storage(
             lambda: gguf_blob.upload_from_filename(str(gguf_path)),
-            retries=3,
             base_delay=10.0,
             operation=f"GCS upload GGUF ({gguf_size / 1024 / 1024:.1f} MB)",
         )
 
         print("[trainer] Uploading metrics to GCS...")
         metrics_blob = bucket.blob(gcs_metrics_blob)
-        _retry(
+        retry_storage(
             lambda: metrics_blob.upload_from_filename(str(metrics_path)),
-            retries=3,
             base_delay=5.0,
             operation="GCS upload metrics",
         )
@@ -312,15 +288,11 @@ def main() -> None:
         print(f"[trainer] Total duration: {train_duration:.0f}s")
 
     finally:
-        # Always clean up /tmp to avoid disk pressure on shared nodes
         _cleanup_work_dir(work_dir)
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except SystemExit:
-        raise
+        main(exit_on_error=True)
     except Exception as e:
-        print(f"[trainer] FATAL: {type(e).__name__}: {e}", file=sys.stderr)
-        sys.exit(1)
+        _fatal(e, 1)
