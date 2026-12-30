@@ -3,7 +3,9 @@
 import json
 import os
 import random
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -114,6 +116,46 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path):
     fail_save(store, second)
     check_store(store, [first], [second], manifests)
     save_version(store, second)
+    check_store(store, [first, second], [], manifests)
+
+
+def test_save_through_relative_symlink_updates_backing_store(tmp_path):
+    manifests = {}
+    target = tmp_path / "versions.json"
+    first = prepare_version(tmp_path, 0, ["p1"], manifests)
+    save_version(ModelVersionStore(str(target)), first)
+    link = tmp_path / "current.json"
+    link.symlink_to(target.name)
+    store = ModelVersionStore(str(link))
+    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    save_version(store, second)
+    assert link.is_symlink()
+    check_store(store, [first, second], [], manifests)
+    check_store(ModelVersionStore(str(target)), [first, second], [], manifests)
+
+
+def test_overlapping_saves_preserve_both_versions(tmp_path):
+    manifests = {}
+    store = ModelVersionStore(str(tmp_path / "versions.json"))
+    first = prepare_version(tmp_path, 0, ["p1"], manifests)
+    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    paused, resume = Event(), Event()
+    original_save = store._save
+
+    def pause_first(*args):
+        if not paused.is_set():
+            paused.set()
+            assert resume.wait(5)
+        original_save(*args)
+
+    with patch.object(store, "_save", pause_first), ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(save_version, store, first)
+        try:
+            assert paused.wait(5)
+            pool.submit(save_version, store, second).result(timeout=5)
+        finally:
+            resume.set()
+        pending.result(timeout=5)
     check_store(store, [first, second], [], manifests)
 
 

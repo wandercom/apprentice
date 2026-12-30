@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import Any, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -361,11 +362,8 @@ class ModelVersionStore:
     """Persistent storage for ModelVersion artifacts."""
 
     def __init__(self, store_path: str):
-        """Initialize the model version store.
-
-        Args:
-            store_path: File path for persisting ModelVersion artifacts as JSON.
-        """
+        """Initialize the store from its JSON file."""
+        self._save_lock = Lock()
         self.store_path = Path(store_path)
         self._versions: dict[str, dict] = {}
         self._load()
@@ -380,16 +378,17 @@ class ModelVersionStore:
             except (IOError, json.JSONDecodeError) as e:
                 raise IOError(f"IOError reading model version store: {e}")
 
-    def _save(self, versions: dict[str, dict]) -> None:
+    def _write_snapshot(self, versions: dict[str, dict]) -> None:
         """Replace the store only after the complete snapshot closes successfully."""
         try:
-            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            target = self.store_path.resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(
-                mode="w", dir=self.store_path.parent, delete_on_close=False
+                mode="w", dir=target.parent, delete_on_close=False
             ) as f:
                 json.dump({"versions": versions}, f, indent=2)
                 f.close()
-                Path(f.name).replace(self.store_path)
+                Path(f.name).replace(target)
         except IOError as e:
             raise IOError(f"IOError writing model version to disk: {e}")
 
@@ -406,12 +405,15 @@ class ModelVersionStore:
         if model_version.status != "success":
             raise ValueError("Can only save ModelVersions with status='success'")
 
-        if model_version.version_id in self._versions:
-            raise ValueError(f"Duplicate version_id: {model_version.version_id}")
+        self._save(model_version)
 
-        versions = {**self._versions, model_version.version_id: model_version.model_dump()}
-        self._save(versions)
-        self._versions = versions
+    def _save(self, version: ModelVersion) -> None:
+        with self._save_lock:
+            if version.version_id in self._versions:
+                raise ValueError(f"Duplicate version_id: {version.version_id}")
+            versions = {**self._versions, version.version_id: version.model_dump()}
+            self._write_snapshot(versions)
+            self._versions = versions
 
     def get_model_version(self, version_id: str) -> ModelVersion:
         """Retrieve a specific ModelVersion by its version_id.
@@ -435,25 +437,8 @@ class ModelVersionStore:
         return ModelVersion(**self._versions[version_id])
 
     def get_latest_model_version(self) -> Optional[ModelVersion]:
-        """Retrieve the most recently completed ModelVersion.
-
-        Returns:
-            The ModelVersion with the latest completed_at timestamp, or None if no versions exist.
-
-        Raises:
-            IOError: If there's a file I/O error when reading from disk.
-        """
-        if not self._versions:
-            return None
-
-        # Sort by completed_at descending
-        sorted_versions = sorted(
-            self._versions.values(),
-            key=lambda v: v['completed_at'],
-            reverse=True
-        )
-
-        return ModelVersion(**sorted_versions[0])
+        """Return the most recently completed version, or None for an empty store."""
+        return next(iter(self.list_model_versions(limit=1)), None)
 
     def list_model_versions(self, limit: int = 100) -> List[ModelVersion]:
         """List all persisted ModelVersions, ordered by completed_at descending.
