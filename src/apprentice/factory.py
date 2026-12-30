@@ -514,9 +514,13 @@ async def build_from_config(config_path: str) -> Any:
             "evaluator_type": ev_type,
             "params": {"match_fields": mfields},
         }
-        if cfg.strict_structured_match and ev_type == "structured_match":
+        structured_fields = [
+            mf.name for ev in task.evaluators if ev.type.value == "structured_match"
+            for mf in ev.match_fields
+        ]
+        if cfg.strict_structured_match and structured_fields:
             task_eval_configs[task.task_name]["labeled_params"] = {
-                "match_fields": [mf.name for mf in task.evaluators[0].match_fields],
+                "match_fields": list(dict.fromkeys(structured_fields)),
                 "strict_structured_match": True,
             }
 

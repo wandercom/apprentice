@@ -247,6 +247,11 @@ class ConfidenceEngine:
 
         # Get evaluator for this task
         eval_type = task_config.get("evaluator_type")
+        params = task_config.get("params", {})
+        if labeled_example and "labeled_params" in task_config:
+            params = task_config["labeled_params"]
+            if params.get("strict_structured_match"):
+                eval_type = "structured_match"
 
         if eval_type not in self._evaluator_registry:
             raise ValueError(
@@ -276,9 +281,6 @@ class ConfidenceEngine:
         )
 
         # Build evaluator config
-        params = task_config.get("params", {})
-        if labeled_example:
-            params = task_config.get("labeled_params", params)
         eval_config = TaskEvaluatorConfig(evaluator_type=EvaluatorType(eval_type), **params)
 
         # Call evaluator

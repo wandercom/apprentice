@@ -651,21 +651,11 @@ def _example_config():
     return yaml.safe_load((Path(__file__).resolve().parents[1] / "examples/apprentice.yaml").read_text())
 
 
-@pytest.mark.parametrize(("draft", "expected"), [
-    ('{"category":"billing","priority":1}', 0.0),
-    ('{"category":"technical","priority":2}', 1.0),
-])
-def test_factory_scoring_example(tmp_path, monkeypatch, draft, expected):
-    """The shipped example, with the new option off, scores as it did before the option existed.
-
-    A draft wrong in every field scores 0.0 and a draft equal to the final output scores 1.0.
-    """
+def _example_server(tmp_path, monkeypatch, cfg):
     import yaml
 
     from apprentice.factory import build_from_config
 
-    cfg = _example_config()
-    assert cfg["strict_structured_match"] is False
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-test-key")
     monkeypatch.setattr("apprentice.remote_api_client.create_remote_client", MagicMock())
@@ -675,6 +665,47 @@ def test_factory_scoring_example(tmp_path, monkeypatch, draft, expected):
     apprentice = asyncio.run(build_from_config(str(path)))
     apprentice._training_data_store = MagicMock()
     server = ApprenticeServer(apprentice, pipeline_interval=9999)
+    return apprentice, server
+
+
+@pytest.mark.parametrize(("strict", "groups", "expected"), [
+    (True, [["category"], ["priority"]], 0.5),
+    (True, [["priority"], ["category"]], 0.5),
+    (True, [["category", "priority"]], 0.5),
+    (True, [["category"], ["category", "priority"]], 0.5),
+    (False, [["category"], ["priority"]], 1.0),
+])
+def test_labeled_structured_evaluators(tmp_path, monkeypatch, strict, groups, expected):
+    cfg = _example_config()
+    cfg["strict_structured_match"] = strict
+    cfg["tasks"][0]["evaluators"] = [
+        {"type": "structured_match", "match_fields": [{"name": name} for name in group]}
+        for group in groups
+    ]
+    apprentice, server = _example_server(tmp_path, monkeypatch, cfg)
+    body = (
+        '{"skill":"classify_ticket","draft_output":{"category":"billing"},'
+        '"final_output":{"category":"billing"}}'
+    )
+
+    status, _ = asyncio.run(_send_request(server, "POST", "/v1/labeled-examples", body))
+
+    assert status == 200
+    assert apprentice._confidence_engine.get_snapshot("classify_ticket", 1, False).correlation_score == expected
+
+
+@pytest.mark.parametrize(("draft", "expected"), [
+    ('{"category":"billing","priority":1}', 0.0),
+    ('{"category":"technical","priority":2}', 1.0),
+])
+def test_factory_scoring_example(tmp_path, monkeypatch, draft, expected):
+    """The shipped example, with the new option off, scores as it did before the option existed.
+
+    A draft wrong in every field scores 0.0 and a draft equal to the final output scores 1.0.
+    """
+    cfg = _example_config()
+    assert cfg["strict_structured_match"] is False
+    apprentice, server = _example_server(tmp_path, monkeypatch, cfg)
     body = (
         '{"skill":"classify_ticket","input":{"text":"test"},"draft_output":' + draft
         + ',"final_output":{"category":"technical","priority":2}}'
@@ -697,6 +728,7 @@ def test_factory_scoring_example(tmp_path, monkeypatch, draft, expected):
     (True, "missing", 0.75),
     (False, "missing", 1.0),
     (True, "secondary", 1.0),
+    (True, "exact_first", 0.75),
     (True, "semantic_similarity", 1.0),
     (True, "feedback", 1.0),
     (False, "feedback", 1.0),
@@ -719,6 +751,8 @@ def test_factory_scoring(tmp_path, monkeypatch, strict, case, expected):
     task["evaluators"] = [primary]
     if case == "secondary":
         task["evaluators"].append({"type": "exact_match", "match_fields": [{"name": "e"}]})
+    if case == "exact_first":
+        task["evaluators"].insert(0, {"type": "exact_match", "match_fields": [{"name": "e"}]})
     if case == "semantic_similarity":
         primary.update(type=case, semantic_model="fake")
     path = tmp_path / "config.yaml"
