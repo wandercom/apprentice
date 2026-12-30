@@ -18,7 +18,8 @@ class FailureExitTests(unittest.TestCase):
         self.run_tool = Mock(return_value=Mock(returncode=1, stderr="bad model"))
         self.cloud = Mock()
         self.bucket = self.cloud.storage.Client.return_value.bucket.return_value
-        self.download = self.bucket.blob.return_value.download_to_filename
+        self.download = self.bucket.blob.return_value.download_to_file
+        self.open = mock_open(read_data='{"messages":[]}\n')
         self.sleep = Mock()
         self.trl = Mock()
         self.train = self.trl.SFTTrainer.return_value.train
@@ -44,7 +45,7 @@ class FailureExitTests(unittest.TestCase):
             patch.object(Path, "exists", return_value=True, side_effect=exists_effect) as exists,
             patch.object(Path, "mkdir") as mkdir,
             patch("shutil.rmtree", side_effect=remove_effect) as remove,
-            patch("builtins.open", mock_open(read_data='{"messages":[]}\n')),
+            patch("builtins.open", self.open),
             patch("time.sleep", self.sleep),
             patch("subprocess.run", self.run_tool),
             redirect_stdout(stdout),
@@ -97,9 +98,40 @@ class FailureExitTests(unittest.TestCase):
         error = OSError(errno.ENOSPC, "No space left on device", destination)
         self.download.side_effect = error
         self.check_failure(1, f"OSError: {error}")
-        self.download.assert_called_once_with(destination)
+        self.open.assert_called_once_with(destination, "wb")
+        self.download.assert_called_once()
         self.sleep.assert_not_called()
         self.train.assert_not_called()
+
+    def check_buffered_destination_full(self, payload, *, on_close):
+        destination = "/tmp/training/data.jsonl"
+        raw = io.BytesIO()
+        failure = OSError(errno.ENOSPC, "No space left on device")
+        raw.write = Mock(side_effect=failure)
+        stream = io.BufferedWriter(raw, buffer_size=8)
+        self.open.return_value = stream
+        completed = Mock()
+
+        def download(output):
+            output.write(payload)
+            completed()
+
+        self.download.side_effect = download
+        expected = OSError(errno.ENOSPC, failure.strerror, destination)
+        self.check_failure(1, f"OSError: {expected}")
+        self.open.assert_called_once_with(destination, "wb")
+        self.download.assert_called_once()
+        self.assertEqual(completed.called, on_close)
+        raw.write.assert_called_once()
+        self.assertTrue(stream.closed)
+        self.sleep.assert_not_called()
+        self.train.assert_not_called()
+
+    def test_destination_full_during_write(self):
+        self.check_buffered_destination_full(b'{"messages":[]}\n', on_close=False)
+
+    def test_destination_full_during_buffered_close(self):
+        self.check_buffered_destination_full(b"{}\n", on_close=True)
 
     def test_download_disk_full_without_confirmed_destination(self):
         for filename in (None, "/tmp/other.jsonl"):
