@@ -4,9 +4,21 @@ Guides the user through creating an apprentice.yaml config file.
 Uses only input() and print() — no external TUI dependencies.
 """
 
+import json
 import os
+import re
 import sys
 from pathlib import Path
+
+
+def _yaml_name(name: str) -> str:
+    """Quote names as YAML strings so values like yes and null keep their spelling."""
+    # Escape characters YAML rejects or folds, keeping supplementary Unicode intact.
+    return re.sub(
+        r"[\x7f-\x9f\ufffe\uffff]",
+        lambda match: f"\\u{ord(match[0]):04x}",
+        json.dumps(name, ensure_ascii=False),
+    )
 
 
 def _prompt(label: str, default: str = "") -> str:
@@ -127,15 +139,15 @@ def run_wizard(output_path: str = "./apprentice.yaml") -> str:
 
     input_schema_lines = []
     for f in input_field_list:
-        input_schema_lines.append(f'    - name: {f}\n      type: string\n      required: true')
+        input_schema_lines.append(f'    - name: {_yaml_name(f)}\n      type: string\n      required: true')
 
     output_schema_lines = []
     for f in output_field_list:
-        output_schema_lines.append(f'    - name: {f}\n      type: string\n      required: true')
+        output_schema_lines.append(f'    - name: {_yaml_name(f)}\n      type: string\n      required: true')
 
     match_fields_lines = []
     for f in match_field_list:
-        match_fields_lines.append(f'        - name: {f}\n          weight: 1.0\n          case_sensitive: true')
+        match_fields_lines.append(f'        - name: {_yaml_name(f)}\n          weight: 1.0\n          case_sensitive: true')
 
     # Indent prompt template for YAML block scalar
     pt_lines = prompt_template.split("\n")
@@ -161,7 +173,7 @@ local_model:
   health_check_path: /health
 
 tasks:
-  - task_name: {task_name}
+  - task_name: {_yaml_name(task_name)}
     prompt_template: |
 {pt_yaml}
     input_schema:
