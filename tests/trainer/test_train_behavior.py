@@ -12,9 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock, call, patch
 
 # The installed Docker SDK can shadow the repository's docker directory.
-spec = importlib.util.spec_from_file_location(
-    "offline_trainer", Path(__file__).resolve().parents[2] / "docker/trainer/train.py"
-)
+script = Path(__file__).resolve().parents[2] / "docker/trainer/train.py"
+spec = importlib.util.spec_from_file_location("offline_trainer", script)
 train = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(train)
 
@@ -65,7 +64,7 @@ class TrainerTests(unittest.TestCase):
         for tool in (self.convert, self.quantize):
             tool.touch()
         self.env = {
-            "GCS_BUCKET": "test-bucket", "GCS_PREFIX": "runs", "RUN_ID": "r1",
+            "GCS_BUCKET": "test-bucket", "GCS_PREFIX": "runs", "RUN_ID": "r2",
             "BASE_MODEL": "tiny", "QUANTIZATION_TYPE": "Q8_0", "LLAMA_CPP_PATH": str(self.quantize),
         }
         paths = {"/tmp/training": self.work, str(self.quantize): self.quantize,
@@ -77,31 +76,27 @@ class TrainerTests(unittest.TestCase):
         self.run_tool = self.start_patch(patch.object(train, "subprocess")).run
         self.run_tool.side_effect = self.convert_model
         self.failed_tool, self.quantized = None, b"quantized model"
-
         self.data = ('{"messages":[{"role":"user","content":"red"}]}\n  \n'
                      '{"messages":[{"role":"user","content":"blue"}]}\n')
-        self.client = Mock()
+        self.client, self.uploads = Mock(), {}
         self.download = Mock(wraps=self.write_data)
-        self.uploads = {}
         self.model_upload = Mock(wraps=self.save_model)
         self.metrics_upload = Mock(wraps=self.save_metrics)
         self.client.return_value.bucket.return_value.blob.side_effect = {
-            "runs/r1/data.jsonl": SimpleNamespace(download_to_filename=self.download),
-            "runs/r1/model.gguf": SimpleNamespace(upload_from_filename=self.model_upload),
-            "runs/r1/metrics.json": SimpleNamespace(upload_from_filename=self.metrics_upload),
+            "runs/r2/data.jsonl": SimpleNamespace(download_to_filename=self.download),
+            "runs/r2/model.gguf": SimpleNamespace(upload_from_filename=self.model_upload),
+            "runs/r2/metrics.json": SimpleNamespace(upload_from_filename=self.metrics_upload),
         }.__getitem__
 
-        self.model = Mock()
+        self.model, self.dataset, self.trainer = Mock(), Mock(), Mock()
         self.model.from_pretrained.return_value = (Mock(), Mock())
         self.model.get_peft_model.return_value.save_pretrained_merged.side_effect = self.save_merged
-        self.dataset, self.trainer = Mock(), Mock()
         self.trainer.return_value.train.return_value = SimpleNamespace(training_loss=0.25, global_step=7)
         cloud = SimpleNamespace(storage=SimpleNamespace(Client=self.client))
         self.start_patch(patch.dict(sys.modules, {
             "google": SimpleNamespace(cloud=cloud), "google.cloud": cloud,
             "unsloth": SimpleNamespace(FastLanguageModel=self.model),
-            "datasets": SimpleNamespace(Dataset=self.dataset),
-            "trl": SimpleNamespace(SFTTrainer=self.trainer),
+            "datasets": SimpleNamespace(Dataset=self.dataset), "trl": SimpleNamespace(SFTTrainer=self.trainer),
             "transformers": SimpleNamespace(TrainingArguments=Mock()),
         }))
 
@@ -119,15 +114,13 @@ class TrainerTests(unittest.TestCase):
             self.assertEqual((Path(args[2]) / "weights").read_bytes(), b"merged model")
             self.assertEqual(args[-2:], ["--outtype", "f16"])
             output = Path(args[args.index("--outfile") + 1])
-            content = b"intermediate"
-            tool = "convert"
+            tool, content = "convert", b"intermediate"
         else:
             self.assertEqual(args[0], str(self.quantize))
             self.assertEqual(Path(args[1]).read_bytes(), b"intermediate")
             self.assertEqual(args[3], "Q8_0")
             output = Path(args[2])
-            content = self.quantized
-            tool = "quantize"
+            tool, content = "quantize", self.quantized
         if tool == self.failed_tool:
             stderr = "tool error" if kwargs.get("capture_output") else None
             return SimpleNamespace(returncode=self.failure_status, stderr=stderr)
@@ -148,12 +141,19 @@ class TrainerTests(unittest.TestCase):
         self.metrics_upload.assert_not_called()
 
     def assert_exit(self, code, message):
-        stderr = io.StringIO()
-        with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
             train.main()
         self.assertEqual(error.exception.code, code)
         self.assertIn(message, stderr.getvalue())
         self.assert_no_uploads()
+
+    def test_locked_stale_file_aborts_startup(self):
+        self.data = self.data.splitlines()[0]
+        with patch.object(train.shutil, "rmtree", wraps=train.shutil.rmtree) as remove:
+            remove.side_effect = [PermissionError("stale file locked"), DEFAULT, DEFAULT]
+            self.assert_exit(1, "stale file locked")
+        self.download.assert_not_called()
+        self.trainer.assert_not_called()
 
     def test_missing_configuration(self):
         for name in ("GCS_BUCKET", "GCS_PREFIX", "RUN_ID"):
