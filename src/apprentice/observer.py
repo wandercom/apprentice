@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 
 # ===========================================================================
@@ -57,6 +57,13 @@ class ShadowRecommendation(BaseModel):
     actual_action: Optional[dict] = None
     match_score: Optional[float] = None  # 0.0-1.0 when actual_action filled
     model_used: str = ""
+
+    @field_validator("match_score")
+    @classmethod
+    def validate_match_score(cls, score: Optional[float], info: ValidationInfo) -> Optional[float]:
+        if info.data.get("actual_action") and score is not None and not 0.0 <= score <= 1.0:
+            raise ValueError("match_score must be between 0.0 and 1.0 for a populated actual_action")
+        return score
 
 
 class ObserverConfig(BaseModel):
