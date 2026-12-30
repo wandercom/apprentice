@@ -52,6 +52,25 @@ def test_opening_b_preserves_a_destination(tmp_path):
     assert second.entries_by_task("footpath_classification") == []
 
 
+def test_earlier_writer_follows_same_path_rotation(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    config = AuditConfig(log_path=str(path), max_file_size_mb=1)
+
+    def entry(name, size):
+        return AuditEntry(
+            task_name=name, event_type="request_routed", details={"text": "x" * size}
+        )
+
+    first = JsonLinesAuditLogger(config)
+    first.log(entry("first", 550_000))
+    second = JsonLinesAuditLogger(config)
+    second.log(entry("second", 550_000))
+    first.log(entry("third", 1))
+
+    assert [row["task_name"] for row in read_rows(tmp_path / "audit.jsonl.1")] == ["first"]
+    assert [row["task_name"] for row in read_rows(path)] == ["second", "third"]
+
+
 def test_equal_timestamp_range_is_local_to_each_file(tmp_path):
     batches = []
     # Write before opening the next batch to isolate range reads from redirection.

@@ -183,6 +183,20 @@ class JsonFormatter(logging.Formatter):
         return record.msg
 
 
+class _AuditFileHandler(RotatingFileHandler):
+    def shouldRollover(self, record):
+        # Another writer may have rotated this stream into a backup.
+        if self.stream is not None:
+            try:
+                current = os.path.samefile(self.stream.fileno(), self.baseFilename)
+            except FileNotFoundError:
+                current = False
+            if not current:
+                self.stream.close()
+                self.stream = None
+        return super().shouldRollover(record)
+
+
 # ── JSONLINES AUDIT LOGGER ────────────────────────────────────────────────────
 class JsonLinesAuditLogger:
     """Concrete implementation of AuditLogger.
@@ -247,7 +261,7 @@ class JsonLinesAuditLogger:
 
         # Create RotatingFileHandler with config-driven rotation
         max_bytes = config.max_file_size_mb * 1024 * 1024
-        file_handler = RotatingFileHandler(
+        file_handler = _AuditFileHandler(
             config.log_path,
             maxBytes=max_bytes,
             backupCount=config.backup_count,
