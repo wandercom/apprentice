@@ -7,6 +7,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
+
 from .models import (
     SystemReport,
     ReportConfig,
@@ -235,7 +237,11 @@ class WebhookDelivery:
                 error_str = str(e).lower()
 
                 # Check for timeout
-                if isinstance(e, TimeoutError) or 'timeout' in error_str or 'timed out' in error_str:
+                if (
+                    isinstance(e, (TimeoutError, httpx.TimeoutException))
+                    or 'timeout' in error_str
+                    or 'timed out' in error_str
+                ):
                     return DeliveryResult(
                         status=DeliveryStatus.timeout,
                         http_status_code=0,

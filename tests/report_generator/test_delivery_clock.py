@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from apprentice.report_generator import core
@@ -17,6 +18,7 @@ from apprentice.report_generator.models import DeliveryStatus
         (999.125, 503, DeliveryStatus.failure, None),
         (999.125, None, DeliveryStatus.timeout, TimeoutError("Request timed out")),
         (999.125, None, DeliveryStatus.timeout, TimeoutError()),
+        (999.125, None, DeliveryStatus.timeout, httpx.ReadTimeout("")),
     ],
 )
 async def test_delivery_during_clock_correction(
