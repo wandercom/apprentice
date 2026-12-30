@@ -25,7 +25,9 @@ from pydantic import (
 )
 
 
+# ===========================================================================
 # Enums
+# ===========================================================================
 
 class Phase(str, Enum):
     """StrEnum representing the current operational phase."""
@@ -68,7 +70,9 @@ class EvaluationResultType(str, Enum):
     CUSTOM_RESULT = "CUSTOM_RESULT"
 
 
+# ===========================================================================
 # Type Aliases for Domain Primitives
+# ===========================================================================
 
 TaskId = Annotated[str, Field(min_length=1, max_length=128, pattern=r'^[a-z][a-z0-9_-]*$')]
 ModelId = Annotated[str, Field(min_length=1, max_length=256)]
@@ -77,7 +81,9 @@ CostAmount = Annotated[Decimal, Field(ge=0)]
 AwareDatetime = datetime  # We'll validate timezone-awareness separately
 
 
+# ===========================================================================
 # Data Models
+# ===========================================================================
 
 class TaskRequest(BaseModel):
     """Frozen Pydantic model representing an incoming task request."""
@@ -487,7 +493,9 @@ class ValidationErrorDetail(BaseModel):
     error_type: str
 
 
+# ===========================================================================
 # Factory Functions
+# ===========================================================================
 
 def create_task_request(
     task_id: str,
@@ -818,7 +826,9 @@ def create_model_version(
     )
 
 
+# ===========================================================================
 # Serialization Functions
+# ===========================================================================
 
 def serialize_model(model_instance: Any) -> str:
     """
@@ -833,12 +843,8 @@ def serialize_model(model_instance: Any) -> str:
         raise RuntimeError(f"Serialization error: {e}") from e
 
 
-def deserialize_model(json_data: str, model_type: str) -> Any:
-    """
-    Deserializes a JSON string back into a typed Pydantic model instance.
-    """
-    # Map of model type names to classes
-    MODEL_MAP = {
+def _get_model_class(model_type: str) -> type[BaseModel]:
+    models = {
         'TaskRequest': TaskRequest,
         'TaskResponse': TaskResponse,
         'TrainingExample': TrainingExample,
@@ -858,20 +864,24 @@ def deserialize_model(json_data: str, model_type: str) -> Any:
         'Story': Story,
     }
 
-    if model_type not in MODEL_MAP:
+    if model_type not in models:
         raise ValueError(f"Unknown model type: {model_type}")
 
-    model_class = MODEL_MAP[model_type]
+    return models[model_type]
+
+
+def deserialize_model(json_data: str, model_type: str) -> Any:
+    """
+    Deserializes a JSON string back into a typed Pydantic model instance.
+    """
+    model_class = _get_model_class(model_type)
 
     try:
         json.loads(json_data)  # Validate JSON
     except json.JSONDecodeError as e:
         raise ValueError("Input is not valid JSON") from e
 
-    try:
-        return model_class.model_validate_json(json_data)
-    except Exception as e:
-        raise
+    return model_class.model_validate_json(json_data)
 
 
 def validate_model(data: dict, model_type: str) -> list:
@@ -879,30 +889,7 @@ def validate_model(data: dict, model_type: str) -> list:
     Validates raw data (dict) against a model type without constructing the full model.
     Returns a list of validation errors or an empty list if valid.
     """
-    MODEL_MAP = {
-        'TaskRequest': TaskRequest,
-        'TaskResponse': TaskResponse,
-        'TrainingExample': TrainingExample,
-        'ComparisonPair': ComparisonPair,
-        'ConfidenceSnapshot': ConfidenceSnapshot,
-        'BudgetPeriod': BudgetPeriod,
-        'BudgetState': BudgetState,
-        'AuditEntry': AuditEntry,
-        'SamplingDecision': SamplingDecision,
-        'ExactMatchResult': ExactMatchResult,
-        'FuzzyMatchResult': FuzzyMatchResult,
-        'SemanticSimilarityResult': SemanticSimilarityResult,
-        'LlmJudgeResult': LlmJudgeResult,
-        'CustomEvalResult': CustomEvalResult,
-        'ModelVersion': ModelVersion,
-        'StoryStep': StoryStep,
-        'Story': Story,
-    }
-
-    if model_type not in MODEL_MAP:
-        raise ValueError(f"Unknown model type: {model_type}")
-
-    model_class = MODEL_MAP[model_type]
+    model_class = _get_model_class(model_type)
 
     try:
         # Use model_validate with mode='json' to handle serialized data properly
@@ -938,34 +925,13 @@ def get_model_json_schema(model_type: str) -> dict:
     """
     Returns the JSON Schema for a model type.
     """
-    MODEL_MAP = {
-        'TaskRequest': TaskRequest,
-        'TaskResponse': TaskResponse,
-        'TrainingExample': TrainingExample,
-        'ComparisonPair': ComparisonPair,
-        'ConfidenceSnapshot': ConfidenceSnapshot,
-        'BudgetPeriod': BudgetPeriod,
-        'BudgetState': BudgetState,
-        'AuditEntry': AuditEntry,
-        'SamplingDecision': SamplingDecision,
-        'ExactMatchResult': ExactMatchResult,
-        'FuzzyMatchResult': FuzzyMatchResult,
-        'SemanticSimilarityResult': SemanticSimilarityResult,
-        'LlmJudgeResult': LlmJudgeResult,
-        'CustomEvalResult': CustomEvalResult,
-        'ModelVersion': ModelVersion,
-        'StoryStep': StoryStep,
-        'Story': Story,
-    }
-
-    if model_type not in MODEL_MAP:
-        raise ValueError(f"Unknown model type: {model_type}")
-
-    model_class = MODEL_MAP[model_type]
+    model_class = _get_model_class(model_type)
     return model_class.model_json_schema()
 
 
+# ===========================================================================
 # Story-Level Learning Models
+# ===========================================================================
 
 class StoryStep(BaseModel):
     """A single chronological step in a learning story. Immutable (frozen=True).
