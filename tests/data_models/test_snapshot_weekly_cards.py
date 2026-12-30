@@ -8,10 +8,12 @@ import pytest
 from src.data_models import ConfidenceSnapshot, Phase, deserialize_model, serialize_model
 
 
-def _round_trips(card):
-    direct = ConfidenceSnapshot.model_validate_json(card.model_dump_json())
-    wrapped = deserialize_model(serialize_model(card), "ConfidenceSnapshot")
-    return direct, wrapped
+def _direct(card):
+    return ConfidenceSnapshot.model_validate_json(card.model_dump_json())
+
+
+def _wrapped(card):
+    return deserialize_model(serialize_model(card), "ConfidenceSnapshot")
 
 
 def _check_card(card, expected):
@@ -21,7 +23,8 @@ def _check_card(card, expected):
     assert card == expected
 
 
-def test_offset_seconds_preserve_noon_utc():
+@pytest.mark.parametrize("round_trip", [_direct, _wrapped])
+def test_offset_seconds_preserve_noon_utc(round_trip):
     original = ConfidenceSnapshot(
         task_id="seed",
         score=0.0,
@@ -32,12 +35,12 @@ def test_offset_seconds_preserve_noon_utc():
         last_updated=datetime.fromisoformat("2025-01-06T12:00:30+00:00:30"),
     )
     assert original.last_updated.astimezone(UTC) == datetime(2025, 1, 6, 12, tzinfo=UTC)
-    for restored in _round_trips(original):
-        _check_card(restored, original)
+    _check_card(round_trip(original), original)
 
 
 @pytest.mark.parametrize("seed", range(10))
-def test_weekly_cards(seed):
+@pytest.mark.parametrize("round_trip", [_direct, _wrapped])
+def test_weekly_cards(seed, round_trip):
     rng = Random(seed)
     monday = datetime(2025, 1, 6, 12, tzinfo=UTC)
     levels = (
@@ -59,9 +62,9 @@ def test_weekly_cards(seed):
         )
         for week, (score, phase) in enumerate(levels)
     ]
-    checks = [(card, _round_trips(card)) for card in cards]
+    checks = [("initial", card, round_trip(card)) for card in cards]
     actions = rng.choices(("rescore", "sample", "offset", "read"), weights=(3, 2, 4, 1), k=50)
-    for action in actions:
+    for step, action in enumerate(actions, start=1):
         week = rng.randrange(len(cards))
         card = cards[week]
         if action == "rescore":
@@ -73,9 +76,14 @@ def test_weekly_cards(seed):
             zone = timezone(timedelta(seconds=rng.choice((0, 19800, -14400, 30, -30))))
             local = card.last_updated.astimezone(zone)
             cards[week] = card.model_copy(update={"last_updated": local})
-        checks.append((cards[week], _round_trips(cards[week])))
+        checks.append((f"{step} {action}", cards[week], round_trip(cards[week])))
 
     # Recheck earlier versions after all edits to catch changes to independent cards.
-    for expected, restored_pair in checks:
-        for restored in restored_pair:
+    failures = []
+    for label, expected, restored in checks:
+        try:
             _check_card(restored, expected)
+        except AssertionError as error:
+            failures.append(f"{label} {expected.task_id} ({expected.last_updated.isoformat()}): {error}")
+    if failures:
+        pytest.fail("\n".join(failures))
