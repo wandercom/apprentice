@@ -7,7 +7,7 @@ import pytest
 
 from apprentice.phase_tracking import PhaseTracker
 from apprentice.story_learner import ApprenticeStoryLearner
-from apprentice.training_data_store import SplitName, StoryCollector, StoryTrainingExample, compute_split
+from apprentice.training_data_store import StoryCollector, StoryTrainingExample
 
 
 class StaticEvaluator:
@@ -78,7 +78,10 @@ def test_caption_orders(tmp_path, seed, second):
     learner = new_learner(tmp_path)
     labels = ("ink.dot", second)
     outcomes = {None: [], "ink.dot": [], second: []}
-    expected = {(label, split.value): [] for label in labels for split in SplitName}
+    expected = {(label, split): [] for label in labels for split in ("train", "val", "test")}
+    # For IDs 0–49, the first 16 SHA-256 hex digits modulo 100 give
+    # validation buckets 80–89 and test buckets 90–99. All others train.
+    held_out = {5: "val", 8: "test", 19: "test", 26: "test", 36: "val", 47: "test", 49: "val"}
     # Keep exercising the full order even when the first write exposes a leak.
     mismatches = {}
     actions = rng.choices(("write", "correct", "read", "restore"), weights=(4, 3, 2, 1), k=50)
@@ -89,7 +92,7 @@ def test_caption_orders(tmp_path, seed, second):
             example = write_caption(learner, label, index, "soft glow" if success else "sky fold")
             outcomes[label].append(success)
             outcomes[None].append(success)
-            expected[label, compute_split(example.story_id).value].append(example)
+            expected[label, held_out.get(index, "train")].append(example)
         elif action == "restore":
             learner = restore(tmp_path, learner)
         else:
