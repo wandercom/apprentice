@@ -1,6 +1,7 @@
 """Check that only successful saves become visible in a model version store."""
 
 import json
+import os
 import random
 from pathlib import Path
 from unittest.mock import patch
@@ -43,17 +44,40 @@ def prepare_version(root, index, example_ids, manifests):
     })
 
 
+def save_version(store, expected):
+    # Keep the oracle independent of nested lists even on failed attempts.
+    submitted = expected.model_copy(deep=True)
+    try:
+        store.save_model_version(submitted)
+    finally:
+        assert submitted == expected
+
+
 def fail_save(store, version):
     real_open = open
+    real_os_open = os.open
+
+    def in_store_directory(file):
+        return not isinstance(file, int) and Path(os.fsdecode(file)).parent == store.store_path.parent
 
     def fail_store_write(file, mode="r", *args, **kwargs):
-        if mode == "w" and Path(file) == store.store_path:
+        if any(flag in mode for flag in "wax+") and in_store_directory(file):
             raise OSError("injected store write failure")
         return real_open(file, mode, *args, **kwargs)
 
-    with patch("builtins.open", fail_store_write):
+    # tempfile creates sibling files via os.open before an atomic replacement.
+    def fail_descriptor_write(path, flags, *args, **kwargs):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT) and in_store_directory(path):
+            raise OSError("injected store write failure")
+        return real_os_open(path, flags, *args, **kwargs)
+
+    with (
+        patch("builtins.open", fail_store_write),
+        patch("io.open", fail_store_write),
+        patch("os.open", fail_descriptor_write),
+    ):
         with pytest.raises(OSError, match="injected store write failure"):
-            store.save_model_version(version)
+            save_version(store, version)
 
 
 def check_store(store, saved, pending, manifests):
@@ -84,12 +108,12 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path):
     manifests = {}
     store = ModelVersionStore(str(tmp_path / "versions.json"))
     first = prepare_version(tmp_path, 0, ["p1"], manifests)
-    store.save_model_version(first)
+    save_version(store, first)
     check_store(store, [first], [], manifests)
     second = prepare_version(tmp_path, 1, ["p2", "p3"], manifests)
     fail_save(store, second)
     check_store(store, [first], [second], manifests)
-    store.save_model_version(second)
+    save_version(store, second)
     check_store(store, [first, second], [], manifests)
 
 
@@ -112,7 +136,7 @@ def test_version_save_orders(tmp_path, seed):
             store = ModelVersionStore(str(path))
         elif action == "duplicate":
             with pytest.raises(ValueError):
-                store.save_model_version(rng.choice(saved))
+                save_version(store, rng.choice(saved))
         elif action == "fail":
             version = prepare_version(tmp_path, index, rng.choice(batches), manifests)
             fail_save(store, version)
@@ -122,7 +146,7 @@ def test_version_save_orders(tmp_path, seed):
                 version = pending.pop(rng.randrange(len(pending)))
             else:
                 version = prepare_version(tmp_path, index, rng.choice(batches), manifests)
-            store.save_model_version(version)
+            save_version(store, version)
             saved.append(version)
 
         check_store(store, saved, pending, manifests)
