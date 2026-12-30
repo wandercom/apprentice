@@ -4,12 +4,14 @@ Collects and persists training examples (input + remote response pairs) per task
 Stores as JSON-lines files in a configurable directory.
 """
 
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import re
 import struct
+from contextlib import contextmanager
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -138,7 +140,7 @@ class TrainingDataStore:
     def __init__(self):
         """Initialize an empty store. Must call initialize() before use."""
         self._config: TrainingDataStoreConfig | None = None
-        self._counts: dict[str, int] = {}  # task_type -> total count
+        self._pending_counts: dict[str, int] | None = None
 
     def initialize(self, config: TrainingDataStoreConfig) -> None:
         """Initialize the store with the given configuration.
@@ -158,8 +160,7 @@ class TrainingDataStore:
                 )
 
             # Load or create _counts.json
-            counts_path = self._get_counts_path()
-            self._counts = self._load_or_reconcile_counts(counts_path)
+            self._save_counts()
 
             _log("info", f"Initialized training data store at {config.base_dir}")
 
@@ -198,14 +199,12 @@ class TrainingDataStore:
 
         # Append to JSONL file
         try:
-            with open(jsonl_path, "a", encoding="utf-8") as f:
-                f.write(line)
+            self._append_lines(jsonl_path, line)
         except (OSError, IOError, PermissionError) as e:
             raise IOError(f"io_error_write: Cannot write to '{jsonl_path}': {e}")
 
         # Update counts
         try:
-            self._counts[task_type] = self._counts.get(task_type, 0) + 1
             self._save_counts()
         except (OSError, IOError, PermissionError) as e:
             counts_path = self._get_counts_path()
@@ -214,7 +213,6 @@ class TrainingDataStore:
             )
 
         # Compute split counts
-        total = self._counts[task_type]
         training_count, validation_count = self._compute_split_counts(task_type)
 
         # Check batch readiness
@@ -222,7 +220,7 @@ class TrainingDataStore:
 
         return AddExampleResult(
             task_type=task_type,
-            example_count=total,
+            example_count=training_count + validation_count,
             training_count=training_count,
             validation_count=validation_count,
             batch_ready=batch_ready,
@@ -251,19 +249,15 @@ class TrainingDataStore:
                 json.dumps(ex.metadata)  # validate serializable
                 lines.append(json.dumps(ex.model_dump()) + "\n")
 
-            with open(jsonl_path, "a", encoding="utf-8") as f:
-                f.writelines(lines)
-
-            self._counts[task_type] = self._counts.get(task_type, 0) + len(task_examples)
+            self._append_lines(jsonl_path, "".join(lines))
             self._save_counts()
 
-            total = self._counts[task_type]
             training_count, validation_count = self._compute_split_counts(task_type)
             batch_ready = training_count >= self._config.fine_tune_batch_size
 
             results.append(AddExampleResult(
                 task_type=task_type,
-                example_count=total,
+                example_count=training_count + validation_count,
                 training_count=training_count,
                 validation_count=validation_count,
                 batch_ready=batch_ready,
@@ -290,14 +284,14 @@ class TrainingDataStore:
 
         # Load counts
         try:
-            self._load_counts()
+            counts = self._load_counts()
         except (OSError, IOError, PermissionError) as e:
             counts_path = self._get_counts_path()
             raise IOError(
                 f"io_error_counts: Cannot read '{counts_path}': {e}"
             )
 
-        total = self._counts.get(task_type, 0)
+        total = counts.get(task_type, 0)
 
         if total == 0:
             return ExampleCount(
@@ -322,7 +316,7 @@ class TrainingDataStore:
             raise RuntimeError("Store not initialized")
 
         try:
-            self._load_counts()
+            counts = self._load_counts()
         except (OSError, IOError, PermissionError) as e:
             counts_path = self._get_counts_path()
             raise IOError(
@@ -330,7 +324,7 @@ class TrainingDataStore:
             )
 
         # Return sorted list of task types with count > 0
-        task_types = sorted([tt for tt, count in self._counts.items() if count > 0])
+        task_types = sorted([tt for tt, count in counts.items() if count > 0])
         return task_types
 
     # ------------------------------------------------------------------------
@@ -349,6 +343,50 @@ class TrainingDataStore:
             raise RuntimeError("Store not initialized")
         return os.path.join(self._config.base_dir, f"{task_type}.jsonl")
 
+    @contextmanager
+    def _write_lock(self) -> Iterator[None]:
+        """Serialize changes across store instances sharing a directory."""
+        lock_path = Path(self._get_counts_path()).with_name(".training_data_store.lock")
+        with open(lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def _append_lines(self, jsonl_path: str, lines: str) -> None:
+        with self._write_lock():
+            if os.path.exists(jsonl_path):
+                self._repair_tail(jsonl_path)
+            with open(jsonl_path, "a", encoding="utf-8") as f:
+                f.write(lines)
+
+    def _repair_tail(self, jsonl_path: str) -> None:
+        """Discard only an incomplete final record, preserving valid unterminated JSON."""
+        with open(jsonl_path, "r+b") as f:
+            end = f.seek(0, os.SEEK_END)
+            if not end:
+                return
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) in (b"\n", b"\r"):
+                return
+
+            start = end
+            while start:
+                size = min(start, 8192)
+                start -= size
+                f.seek(start)
+                chunk = f.read(size)
+                newline = max(chunk.rfind(b"\n"), chunk.rfind(b"\r"))
+                if newline >= 0:
+                    start += newline + 1
+                    break
+
+            f.seek(start)
+            try:
+                json.loads(f.read())
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                f.truncate(start)
+            else:
+                f.write(b"\n")
+
     def _load_or_reconcile_counts(self, counts_path: str) -> dict[str, int]:
         """Load _counts.json or reconcile from JSONL files if missing/corrupt."""
         counts = {}
@@ -364,7 +402,7 @@ class TrainingDataStore:
                 _log("warning", f"Corrupt _counts.json, rebuilding: {e}")
                 counts = {}
 
-        # Scan for JSONL files and reconcile
+        reconciled = {}
         if self._config is None:
             raise RuntimeError("Store not initialized")
 
@@ -373,79 +411,65 @@ class TrainingDataStore:
                 for filename in os.listdir(self._config.base_dir):
                     if filename.endswith(".jsonl"):
                         task_type = filename[:-6]  # Remove .jsonl extension
-                        jsonl_path = os.path.join(self._config.base_dir, filename)
 
-                        # Count lines in JSONL file
                         try:
-                            actual_count = self._count_valid_lines(jsonl_path)
-                            if task_type not in counts or counts[task_type] != actual_count:
-                                _log(
-                                    "info",
-                                    f"Reconciling {task_type}: counted {actual_count} examples",
-                                )
-                                counts[task_type] = actual_count
-                        except (OSError, IOError) as e:
-                            raise IOError(
-                                f"io_error_reconcile: Cannot read '{jsonl_path}': {e}"
+                            actual_count = sum(1 for _ in self._iter_examples(task_type))
+                        except OSError as e:
+                            raise IOError(f"io_error_reconcile: {e}") from e
+                        reconciled[task_type] = actual_count
+                        if counts.get(task_type) != actual_count:
+                            _log(
+                                "info",
+                                f"Reconciling {task_type}: counted {actual_count} examples",
                             )
         except (OSError, PermissionError) as e:
             raise IOError(
                 f"io_error_read: Cannot list directory '{self._config.base_dir}': {e}"
             )
 
-        # Save reconciled counts
-        self._counts = counts
-        self._save_counts()
-
-        return counts
-
-    def _count_valid_lines(self, jsonl_path: str) -> int:
-        """Count the number of valid JSON lines in a JSONL file."""
-        count = 0
-        with open(jsonl_path, "r", encoding="utf-8") as f:
-            for line_num, line in enumerate(f, start=1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    json.loads(line)
-                    count += 1
-                except json.JSONDecodeError as e:
-                    _log(
-                        "warning",
-                        f"Skipping corrupt line {line_num} in {jsonl_path}: {e}",
-                    )
-        return count
+        return reconciled
 
     def _save_counts(self) -> None:
-        """Save counts to _counts.json."""
+        """Reconcile under the lock so a stale writer cannot overwrite newer totals."""
         counts_path = self._get_counts_path()
         try:
-            with open(counts_path, "w", encoding="utf-8") as f:
-                json.dump(self._counts, f, indent=2)
+            with self._write_lock():
+                counts = self._load_or_reconcile_counts(counts_path)
+                temp_path = counts_path + ".tmp"
+                # Same-instance readers can already see the appended JSONL rows.
+                self._pending_counts = counts
+                try:
+                    with open(temp_path, "w", encoding="utf-8") as f:
+                        json.dump(counts, f, indent=2)
+                    os.replace(temp_path, counts_path)
+                finally:
+                    self._pending_counts = None
         except (OSError, IOError, PermissionError) as e:
             raise IOError(
                 f"io_error_counts: Cannot write '{counts_path}': {e}"
             )
 
-    def _load_counts(self) -> None:
-        """Reload counts from _counts.json."""
+    def _load_counts(self) -> dict[str, int]:
+        """Read the pending snapshot or reload the published counts."""
+        pending = self._pending_counts
+        if pending is not None:
+            return pending
         counts_path = self._get_counts_path()
         if os.path.exists(counts_path):
             try:
                 with open(counts_path, "r", encoding="utf-8") as f:
-                    self._counts = json.load(f)
+                    return json.load(f)
             except (json.JSONDecodeError, OSError, IOError, PermissionError) as e:
                 raise IOError(
                     f"io_error_counts: Cannot read '{counts_path}': {e}"
                 )
         else:
-            self._counts = {}
+            return {}
 
     def _iter_examples(
-        self, task_type: str, split: SplitKind
+        self, task_type: str, split: SplitKind | None = None
     ) -> Iterator[TrainingExample]:
-        """Internal iterator over examples for a given task_type and split."""
+        """Internal iterator over examples for a task, optionally filtered by split."""
         if self._config is None:
             raise RuntimeError("Store not initialized")
 
@@ -455,21 +479,18 @@ class TrainingDataStore:
         if not os.path.exists(jsonl_path):
             return
 
-        # Read and yield examples
+        # Preserve universal newlines and let JSON validation reject invalid
+        # UTF-8 as unpaired surrogates on just the affected line.
         try:
-            with open(jsonl_path, "r", encoding="utf-8") as f:
+            with open(jsonl_path, "r", encoding="utf-8", errors="surrogateescape") as f:
                 for line_num, line in enumerate(f, start=1):
                     line = line.strip()
                     if not line:
                         continue
 
                     try:
-                        data = json.loads(line)
-                        example = TrainingExample(**data)
-
-                        # Check split assignment
-                        example_split = self._compute_split(example.input)
-                        if example_split == split:
+                        example = TrainingExample.model_validate_json(line)
+                        if split is None or self._compute_split(example.input) == split:
                             yield example
 
                     except (json.JSONDecodeError, ValueError) as e:
@@ -502,11 +523,12 @@ class TrainingDataStore:
         training_count = 0
         validation_count = 0
 
-        for example in self._iter_examples(task_type, SplitKind.training):
-            training_count += 1
-
-        for example in self._iter_examples(task_type, SplitKind.validation):
-            validation_count += 1
+        with self._write_lock():
+            for example in self._iter_examples(task_type):
+                if self._compute_split(example.input) == SplitKind.training:
+                    training_count += 1
+                else:
+                    validation_count += 1
 
         return training_count, validation_count
 
@@ -765,7 +787,8 @@ class StoryCollector:
                     try:
                         data = json.loads(line)
                         story = CollectorStory.from_dict(data)
-                        if compute_split(story.story_id) == split_enum:
+                        # Distinct story types can share a sanitized filename.
+                        if story.story_type == story_type and compute_split(story.story_id) == split_enum:
                             stories.append(story)
                     except (json.JSONDecodeError, KeyError, TypeError) as e:
                         _log("warning", f"Corrupt JSONL line {line_num} in {jsonl_path}: {e}")

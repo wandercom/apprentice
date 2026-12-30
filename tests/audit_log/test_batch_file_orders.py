@@ -3,8 +3,10 @@
 import json
 import logging
 import random
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from itertools import zip_longest
+from threading import Barrier
 
 import pytest
 
@@ -168,3 +170,45 @@ def test_batch_file_orders(tmp_path, seed):
                     )
 
     assert not failures, "\n".join(failures[:6])
+
+
+def large_entry(name, size):
+    return AuditEntry(task_name=name, event_type="request_routed", details={"text": "x" * size})
+
+
+def test_rotation_counts_appends_by_other_open_writer(tmp_path):
+    path = tmp_path / "shared.jsonl"
+    config = AuditConfig(log_path=str(path), max_file_size_mb=1)
+    first, second = JsonLinesAuditLogger(config), JsonLinesAuditLogger(config)
+    first.log(large_entry("east", 550_000))
+    second.log(large_entry("west", 550_000))
+
+    assert path.stat().st_size <= 1024 * 1024
+    assert [row["task_name"] for row in read_rows(path)] == ["west"]
+    assert [row["task_name"] for row in read_rows(tmp_path / "shared.jsonl.1")] == ["east"]
+
+
+@pytest.mark.parametrize("writers, size, prefill", [(2, 120_000, 4), (8, 550_000, 0)])
+def test_concurrent_rotation_preserves_records(tmp_path, writers, size, prefill):
+    path = tmp_path / "shared.jsonl"
+    config = AuditConfig(log_path=str(path), max_file_size_mb=1, backup_count=max(5, writers - 1))
+    batches = [JsonLinesAuditLogger(config) for _ in range(writers)]
+    expected = [f"first{i}" for i in range(prefill)]
+    for name in expected:
+        batches[0].log(large_entry(name, 950_000))
+
+    names = ["east", "west"] + [f"trail{i}" for i in range(2, writers)]
+    start = Barrier(writers)
+
+    def write(batch, name):
+        entry = large_entry(name, size)
+        start.wait(timeout=5)
+        batch.log(entry)
+
+    with ThreadPoolExecutor(max_workers=writers) as pool:
+        list(pool.map(write, batches, names))
+
+    files = list(tmp_path.glob("shared.jsonl*"))
+    actual = [row["task_name"] for file in files for row in read_rows(file)]
+    assert sorted(actual) == sorted(expected + names)
+    assert all(file.stat().st_size <= 1024 * 1024 for file in files)

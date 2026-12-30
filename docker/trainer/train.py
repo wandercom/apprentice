@@ -3,76 +3,103 @@
 Performs QLoRA fine-tuning via Unsloth, merges LoRA adapters, converts to
 GGUF, and uploads the artifact + metrics to GCS.
 
-All configuration is passed via environment variables set by the
-KubernetesLoRABackend when creating the K8s Job.
-
-Production features:
-  - GCS operations with exponential backoff retry
-  - /tmp cleanup before and after training
-  - Validation of required tools (convert script, llama-quantize)
+The KubernetesLoRABackend supplies configuration via environment variables.
   - Structured error exit codes (1=general, 2=GCS, 3=training, 4=conversion)
 """
 
+import errno
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
+from contextlib import closing, suppress
+from functools import partial
 from pathlib import Path
 
-
-# ── Exit codes ──────────────────────────────────────────────────────────────
 EXIT_GCS_ERROR = 2
 EXIT_TRAINING_ERROR = 3
 EXIT_CONVERSION_ERROR = 4
 
 
-# ── Retry helper ────────────────────────────────────────────────────────────
+def _download(blob, destination):
+    if not hasattr(blob, "download_to_file"):
+        return blob.download_to_filename(destination)
+
+    # Only local file operations can supply a missing filename, never the SDK call.
+    def local_io(fn, *args):
+        try:
+            return fn(*args)
+        except OSError as error:
+            if error.errno == errno.ENOSPC and error.filename is None:
+                error.filename = destination
+            raise
+
+    class Destination:
+        def __getattr__(self, name):
+            method = getattr(stream, name)
+            return partial(local_io, method) if name in ("write", "flush", "close") else method
+
+    stream = local_io(open, destination, "wb")
+    with closing(Destination()) as output:
+        blob.download_to_file(output)
 
 
-def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
+def _retry(fn, retries=3, base_delay=2.0, operation="operation", *, destination=None, exit_on_error=False):
     """Retry a callable with exponential backoff. Returns the result or re-raises."""
-    last_exc = None
     for attempt in range(1, retries + 1):
         try:
             return fn()
         except Exception as e:
-            last_exc = e
-            if attempt < retries:
-                delay = base_delay * (2 ** (attempt - 1))
-                print(
-                    f"[trainer] {operation} failed (attempt {attempt}/{retries}): {e}. "
-                    f"Retrying in {delay:.1f}s...",
-                    file=sys.stderr,
-                )
-                time.sleep(delay)
-            else:
-                print(
-                    f"[trainer] {operation} failed after {retries} attempts: {e}",
-                    file=sys.stderr,
-                )
-    raise last_exc
+            if destination and isinstance(e, OSError) and e.errno == errno.ENOSPC and e.filename == destination:
+                if exit_on_error:
+                    _fatal(e, 1)
+                raise
+            if attempt == retries:
+                print(f"[trainer] {operation} failed after {retries} attempts: {e}", file=sys.stderr)
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            message = f"[trainer] {operation} failed (attempt {attempt}/{retries}): {e}."
+            print(f"{message} Retrying in {delay:.1f}s...", file=sys.stderr)
+            time.sleep(delay)
 
 
-# ── Cleanup helper ──────────────────────────────────────────────────────────
+def _warn_cleanup(path: Path, error: Exception) -> None:
+    if not isinstance(error, FileNotFoundError):
+        with suppress(Exception):  # A broken stderr must not interrupt uploads.
+            print(f"[trainer] Warning: cleanup of {path} failed: {error}", file=sys.stderr)
 
 
-def _cleanup_work_dir(work_dir: Path) -> None:
-    """Remove the work directory if it exists."""
-    if work_dir.exists():
-        try:
+def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
+    try:
+        if work_dir.exists():
             shutil.rmtree(str(work_dir))
+            required = False  # Reporting success is best effort even at startup.
             print(f"[trainer] Cleaned up {work_dir}")
-        except Exception as e:
-            print(f"[trainer] Warning: cleanup of {work_dir} failed: {e}", file=sys.stderr)
+    except Exception as e:
+        if required:
+            _fatal(e, 1)
+        _warn_cleanup(work_dir, e)
 
 
-# ── Main ────────────────────────────────────────────────────────────────────
+def _fatal(error: Exception, code: int) -> None:
+    print(f"[trainer] FATAL: {type(error).__name__}: {error}", file=sys.stderr)
+    sys.exit(code)
 
 
-def main() -> None:
-    # ── Parse environment variables ──────────────────────────────────────
+def main(*, exit_on_error: bool = False) -> None:
+    def run_operation(code, fn):
+        try:
+            return fn()
+        except Exception as error:
+            if exit_on_error:
+                _fatal(error, code)
+            raise
+
+    def retry_storage(fn, **kwargs):
+        return run_operation(EXIT_GCS_ERROR, lambda: _retry(fn, **kwargs))
+
     required_vars = ["GCS_BUCKET", "GCS_PREFIX", "RUN_ID"]
     for var in required_vars:
         if var not in os.environ:
@@ -90,9 +117,7 @@ def main() -> None:
     num_epochs = int(os.environ.get("NUM_EPOCHS", "3"))
 
     work_dir = Path("/tmp/training")
-
-    # Clean up any leftover state from a previous run (spot preemption retry)
-    _cleanup_work_dir(work_dir)
+    _cleanup_work_dir(work_dir, required=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     data_path = work_dir / "data.jsonl"
@@ -110,41 +135,31 @@ def main() -> None:
     print(f"[trainer] Quantization: {quantization_type}")
     print(f"[trainer] LoRA rank: {lora_rank}, LR: {learning_rate}, Epochs: {num_epochs}")
 
-    # ── Validate required tools ──────────────────────────────────────────
     convert_script = Path("/opt/llama.cpp/convert_hf_to_gguf.py")
     llama_quantize = os.environ.get("LLAMA_CPP_PATH", "/usr/local/bin/llama-quantize")
 
-    if not convert_script.exists():
-        print(f"[trainer] FATAL: Convert script not found at {convert_script}", file=sys.stderr)
-        sys.exit(EXIT_CONVERSION_ERROR)
+    for name, path in (("Convert script", convert_script), ("llama-quantize", Path(llama_quantize))):
+        if not path.exists():
+            print(f"[trainer] FATAL: {name} not found at {path}", file=sys.stderr)
+            sys.exit(EXIT_CONVERSION_ERROR)
 
-    if not Path(llama_quantize).exists():
-        print(f"[trainer] FATAL: llama-quantize not found at {llama_quantize}", file=sys.stderr)
-        sys.exit(EXIT_CONVERSION_ERROR)
-
-    train_start = time.time()
+    train_start = time.monotonic()
 
     try:
-        # ── 1. Download training data from GCS ───────────────────────────
         print("[trainer] Downloading training data from GCS...")
         from google.cloud import storage
 
-        gcs_client = _retry(
-            lambda: storage.Client(),
-            retries=3,
-            operation="GCS client init",
-        )
+        gcs_client = retry_storage(storage.Client, operation="GCS client init")
         bucket = gcs_client.bucket(gcs_bucket)
         blob = bucket.blob(gcs_data_blob)
 
-        _retry(
-            lambda: blob.download_to_filename(str(data_path)),
-            retries=3,
+        retry_storage(
+            lambda: _download(blob, str(data_path)),
+            destination=str(data_path), exit_on_error=exit_on_error,
             base_delay=5.0,
             operation=f"GCS download gs://{gcs_bucket}/{gcs_data_blob}",
         )
 
-        # Parse JSONL into dataset
         examples = []
         with open(data_path) as f:
             for line in f:
@@ -158,120 +173,85 @@ def main() -> None:
 
         print(f"[trainer] Loaded {len(examples)} training examples")
 
-        # ── 2. Load model and tokenizer ──────────────────────────────────
         print("[trainer] Loading model and tokenizer...")
         from unsloth import FastLanguageModel
-
         model, tokenizer = FastLanguageModel.from_pretrained(
-            model_name=base_model,
-            max_seq_length=max_seq_length,
-            load_in_4bit=True,
+            model_name=base_model, max_seq_length=max_seq_length, load_in_4bit=True,
         )
 
-        # ── 3. Apply LoRA adapters ───────────────────────────────────────
         print("[trainer] Applying LoRA adapters...")
         model = FastLanguageModel.get_peft_model(
-            model,
-            r=lora_rank,
-            lora_alpha=lora_rank * 2,
-            lora_dropout=0,
-            target_modules=[
-                "q_proj", "k_proj", "v_proj", "o_proj",
-                "gate_proj", "up_proj", "down_proj",
-            ],
-            bias="none",
+            model, r=lora_rank, lora_alpha=lora_rank * 2, lora_dropout=0, bias="none",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
             use_gradient_checkpointing="unsloth",
         )
 
-        # ── 4. Prepare dataset ───────────────────────────────────────────
         from datasets import Dataset
 
         def format_chat(example: dict) -> dict:
-            text = tokenizer.apply_chat_template(
-                example["messages"], tokenize=False, add_generation_prompt=False,
-            )
+            text = tokenizer.apply_chat_template(example["messages"], tokenize=False, add_generation_prompt=False)
             return {"text": text}
 
-        dataset = Dataset.from_list(examples)
-        dataset = dataset.map(format_chat)
+        dataset = Dataset.from_list(examples).map(format_chat)
 
-        # ── 5. Train with SFTTrainer ─────────────────────────────────────
         print("[trainer] Starting training...")
         from trl import SFTTrainer
         from transformers import TrainingArguments
 
         training_args = TrainingArguments(
-            output_dir=str(model_dir),
-            per_device_train_batch_size=2,
-            gradient_accumulation_steps=4,
-            warmup_steps=5,
-            num_train_epochs=num_epochs,
-            learning_rate=learning_rate,
-            fp16=True,
-            logging_steps=10,
-            save_strategy="no",
-            optim="adamw_8bit",
+            output_dir=str(model_dir), per_device_train_batch_size=2, gradient_accumulation_steps=4,
+            warmup_steps=5, num_train_epochs=num_epochs, learning_rate=learning_rate,
+            fp16=True, logging_steps=10, save_strategy="no", optim="adamw_8bit",
         )
 
-        trainer = SFTTrainer(
-            model=model,
-            tokenizer=tokenizer,
-            train_dataset=dataset,
-            args=training_args,
-            dataset_text_field="text",
-            max_seq_length=max_seq_length,
-            packing=False,
+        create_trainer = partial(
+            SFTTrainer, model=model, tokenizer=tokenizer, train_dataset=dataset,
+            args=training_args, dataset_text_field="text", max_seq_length=max_seq_length, packing=False,
         )
-
-        train_result = trainer.train()
+        trainer = run_operation(EXIT_TRAINING_ERROR, create_trainer)
+        train_result = run_operation(EXIT_TRAINING_ERROR, trainer.train)
         train_loss = train_result.training_loss
         train_steps = train_result.global_step
         print(f"[trainer] Training complete. Loss: {train_loss:.4f}, Steps: {train_steps}")
 
-        # ── 6. Merge LoRA adapters ───────────────────────────────────────
         print("[trainer] Merging LoRA adapters...")
         merged_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
 
-        # ── 7. Convert to GGUF ───────────────────────────────────────────
         print(f"[trainer] Converting to GGUF ({quantization_type})...")
-
-        # First convert HF model to f16 GGUF
         f16_gguf = work_dir / "model-f16.gguf"
-        convert_result = subprocess.run(
-            ["python", str(convert_script), str(merged_dir),
-             "--outfile", str(f16_gguf), "--outtype", "f16"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if convert_result.returncode != 0:
-            print(f"[trainer] FATAL: HF-to-GGUF conversion failed:\n{convert_result.stderr}", file=sys.stderr)
-            sys.exit(EXIT_CONVERSION_ERROR)
+        try:
+            convert_result = subprocess.run(
+                ["python", str(convert_script), str(merged_dir),
+                 "--outfile", str(f16_gguf), "--outtype", "f16"],
+                check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            if convert_result.returncode != 0:
+                print(f"[trainer] FATAL: HF-to-GGUF conversion failed:\n{convert_result.stderr}", file=sys.stderr)
+                sys.exit(EXIT_CONVERSION_ERROR)
 
-        # Then quantize
-        quant_result = subprocess.run(
-            [llama_quantize, str(f16_gguf), str(gguf_path), quantization_type],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if quant_result.returncode != 0:
-            print(f"[trainer] FATAL: Quantization failed:\n{quant_result.stderr}", file=sys.stderr)
-            sys.exit(EXIT_CONVERSION_ERROR)
+            quant_result = subprocess.run(
+                [llama_quantize, str(f16_gguf), str(gguf_path), quantization_type],
+                check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            if quant_result.returncode != 0:
+                print(f"[trainer] FATAL: Quantization failed:\n{quant_result.stderr}", file=sys.stderr)
+                sys.exit(EXIT_CONVERSION_ERROR)
 
-        gguf_size = gguf_path.stat().st_size
+            gguf_size = gguf_path.stat().st_size
+        except OSError as error:
+            _fatal(error, EXIT_CONVERSION_ERROR)
+        if gguf_size == 0:
+            _fatal(ValueError("Quantizer produced an empty model.gguf"), EXIT_CONVERSION_ERROR)
         print(f"[trainer] GGUF created: {gguf_size / 1024 / 1024:.1f} MB")
 
-        # Clean up intermediate files to free disk space before upload
-        if f16_gguf.exists():
+        try:
             f16_gguf.unlink()
-        if merged_dir.exists():
-            shutil.rmtree(str(merged_dir))
-        print("[trainer] Cleaned up intermediate files")
+        except OSError as error:
+            _warn_cleanup(f16_gguf, error)
+        _cleanup_work_dir(merged_dir)
 
-        # ── 8. Write metrics ─────────────────────────────────────────────
-        train_duration = time.time() - train_start
+        train_duration = time.monotonic() - train_start
         metrics = {
             "final_loss": train_loss,
             "num_steps": train_steps,
@@ -289,38 +269,31 @@ def main() -> None:
         with open(metrics_path, "w") as f:
             json.dump(metrics, f, indent=2)
 
-        # ── 9. Upload GGUF + metrics to GCS ──────────────────────────────
         print("[trainer] Uploading GGUF to GCS...")
         gguf_blob = bucket.blob(gcs_gguf_blob)
-        _retry(
+        retry_storage(
             lambda: gguf_blob.upload_from_filename(str(gguf_path)),
-            retries=3,
             base_delay=10.0,
             operation=f"GCS upload GGUF ({gguf_size / 1024 / 1024:.1f} MB)",
         )
 
         print("[trainer] Uploading metrics to GCS...")
         metrics_blob = bucket.blob(gcs_metrics_blob)
-        _retry(
+        retry_storage(
             lambda: metrics_blob.upload_from_filename(str(metrics_path)),
-            retries=3,
             base_delay=5.0,
             operation="GCS upload metrics",
         )
 
         print(f"[trainer] Done. Artifacts at gs://{gcs_bucket}/{gcs_prefix}/{run_id}/")
-        print(f"[trainer] Total duration: {train_duration:.0f}s")
+        print(f"[trainer] Total duration: {time.monotonic() - train_start:.0f}s")
 
     finally:
-        # Always clean up /tmp to avoid disk pressure on shared nodes
         _cleanup_work_dir(work_dir)
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except SystemExit:
-        raise
+        main(exit_on_error=True)
     except Exception as e:
-        print(f"[trainer] FATAL: {type(e).__name__}: {e}", file=sys.stderr)
-        sys.exit(1)
+        _fatal(e, 1)

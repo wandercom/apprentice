@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from threading import RLock
 from typing import Any, Optional, Protocol
 
 from pydantic import BaseModel, Field, field_validator, ConfigDict
@@ -65,9 +66,10 @@ class AuditEntry(BaseModel):
         return v
 
     def to_json_line(self) -> str:
-        """Serialize this AuditEntry to a single-line compact JSON string."""
+        """Serialize to compact single-line JSON with recursively sorted keys."""
         try:
-            return self.model_dump_json().replace('\n', '')
+            row = json.loads(self.model_dump_json())
+            return json.dumps(row, sort_keys=True, separators=(",", ":"))
         except (TypeError, ValueError) as e:
             raise ValueError(f"Details dict contains non-JSON-serializable value: {e}")
 
@@ -132,6 +134,13 @@ class _BatchLogger(logging.Logger):
 
 
 class _AuditFileHandler(RotatingFileHandler):
+    # Handler locks are private, but rotation must be atomic across writers.
+    _write_lock = RLock()
+
+    def emit(self, record):
+        with self._write_lock:
+            super().emit(record)
+
     def shouldRollover(self, record):
         # Another writer may have rotated this stream into a backup.
         if self.stream is not None:
@@ -139,7 +148,9 @@ class _AuditFileHandler(RotatingFileHandler):
                 current = os.path.samefile(self.stream.fileno(), self.baseFilename)
             except FileNotFoundError:
                 current = False
-            if not current:
+            if current:
+                self.stream.seek(0, os.SEEK_END)
+            else:
                 self.stream.close()
                 self.stream = None
         return super().shouldRollover(record)
@@ -157,16 +168,13 @@ class JsonLinesAuditLogger:
         self._event_dispatcher = event_dispatcher
         log_path = Path(config.log_path)
         parent = log_path.parent
-
         if not parent.exists():
             raise FileNotFoundError(f"Parent directory does not exist: {parent}")
-
         if not os.access(parent, os.W_OK):
             raise PermissionError(f"Cannot write to audit log path: {config.log_path}")
 
         if not log_path.exists():
             log_path.touch()
-
         if log_path.exists() and not os.access(log_path, os.W_OK):
             raise PermissionError(f"Cannot write to audit log path: {config.log_path}")
 
@@ -179,16 +187,11 @@ class JsonLinesAuditLogger:
 
         max_bytes = config.max_file_size_mb * 1024 * 1024
         file_handler = _AuditFileHandler(
-            config.log_path,
-            maxBytes=max_bytes,
-            backupCount=config.backup_count,
-            encoding='utf-8',
+            config.log_path, maxBytes=max_bytes, backupCount=config.backup_count, encoding='utf-8',
         )
         file_handler.setLevel(log_level)
-
         json_formatter = JsonFormatter()
         file_handler.setFormatter(json_formatter)
-
         self._logger.addHandler(file_handler)
 
         if config.log_to_stdout:

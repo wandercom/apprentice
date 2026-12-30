@@ -190,6 +190,8 @@ class TaskConfig(BaseModel):
             raise ValueError("Schema must have 'type': 'object'")
         if 'properties' not in v:
             raise ValueError("Schema must have a 'properties' key")
+        if not isinstance(v['properties'], dict):
+            raise ValueError("Schema 'properties' must be an object")
         return v
 
     @model_validator(mode='after')
