@@ -7,7 +7,7 @@ When story_type is None, falls back to existing atomic-only behavior.
 
 import logging
 from enum import Enum
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from typing import Optional
 
 _PACT_KEY = "PACT:phase_tracking"
@@ -17,10 +17,6 @@ logger = logging.getLogger(__name__)
 def _log(level: str, msg: str, **kwargs) -> None:
     getattr(logger, level)(f"[{_PACT_KEY}] {msg}", **kwargs)
 
-
-# ============================================================================
-# Enums & Types
-# ============================================================================
 
 class Phase(str, Enum):
     """Learning phases, ordered from least to most autonomous."""
@@ -35,10 +31,6 @@ class Phase(str, Enum):
 
 StoryType = str  # non-empty string identifier
 
-
-# ============================================================================
-# Data Models
-# ============================================================================
 
 @dataclass
 class PhaseMetrics:
@@ -60,15 +52,7 @@ class PhaseMetrics:
             )
 
     def copy(self) -> 'PhaseMetrics':
-        return PhaseMetrics(
-            success_count=self.success_count,
-            failure_count=self.failure_count,
-            total_attempts=self.total_attempts,
-            success_rate=self.success_rate,
-            consecutive_successes=self.consecutive_successes,
-            current_phase=self.current_phase,
-            story_type=self.story_type,
-        )
+        return replace(self)
 
     def to_dict(self) -> dict:
         return {
@@ -124,10 +108,6 @@ class MetricEvent:
     story_type: Optional[str] = None
 
 
-# ============================================================================
-# Utility
-# ============================================================================
-
 def normalize_story_type(story_type: Optional[str]) -> Optional[str]:
     """Normalize story_type: empty/whitespace -> None, strip whitespace."""
     if story_type is None:
@@ -139,10 +119,6 @@ def normalize_story_type(story_type: Optional[str]) -> Optional[str]:
         return None
     return stripped
 
-
-# ============================================================================
-# Phase Computation
-# ============================================================================
 
 # Phase transition thresholds
 _COACHING_THRESHOLD = 5     # attempts before coaching
@@ -186,10 +162,6 @@ def _update_metrics(metrics: PhaseMetrics, success: bool) -> None:
     metrics.current_phase = _compute_phase_from_metrics(metrics)
 
 
-# ============================================================================
-# PhaseTracker (Stateful)
-# ============================================================================
-
 class PhaseTracker:
     """Stateful phase tracking with per-story-type support."""
 
@@ -201,16 +173,10 @@ class PhaseTracker:
         """Compute current phase, optionally scoped to a story_type."""
         story_type = normalize_story_type(story_type)
 
-        if story_type is None:
-            metrics = self._global_metrics
-        else:
-            metrics = self._story_store.get(story_type)
-
-        phase = _compute_phase_from_metrics(metrics)
-
+        metrics = self.get_phase_metrics(story_type)
         return PhaseComputationResult(
-            phase=phase,
-            metrics=metrics.copy(),
+            phase=_compute_phase_from_metrics(metrics),
+            metrics=metrics,
             story_type=story_type,
         )
 
@@ -235,8 +201,8 @@ class PhaseTracker:
 
         if story_type is None:
             return self._global_metrics.copy()
-        else:
-            return self._story_store.get(story_type).copy()
+        metrics = self._story_store.metrics_by_type.get(story_type)
+        return metrics.copy() if metrics is not None else PhaseMetrics(story_type=story_type)
 
     def get_known_story_types(self) -> list[str]:
         """Return all story types that have had at least one event."""
@@ -266,21 +232,20 @@ class PhaseTracker:
             raise KeyError("Serialized data must contain 'by_story_type' key")
 
         try:
-            self._global_metrics = PhaseMetrics.from_dict(data["global"])
+            global_metrics = PhaseMetrics.from_dict(data["global"])
         except Exception as e:
             raise ValueError(f"Invalid PhaseMetrics data: {e}")
 
-        self._story_store = StoryMetricsStore()
+        story_store = StoryMetricsStore()
         for st, metrics_data in data["by_story_type"].items():
             try:
-                self._story_store.metrics_by_type[st] = PhaseMetrics.from_dict(metrics_data)
+                story_store.metrics_by_type[st] = PhaseMetrics.from_dict(metrics_data)
             except Exception as e:
                 raise ValueError(f"Invalid PhaseMetrics data for story_type '{st}': {e}")
 
+        self._global_metrics = global_metrics
+        self._story_store = story_store
 
-# ============================================================================
-# Module-level API (global instance)
-# ============================================================================
 
 _global_tracker: PhaseTracker | None = None
 
@@ -315,10 +280,6 @@ def serialize_all_metrics() -> dict:
 def deserialize_all_metrics(data: dict) -> None:
     _get_tracker().deserialize_all_metrics(data)
 
-
-# ============================================================================
-# Exports
-# ============================================================================
 
 __all__ = [
     'Phase',

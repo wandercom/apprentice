@@ -6,6 +6,7 @@ Uses only input() and print() — no external TUI dependencies.
 
 import os
 import sys
+from io import StringIO
 from pathlib import Path
 
 
@@ -25,15 +26,14 @@ def _prompt(label: str, default: str = "") -> str:
 def _prompt_choice(label: str, choices: list[str], default: str = "") -> str:
     """Prompt user to choose from a list."""
     choices_str = "/".join(choices)
-    if default:
-        raw = input(f"  {label} [{choices_str}] ({default}): ").strip()
-        return raw if raw in choices else default
-    else:
-        while True:
-            raw = input(f"  {label} [{choices_str}]: ").strip()
-            if raw in choices:
-                return raw
-            print(f"    Must be one of: {choices_str}")
+    hint = f" ({default})" if default else ""
+    while True:
+        raw = input(f"  {label} [{choices_str}]{hint}: ").strip()
+        if not raw and default:
+            return default
+        if raw in choices:
+            return raw
+        print(f"    Must be one of: {choices_str}")
 
 
 def _prompt_multiline(label: str) -> str:
@@ -163,7 +163,7 @@ local_model:
 
 tasks:
   - task_name: {task_name}
-    prompt_template: |
+    prompt_template: |2
 {pt_yaml}
     input_schema:
 {chr(10).join(input_schema_lines)}
@@ -219,14 +219,23 @@ training_data:
     output.write_text(config_yaml)
     print(f"  Config written to: {output}")
 
-    # Validate
+    # Check the loader's own read so another write cannot race a separate check.
+    class WizardOutput(Path):
+        def read_text(self, *args, **kwargs):
+            content = super().read_text(*args, **kwargs)
+            # Match read_text's universal newline handling for piped CRLF answers.
+            if content != StringIO(config_yaml, newline=None).read():
+                raise ValueError(f"{self} changed before validation")
+            return content
+
     try:
         from apprentice.config_loader import load_config
-        load_config(output, env=os.environ)
+        load_config(WizardOutput(output), env=os.environ)
         print("  Config validation: PASSED")
     except Exception as e:
         print(f"  Config validation: FAILED ({e})")
         print("  You may need to edit the config file manually.")
+        raise
 
     print()
     print("=" * 60)

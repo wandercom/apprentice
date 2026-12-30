@@ -7,6 +7,9 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import httpcore
+import httpx
+
 from .models import (
     SystemReport,
     ReportConfig,
@@ -180,7 +183,7 @@ class WebhookDelivery:
         self, report: SystemReport, webhook_url: str, timeout_seconds: int
     ) -> DeliveryResult:
         """Deliver a SystemReport via HTTP POST to webhook URL."""
-        start_time = time.time()
+        start_ns = time.monotonic_ns()
         attempt_timestamp = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
         try:
@@ -188,7 +191,7 @@ class WebhookDelivery:
             try:
                 json_data = report.model_dump()
             except Exception as e:
-                duration_ms = int((time.time() - start_time) * 1000)
+                duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
                 return DeliveryResult(
                     status=DeliveryStatus.failure,
                     http_status_code=0,
@@ -206,7 +209,7 @@ class WebhookDelivery:
                     timeout=timeout_seconds,
                 )
 
-                duration_ms = int((time.time() - start_time) * 1000)
+                duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
 
                 # Check response status
                 if 200 <= response.status_code <= 299:
@@ -229,19 +232,16 @@ class WebhookDelivery:
                     )
 
             except Exception as e:
-                duration_ms = int((time.time() - start_time) * 1000)
+                duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
 
-                # Determine error type
-                error_str = str(e).lower()
-
-                # Check for timeout
-                if 'timeout' in error_str or 'timed out' in error_str:
+                if isinstance(e, (httpx.TimeoutException, httpcore.ReadTimeout, TimeoutError)):
+                    detail = str(e).strip() or f"Exceeded the {timeout_seconds}s limit"
                     return DeliveryResult(
                         status=DeliveryStatus.timeout,
                         http_status_code=0,
                         url=webhook_url,
                         attempt_timestamp=attempt_timestamp,
-                        error_message=f"Request timeout: {e}",
+                        error_message=f"Request timeout: {detail}",
                         duration_ms=duration_ms,
                     )
 
@@ -257,7 +257,7 @@ class WebhookDelivery:
 
         except Exception as e:
             # Catch-all for any unexpected errors
-            duration_ms = int((time.time() - start_time) * 1000)
+            duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
             return DeliveryResult(
                 status=DeliveryStatus.failure,
                 http_status_code=0,
