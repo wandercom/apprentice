@@ -162,7 +162,7 @@ local_model:
 
 tasks:
   - task_name: {task_name}
-    prompt_template: |
+    prompt_template: |2
 {pt_yaml}
     input_schema:
 {chr(10).join(input_schema_lines)}
