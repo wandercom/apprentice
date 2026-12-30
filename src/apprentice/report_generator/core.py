@@ -249,12 +249,13 @@ class WebhookDelivery:
                     )
 
                 # All other errors are failures
+                message = str(e)
                 return DeliveryResult(
                     status=DeliveryStatus.failure,
                     http_status_code=0,
                     url=webhook_url,
                     attempt_timestamp=attempt_timestamp,
-                    error_message=str(e),
+                    error_message=message if message.strip() else type(e).__name__,
                     duration_ms=duration_ms,
                 )
 

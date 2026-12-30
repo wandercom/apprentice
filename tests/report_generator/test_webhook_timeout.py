@@ -95,6 +95,19 @@ async def test_read_timeout_without_message():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [httpx.ReadError, httpx.RemoteProtocolError])
+@pytest.mark.parametrize("message", ["", "   "])
+async def test_transport_failure_without_useful_message(error_type, message):
+    def handler(request):
+        raise error_type(message)
+
+    result = await deliver(handler)
+    assert result.status == DeliveryStatus.failure
+    assert result.http_status_code == 0
+    assert error_type.__name__ in result.error_message
+
+
+@pytest.mark.asyncio
 async def test_dns_failure_with_timeout_in_hostname():
     message = "DNS lookup failed for timeout.invalid"
 
