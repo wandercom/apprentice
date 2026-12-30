@@ -427,6 +427,9 @@ class ModelVersionStore:
         if model_version.status != "success":
             raise ValueError("Can only save ModelVersions with status='success'")
 
+        # Archived stores may be readable without permission to create a lock.
+        if model_version.version_id in self._versions:
+            raise ValueError(f"Duplicate version_id: {model_version.version_id}")
         try:
             self._save(model_version)
         except OSError:
@@ -453,25 +456,15 @@ class ModelVersionStore:
                 self._versions = versions
 
     def get_model_version(self, version_id: str) -> ModelVersion:
-        """Retrieve a specific ModelVersion by its version_id.
-
-        Args:
-            version_id: The unique identifier of the version to retrieve.
-
-        Returns:
-            The ModelVersion matching the given version_id.
-
-        Raises:
-            ValueError: If version_id is empty or no ModelVersion exists with that id.
-            IOError: If there's a file I/O error when reading from disk.
-        """
+        """Return the stored version or raise ValueError for an empty or unknown ID."""
         if not version_id:
             raise ValueError("version_id must be non-empty")
 
-        if version_id not in self._versions:
-            raise ValueError(f"ModelVersion not found: {version_id}")
-
-        return ModelVersion(**self._versions[version_id])
+        try:
+            record = self._versions[version_id]
+        except KeyError:
+            raise ValueError(f"ModelVersion not found: {version_id}") from None
+        return ModelVersion(**record)
 
     def get_latest_model_version(self) -> Optional[ModelVersion]:
         """Return the most recently completed version, or None for an empty store."""
@@ -479,30 +472,9 @@ class ModelVersionStore:
 
     def list_model_versions(self, limit: int = 100) -> List[ModelVersion]:
         """List all persisted ModelVersions, ordered by completed_at descending.
-
-        Args:
-            limit: Maximum number of versions to return (1-10000).
-
-        Returns:
-            List of ModelVersions ordered by completed_at descending.
-
-        Raises:
-            IOError: If there's a file I/O error when reading from disk.
         """
-        if not self._versions:
-            return []
-
-        # Sort by completed_at descending
-        sorted_versions = sorted(
-            self._versions.values(),
-            key=lambda v: v['completed_at'],
-            reverse=True
-        )
-
-        # Apply limit
-        limited = sorted_versions[:limit]
-
-        return [ModelVersion(**v) for v in limited]
+        ordered = sorted(self._versions.values(), key=lambda v: v["completed_at"], reverse=True)
+        return [ModelVersion(**v) for v in ordered[:limit]]
 
 
 # ============================================================================
