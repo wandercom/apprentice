@@ -145,3 +145,32 @@ def test_pipeline_is_opt_in_and_keeps_pairs_out_of_training(setup, tmp_path, cap
     assert promoted.details["candidate_model_id"] == "good"
     assert validated.details["prior_candidate_count"] == 0
     assert validated.details["per_metric_scores"] == {"exact_match": 1.0, "structured_match": 1.0}
+
+
+def test_semantic_validation_uses_configured_models(setup, tmp_path, monkeypatch):
+    validator, task = setup
+    models = ["embedding-a", "embedding-b"]
+    task.evaluators = [
+        EvaluatorConfig(type="semantic_similarity", semantic_model=model, match_fields=[{"name": "value"}])
+        for model in models
+    ]
+    loaded = {}
+
+    def get_embeddings(evaluator, model_name):
+        loaded.setdefault(evaluator, model_name)
+        assert loaded[evaluator] == model_name
+        return lambda texts: [[0.0, 1.0] if text == "wrong" else [1.0, 0.0] for text in texts]
+
+    monkeypatch.setattr("apprentice.evaluators.SemanticSimilarityEvaluator._get_embed_fn", get_embeddings)
+    for candidate, expected, decision in [
+        ("good", 1.0, PromotionDecision.PROMOTED),
+        ("bad", 0.0, PromotionDecision.REJECTED_BELOW_THRESHOLD),
+    ]:
+        record = asyncio.run(validator.validate_task(candidate, task, tmp_path))
+        assert record.final_decision == decision
+        assert record.validation_result.per_metric_scores == {
+            "semantic_similarity": expected, "semantic_similarity_2": expected,
+        }
+        assert record.validation_result.aggregate_score == expected
+    assert set(loaded.values()) == set(models)
+    assert validator.model_server.promotions == ["good"]

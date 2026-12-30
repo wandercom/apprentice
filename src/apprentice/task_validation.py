@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .audit_log import AuditEntry, EventType
-from .evaluators import EvaluatorType, TaskEvaluatorConfig, TaskResponse
+from .evaluators import EvaluatorType, SemanticSimilarityEvaluator, TaskEvaluatorConfig, TaskResponse
 from .local_model_server import InferenceRequest, InferenceResult, PromotionResult, PromotionStatus
 from .model_validator import (
     ModelValidator, PromotionDecision, PromotionRecord, TestSetReference, ValidationResult,
@@ -45,15 +45,23 @@ def task_metrics(registry, task, strict):
     metrics = {}
     for spec in task.evaluators:
         name = spec.type.value
-        if name not in ("exact_match", "structured_match"):
+        options = {}
+        if name == "semantic_similarity":
+            options["model_name"] = spec.semantic_model
+            # Each instance caches its first embedding model. Keep distinct specs isolated.
+            evaluator = registry[name] if name in registry else SemanticSimilarityEvaluator()
+        elif name in ("exact_match", "structured_match"):
+            evaluator = registry[name]
+        else:
             raise ValueError(f"Unsupported validation evaluator: {name}")
         config = TaskEvaluatorConfig(
             evaluator_type=EvaluatorType(name),
             match_fields=[field.name for field in spec.match_fields],
             strict_structured_match=strict,
+            **options,
         )
         label = name if name not in metrics else f"{name}_{len(metrics) + 1}"
-        metrics[label] = registry[name], config
+        metrics[label] = evaluator, config
     return metrics
 
 
