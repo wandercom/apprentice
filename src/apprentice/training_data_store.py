@@ -479,9 +479,10 @@ class TrainingDataStore:
         if not os.path.exists(jsonl_path):
             return
 
-        # Read and yield examples
+        # Preserve universal newlines and let JSON validation reject invalid
+        # UTF-8 as unpaired surrogates on just the affected line.
         try:
-            with open(jsonl_path, "r", encoding="utf-8") as f:
+            with open(jsonl_path, "r", encoding="utf-8", errors="surrogateescape") as f:
                 for line_num, line in enumerate(f, start=1):
                     line = line.strip()
                     if not line:

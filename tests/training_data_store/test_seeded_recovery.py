@@ -229,6 +229,31 @@ def test_bulk_append_preserves_complete_record_without_newline(tmp_path):
     check_store(store, Counter(row.model_dump_json() for row in rows))
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize("task", ["beta", "alpha"])
+@pytest.mark.parametrize("tail", [b"", b"\xc3", b"\xe2\x82", b"\xf0\x9f\x98"])
+def test_append_after_interrupted_utf8(tmp_path, bulk, task, tail):
+    store = storage.TrainingDataStore()
+    store.initialize(storage.TrainingDataStoreConfig(base_dir=str(tmp_path), holdout_percentage=0))
+    (tmp_path / f"{task}.jsonl").write_bytes(b'{"input":"' + tail)
+    row = storage.TrainingExample(
+        input="x",
+        output="A",
+        task_type="alpha",
+        timestamp="2025-01-01T00:00:00Z",
+        metadata={},
+    )
+
+    result = store.add_examples([row])[0] if bulk else store.add_example(row)
+    assert (result.example_count, result.training_count, result.validation_count) == (1, 1, 0)
+    assert store.get_task_types() == ["alpha"]
+    for name, expected in [("alpha", [row]), ("beta", [])]:
+        assert list(store.iter_training_examples(name)) == expected
+        assert list(store.iter_validation_examples(name)) == []
+        counts = store.get_example_count(name)
+        assert (counts.total, counts.training, counts.validation) == (len(expected), len(expected), 0)
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_seeded_recovery(tmp_path, seed):
     rng = Random(seed)
