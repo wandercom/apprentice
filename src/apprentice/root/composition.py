@@ -319,6 +319,14 @@ def _parse_config(config_path: str, env: dict) -> dict:
     try:
         with open(config_path, "r") as f:
             raw_config = yaml.safe_load(f)
+    except OSError as e:
+        raise InitializationError(
+            message=f"Config parse error: {e}",
+            failed_phase=InitializationPhase.CONFIG_PARSE,
+            failed_component_id="CONFIG_AND_REGISTRY",
+            component_statuses=[],
+            cause=str(e),
+        )
     except Exception as e:
         # Parser messages and source excerpts can include credentials.
         diagnostic = "Config parse error"

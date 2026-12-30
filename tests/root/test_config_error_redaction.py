@@ -39,3 +39,14 @@ async def test_config_parse_error_without_location_hides_input(tmp_path):
     assert error.message == "Config parse error"
     assert key not in error.cause
     assert key not in "".join(traceback.format_exception(error))
+
+
+async def test_config_directory_preserves_filesystem_error():
+    with pytest.raises(InitializationError) as caught:
+        await initialize_composition_root(".", env={})
+
+    error = caught.value
+    assert error.failed_phase == InitializationPhase.CONFIG_PARSE
+    assert isinstance(error.__context__, IsADirectoryError)
+    assert error.message == f"Config parse error: {error.__context__}"
+    assert error.cause == str(error.__context__)
