@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-import httpx
-
+if TYPE_CHECKING:
+    import httpx
 
 BASE_URL = "http://localhost:8710"
 API_KEY = "your-api-key-here"
@@ -31,8 +32,17 @@ def report_response(
     return True
 
 
-async def main(output: Callable[[str], None] = print) -> int | None:
-    async with httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS) as client:
+def create_client() -> httpx.AsyncClient:
+    import httpx
+
+    return httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS)
+
+
+async def main(
+    output: Callable[[str], None] = print,
+    client_factory: Callable[[], httpx.AsyncClient] = create_client,
+) -> int | None:
+    async with client_factory() as client:
         # 1. Emit an event (fire-and-forget)
         event_resp = await client.post("/v1/events", json={
             "event_type": "message_received",
