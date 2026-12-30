@@ -291,7 +291,7 @@ class WebhookDelivery:
                     detail = str(exc).strip() or f"Exceeded the {timeout_seconds}s limit"
                     return result(DeliveryStatus.timeout, message=f"Request timeout: {detail}")
                 detail = str(exc)
-                if not any(unicodedata.category(char)[0] in "LNPS" for char in detail):
+                if not any(unicodedata.category(c)[0] in "LNPS" for c in detail.replace("\u2800", "")):
                     connection = isinstance(exc, (httpx.ConnectError, httpcore.ConnectError))
                     detail = "Webhook connection failed" if connection else type(exc).__name__
                 return result(DeliveryStatus.failure, message=detail)
