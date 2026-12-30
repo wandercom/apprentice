@@ -5,6 +5,7 @@ import os
 import random
 import stat
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -18,6 +19,11 @@ from src.fine_tuning_orchestrator import (
     ModelVersionStore,
     TrainingExample,
 )
+
+
+@pytest.fixture
+def manifests():
+    return {}
 
 
 def prepare_version(root, index, example_ids, manifests):
@@ -47,6 +53,10 @@ def prepare_version(root, index, example_ids, manifests):
     })
 
 
+def prepare_pair(tmp_path, manifests):
+    return [prepare_version(tmp_path, i, [name], manifests) for i, name in enumerate(("p1", "p2"))]
+
+
 def save_version(store, expected):
     # Keep the oracle independent of nested lists even on failed attempts.
     submitted = expected.model_copy(deep=True)
@@ -57,8 +67,7 @@ def save_version(store, expected):
 
 
 def fail_save(store, version):
-    real_open = open
-    real_os_open = os.open
+    real_open, real_os_open = open, os.open
 
     def in_store_directory(file):
         return not isinstance(file, int) and Path(os.fsdecode(file)).parent == store.store_path.parent
@@ -68,7 +77,6 @@ def fail_save(store, version):
             raise OSError("injected store write failure")
         return real_open(file, mode, *args, **kwargs)
 
-    # tempfile creates sibling files via os.open before an atomic replacement.
     def fail_descriptor_write(path, flags, *args, **kwargs):
         if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT) and in_store_directory(path):
             raise OSError("injected store write failure")
@@ -98,8 +106,7 @@ def check_store(store, saved, pending, manifests):
                 reader.get_model_version(version.version_id)
 
 
-def test_failed_first_save_leaves_empty_store(tmp_path):
-    manifests = {}
+def test_failed_first_save_leaves_empty_store(tmp_path, manifests):
     store = ModelVersionStore(str(tmp_path / "versions.json"))
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
     assert version.version_id == "noop-b0"
@@ -107,9 +114,9 @@ def test_failed_first_save_leaves_empty_store(tmp_path):
     check_store(store, [], [version], manifests)
 
 
-def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path):
-    manifests = {}
-    store = ModelVersionStore(str(tmp_path / "versions.json"))
+@pytest.mark.parametrize("name", ["versions.json", "v" * 250 + ".json"])
+def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path, manifests, name):
+    store = ModelVersionStore(str(tmp_path / name))
     first = prepare_version(tmp_path, 0, ["p1"], manifests)
     save_version(store, first)
     check_store(store, [first], [], manifests)
@@ -120,8 +127,7 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
-def test_save_preserves_existing_store_permissions(tmp_path):
-    manifests = {}
+def test_save_preserves_existing_store_permissions(tmp_path, manifests):
     path = tmp_path / "versions.json"
     store = ModelVersionStore(str(path))
     first = prepare_version(tmp_path, 0, ["p1"], manifests)
@@ -133,12 +139,10 @@ def test_save_preserves_existing_store_permissions(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
-def test_read_only_store_rejects_save_until_writable(tmp_path):
-    manifests = {}
+def test_read_only_store_rejects_save_until_writable(tmp_path, manifests):
     path = tmp_path / "versions.json"
     store = ModelVersionStore(str(path))
-    first = prepare_version(tmp_path, 0, ["p1"], manifests)
-    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    first, second = prepare_pair(tmp_path, manifests)
     save_version(store, first)
     path.chmod(0o444)
     with pytest.raises(OSError):
@@ -149,12 +153,10 @@ def test_read_only_store_rejects_save_until_writable(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
-def test_retry_preserves_intervening_save_from_another_store(tmp_path):
-    manifests = {}
+def test_retry_preserves_intervening_save_from_another_store(tmp_path, manifests):
     path = str(tmp_path / "model_versions.json")
     store, other = ModelVersionStore(path), ModelVersionStore(path)
-    first = prepare_version(tmp_path, 0, ["p1"], manifests)
-    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    first, second = prepare_pair(tmp_path, manifests)
     fail_save(store, first)
     check_store(store, [], [first], manifests)
     save_version(other, second)
@@ -163,12 +165,10 @@ def test_retry_preserves_intervening_save_from_another_store(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
-def test_failed_save_refreshes_records_from_another_store(tmp_path):
-    manifests = {}
+def test_failed_save_refreshes_records_from_another_store(tmp_path, manifests):
     path = str(tmp_path / "versions.json")
     store = ModelVersionStore(path)
-    first = prepare_version(tmp_path, 0, ["p1"], manifests)
-    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    first, second = prepare_pair(tmp_path, manifests)
     save_version(ModelVersionStore(path), first)
     fail_save(store, second)
     check_store(store, [first], [second], manifests)
@@ -176,8 +176,7 @@ def test_failed_save_refreshes_records_from_another_store(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
-def test_save_in_write_search_directory(tmp_path):
-    manifests = {}
+def test_save_in_write_search_directory(tmp_path, manifests):
     root = tmp_path / "store"
     root.mkdir()
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
@@ -190,13 +189,11 @@ def test_save_in_write_search_directory(tmp_path):
         root.chmod(0o700)
 
 
-def test_search_only_directory_refreshes_after_failed_save(tmp_path):
-    manifests = {}
+def test_search_only_directory_refreshes_after_failed_save(tmp_path, manifests):
     root = tmp_path / "store"
     path = str(root / "versions.json")
     store = ModelVersionStore(path)
-    first = prepare_version(tmp_path, 0, ["p1"], manifests)
-    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    first, second = prepare_pair(tmp_path, manifests)
     save_version(ModelVersionStore(path), first)
     root.chmod(0o100)
     try:
@@ -209,8 +206,7 @@ def test_search_only_directory_refreshes_after_failed_save(tmp_path):
     check_store(store, [first, second], [], manifests)
 
 
-def test_reopen_through_missing_parent_traversal(tmp_path):
-    manifests = {}
+def test_reopen_through_missing_parent_traversal(tmp_path, manifests):
     store = ModelVersionStore(str(tmp_path / "missing" / ".." / "versions.json"))
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
     save_version(store, version)
@@ -218,8 +214,7 @@ def test_reopen_through_missing_parent_traversal(tmp_path):
 
 
 @pytest.mark.parametrize("destination", ["versions.json", "missing/../versions.json"])
-def test_save_through_relative_symlink_updates_backing_store(tmp_path, destination):
-    manifests = {}
+def test_save_through_relative_symlink_updates_backing_store(tmp_path, manifests, destination):
     target = tmp_path / "versions.json"
     first = prepare_version(tmp_path, 0, ["p1"], manifests)
     save_version(ModelVersionStore(str(target)), first)
@@ -234,37 +229,47 @@ def test_save_through_relative_symlink_updates_backing_store(tmp_path, destinati
     check_store(ModelVersionStore(str(target)), [first, second], [], manifests)
 
 
-def test_overlapping_saves_preserve_both_versions(tmp_path):
-    manifests = {}
+@pytest.mark.parametrize("failure", [False, True])
+def test_overlapping_saves_preserve_successes(tmp_path, manifests, failure):
     store = ModelVersionStore(str(tmp_path / "versions.json"))
-    first = prepare_version(tmp_path, 0, ["p1"], manifests)
-    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    first, second = prepare_pair(tmp_path, manifests)
     paused, resume = Event(), Event()
-    original_save = store._save
+    original_save, original_load = store._save, store._load
 
     def pause_first(*args):
         if not paused.is_set():
-            paused.set()
-            assert resume.wait(5)
+            if failure:
+                raise OSError("lock unavailable")
+            pause()
         original_save(*args)
 
-    with patch.object(store, "_save", pause_first), ThreadPoolExecutor(2) as pool:
+    def delayed_load():
+        snapshot = original_load()
+        if failure and not paused.is_set():
+            pause()
+        return snapshot
+
+    def pause():
+        paused.set()
+        assert resume.wait(5)
+
+    with patch.object(store, "_save", pause_first), patch.object(store, "_load", delayed_load), ThreadPoolExecutor(2) as pool:
         pending = pool.submit(save_version, store, first)
         try:
             assert paused.wait(5)
             pool.submit(save_version, store, second).result(timeout=5)
         finally:
             resume.set()
-        pending.result(timeout=5)
-    check_store(store, [first, second], [], manifests)
+        with pytest.raises(OSError, match="lock unavailable") if failure else nullcontext():
+            pending.result(timeout=5)
+    check_store(store, [second] if failure else [first, second], [first] if failure else [], manifests)
 
 
 @pytest.mark.parametrize("seed", range(10))
-def test_version_save_orders(tmp_path, seed):
+def test_version_save_orders(tmp_path, manifests, seed):
     rng = random.Random(seed)
     path = tmp_path / "versions.json"
     store = ModelVersionStore(str(path))
-    manifests = {}
     saved = []
     pending = []
     batches = [["p1"], ["p2", "p1"], ["p3", "p2", "p4"]]

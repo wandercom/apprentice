@@ -6,14 +6,17 @@ Manages model versions, handles failures, and provides full provenance tracking.
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import uuid
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import Any, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -359,15 +362,23 @@ class LocalNoOpBackend(FineTuneBackend):
         )
 
 
-class ModelVersionStore:
-    """Persistent storage for ModelVersion artifacts."""
+class _VersionFile:
+    """Local JSON storage and coordination across store instances."""
 
-    def __init__(self, store_path: str):
-        """Initialize the store from its JSON file."""
-        self.store_path = Path(store_path).resolve()
-        self._versions = self._load()
+    def __init__(self, path: str):
+        self.store_path = Path(path).resolve()
 
-    def _load(self) -> dict[str, dict]:
+    @contextmanager
+    def locked(self):
+        parent = self.store_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        # Keep a stable lock across replacements without reading the directory.
+        key = hashlib.sha256(os.fsencode(self.store_path.name)).hexdigest()
+        with (parent / f".{key}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def load(self) -> dict[str, dict]:
         """Load existing versions from disk if the file exists."""
         try:
             with open(self.store_path, "r") as f:
@@ -377,7 +388,7 @@ class ModelVersionStore:
         except (IOError, json.JSONDecodeError) as e:
             raise IOError(f"IOError reading model version store: {e}") from e
 
-    def _write_snapshot(self, versions: dict[str, dict]) -> None:
+    def write_snapshot(self, versions: dict[str, dict]) -> None:
         """Replace the store only after the complete snapshot closes successfully."""
         try:
             with NamedTemporaryFile(
@@ -393,6 +404,19 @@ class ModelVersionStore:
         except IOError as e:
             raise IOError(f"IOError writing model version to disk: {e}")
 
+
+class ModelVersionStore:
+    """Persistent storage for ModelVersion artifacts."""
+
+    def __init__(self, store_path: str, *, storage_factory=_VersionFile):
+        self._storage = storage_factory(store_path)
+        self.store_path = self._storage.store_path
+        self._cache_lock = Lock()
+        self._versions = self._load()
+
+    def _load(self) -> dict[str, dict]:
+        return self._storage.load()
+
     def save_model_version(self, model_version: ModelVersion) -> None:
         """Persist a ModelVersion artifact to durable storage.
 
@@ -407,21 +431,26 @@ class ModelVersionStore:
             self._save(model_version)
         except OSError:
             # Lock creation can fail before we see another writer's snapshot.
-            self._versions = self._load()
+            # Discard a delayed read if another save published a newer snapshot.
+            with self._cache_lock:
+                previous = self._versions
+            recovered = self._load()
+            with self._cache_lock:
+                if self._versions is previous:
+                    self._versions = recovered
             raise
 
     def _save(self, version: ModelVersion) -> None:
-        parent = self.store_path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        # Keep a stable lock across replacements without reading the directory.
-        with (parent / f".{self.store_path.name}.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self._versions = self._load()
-            if version.version_id in self._versions:
+        with self._storage.locked():
+            current = self._load()
+            if version.version_id in current:
+                with self._cache_lock:
+                    self._versions = current
                 raise ValueError(f"Duplicate version_id: {version.version_id}")
-            versions = {**self._versions, version.version_id: version.model_dump()}
-            self._write_snapshot(versions)
-            self._versions = versions
+            versions = {**current, version.version_id: version.model_dump()}
+            self._storage.write_snapshot(versions)
+            with self._cache_lock:
+                self._versions = versions
 
     def get_model_version(self, version_id: str) -> ModelVersion:
         """Retrieve a specific ModelVersion by its version_id.
