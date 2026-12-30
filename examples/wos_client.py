@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 import httpx
 
@@ -16,19 +17,21 @@ HEADERS = {
 }
 
 
-def report_response(operation: str, response: httpx.Response) -> bool:
+def report_response(
+    operation: str, response: httpx.Response, output: Callable[[str], None]
+) -> bool:
     if not 200 <= response.status_code < 300:
         message = f"{operation}: {response.status_code} {response.text}"
         try:
-            print(message)
+            output(message)
         except UnicodeEncodeError:
-            print(message.encode("ascii", errors="backslashreplace").decode("ascii"))
+            output(message.encode("ascii", errors="backslashreplace").decode("ascii"))
         return False
-    print(f"{operation}: {response.status_code} {response.json()}")
+    output(f"{operation}: {response.status_code} {response.json()}")
     return True
 
 
-async def main() -> int | None:
+async def main(output: Callable[[str], None] = print) -> int | None:
     async with httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS) as client:
         # 1. Emit an event (fire-and-forget)
         event_resp = await client.post("/v1/events", json={
@@ -43,7 +46,7 @@ async def main() -> int | None:
                 "role": "GUEST",
             },
         })
-        print(f"Event: {event_resp.status_code} {event_resp.json()}")
+        output(f"Event: {event_resp.status_code} {event_resp.json()}")
 
         # 2. Get a recommendation
         rec_resp = await client.post("/v1/recommendations", json={
@@ -57,11 +60,11 @@ async def main() -> int | None:
             "request_id": "req-demo-1",
         })
         if not 200 <= rec_resp.status_code < 300:
-            print(f"Recommendation failed: {rec_resp.status_code}")
+            output(f"Recommendation failed: {rec_resp.status_code}")
             return None
 
         recommendation = rec_resp.json()
-        print(f"Recommendation: {rec_resp.status_code} {recommendation}")
+        output(f"Recommendation: {rec_resp.status_code} {recommendation}")
 
         # 3. Submit feedback on the recommendation
         feedback_resp = await client.post("/v1/feedback", json={
@@ -69,11 +72,11 @@ async def main() -> int | None:
             "skill": "guest_response",
             "feedback_type": "accept",
         })
-        feedback_ok = report_response("Feedback", feedback_resp)
+        feedback_ok = report_response("Feedback", feedback_resp, output)
 
         # 4. List skills
         skills_resp = await client.get("/v1/skills")
-        skills_ok = report_response("Skills", skills_resp)
+        skills_ok = report_response("Skills", skills_resp, output)
         return 0 if feedback_ok and skills_ok else 1
 
 
