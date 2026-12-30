@@ -87,3 +87,22 @@ def test_weekly_cards(seed, round_trip):
             failures.append(f"{label} {expected.task_id} ({expected.last_updated.isoformat()}): {error}")
     if failures:
         pytest.fail("\n".join(failures))
+
+
+@pytest.mark.parametrize("round_trip", [_direct, _wrapped])
+@pytest.mark.parametrize(
+    "timestamp",
+    ["0001-01-01T00:00:00+00:00:30", "9999-12-31T23:59:59-00:00:30"],
+)
+def test_offset_seconds_at_datetime_limits(round_trip, timestamp):
+    original = ConfidenceSnapshot(
+        task_id="seed",
+        score=0.0,
+        phase=Phase.PHASE_1_REMOTE_ONLY,
+        sample_count=0,
+        threshold_phase2=0.5,
+        threshold_phase3=0.75,
+        last_updated=datetime.fromisoformat(timestamp),
+    )
+    # Aware datetime equality compares instants even when UTC is out of range.
+    assert round_trip(original) == original

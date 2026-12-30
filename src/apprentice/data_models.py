@@ -1,8 +1,4 @@
-from pydantic import model_validator
-from pydantic import field_validator
-from pydantic import ConfigDict
-"""
-Shared Data Models (data_models) v1
+"""Shared Data Models (data_models) v1
 
 Pydantic v2 immutable data models forming the inter-component contract for the entire Apprentice system.
 All models use frozen=True and strict=True as baseline.
@@ -27,9 +23,7 @@ from pydantic import (
 )
 
 
-# ===========================================================================
 # Enums
-# ===========================================================================
 
 class Phase(str, Enum):
     """StrEnum representing the current operational phase."""
@@ -72,9 +66,7 @@ class EvaluationResultType(str, Enum):
     CUSTOM_RESULT = "CUSTOM_RESULT"
 
 
-# ===========================================================================
 # Type Aliases for Domain Primitives
-# ===========================================================================
 
 TaskId = Annotated[str, Field(min_length=1, max_length=128, pattern=r'^[a-z][a-z0-9_-]*$')]
 ModelId = Annotated[str, Field(min_length=1, max_length=256)]
@@ -83,9 +75,7 @@ CostAmount = Annotated[Decimal, Field(ge=0)]
 AwareDatetime = datetime  # We'll validate timezone-awareness separately
 
 
-# ===========================================================================
 # Data Models
-# ===========================================================================
 
 class TaskRequest(BaseModel):
     """Frozen Pydantic model representing an incoming task request."""
@@ -204,9 +194,16 @@ class ConfidenceSnapshot(BaseModel):
     def serialize_last_updated(self, value: datetime) -> datetime:
         # JSON offsets have minute precision. Convert before offset seconds are lost.
         offset = value.utcoffset()
-        if offset is not None and offset % timedelta(minutes=1):
+        minute = timedelta(minutes=1)
+        if offset is None or not offset % minute:
+            return value
+        try:
             return value.astimezone(timezone.utc)
-        return value
+        except OverflowError:
+            # UTC falls outside years 1–9999. Round the offset away from zero
+            # and shift local time by the same amount to stay in range.
+            shift = (-offset) % minute if offset > timedelta(0) else -(offset % minute)
+            return (value + shift).replace(tzinfo=timezone(offset + shift))
 
     @field_validator('score')
     @classmethod
@@ -468,9 +465,7 @@ class ValidationErrorDetail(BaseModel):
     error_type: str
 
 
-# ===========================================================================
 # Factory Functions
-# ===========================================================================
 
 def create_task_request(
     task_id: str,
@@ -801,9 +796,7 @@ def create_model_version(
     )
 
 
-# ===========================================================================
 # Serialization Functions
-# ===========================================================================
 
 def serialize_model(model_instance: Any) -> str:
     """
@@ -950,9 +943,7 @@ def get_model_json_schema(model_type: str) -> dict:
     return model_class.model_json_schema()
 
 
-# ===========================================================================
 # Story-Level Learning Models
-# ===========================================================================
 
 class StoryStep(BaseModel):
     """A single chronological step in a learning story. Immutable (frozen=True).
