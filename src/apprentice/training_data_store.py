@@ -367,7 +367,7 @@ class TrainingDataStore:
             if not end:
                 return
             f.seek(-1, os.SEEK_END)
-            if f.read(1) == b"\n":
+            if f.read(1) in (b"\n", b"\r"):
                 return
 
             start = end
@@ -375,7 +375,8 @@ class TrainingDataStore:
                 size = min(start, 8192)
                 start -= size
                 f.seek(start)
-                newline = f.read(size).rfind(b"\n")
+                chunk = f.read(size)
+                newline = max(chunk.rfind(b"\n"), chunk.rfind(b"\r"))
                 if newline >= 0:
                     start += newline + 1
                     break

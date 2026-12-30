@@ -119,6 +119,25 @@ def test_persisted_appends(tmp_path, action):
     assert json.loads((tmp_path / "_counts.json").read_text(encoding="utf-8")) == {"sample": len(rows)}
 
 
+@pytest.mark.parametrize("separator", ["\r", "\n", "\r\n"])
+@pytest.mark.parametrize("fragment", ["", '{"input":'])
+@pytest.mark.parametrize("bulk", [False, True])
+def test_append_preserves_line_endings(tmp_path, separator, fragment, bulk):
+    rows = [example(0), example(1), example(2)]
+    prefix = rows[0].model_dump_json() + separator + rows[1].model_dump_json() + separator
+    path = tmp_path / "sample.jsonl"
+    path.write_bytes((prefix + fragment).encode("utf-8"))
+    store = open_store(tmp_path)
+    if bulk:
+        store.add_examples(rows[2:])
+    else:
+        store.add_example(rows[2])
+
+    assert path.read_bytes().startswith(prefix.encode("utf-8"))
+    assert json.loads((tmp_path / "_counts.json").read_text(encoding="utf-8")) == {"sample": 3}
+    check_store(store, Counter(row.model_dump_json() for row in rows))
+
+
 def test_bulk_append_preserves_complete_record_without_newline(tmp_path):
     rows = [example(0), example(1)]
     (tmp_path / "sample.jsonl").write_text(rows[0].model_dump_json(), encoding="utf-8")
