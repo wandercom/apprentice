@@ -245,11 +245,11 @@ def main(*, exit_on_error: bool = False) -> None:
             _fatal(ValueError("Quantizer produced an empty model.gguf"), EXIT_CONVERSION_ERROR)
         print(f"[trainer] GGUF created: {gguf_size / 1024 / 1024:.1f} MB")
 
-        if f16_gguf.exists():
+        try:
             f16_gguf.unlink()
-        if merged_dir.exists():
-            shutil.rmtree(str(merged_dir))
-        print("[trainer] Cleaned up intermediate files")
+        except OSError as error:
+            print(f"[trainer] Warning: cleanup of {f16_gguf} failed: {error}", file=sys.stderr)
+        _cleanup_work_dir(merged_dir)
 
         train_duration = time.monotonic() - train_start
         metrics = {
