@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -116,6 +117,19 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path):
     fail_save(store, second)
     check_store(store, [first], [second], manifests)
     save_version(store, second)
+    check_store(store, [first, second], [], manifests)
+
+
+def test_save_preserves_existing_store_permissions(tmp_path):
+    manifests = {}
+    path = tmp_path / "versions.json"
+    store = ModelVersionStore(str(path))
+    first = prepare_version(tmp_path, 0, ["p1"], manifests)
+    save_version(store, first)
+    path.chmod(0o640)
+    second = prepare_version(tmp_path, 1, ["p2"], manifests)
+    save_version(store, second)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
     check_store(store, [first, second], [], manifests)
 
 

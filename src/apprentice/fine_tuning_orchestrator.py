@@ -384,6 +384,12 @@ class ModelVersionStore:
                 mode="w", dir=self.store_path.parent, delete_on_close=False
             ) as f:
                 json.dump({"versions": versions}, f, indent=2)
+                try:
+                    mode = self.store_path.stat().st_mode
+                except FileNotFoundError:
+                    pass  # New stores keep the temporary file's private mode.
+                else:
+                    os.fchmod(f.fileno(), mode & 0o777)
                 f.close()
                 Path(f.name).replace(self.store_path)
         except IOError as e:
