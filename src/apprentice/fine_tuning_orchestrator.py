@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
+import unicodedata
 import uuid
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
@@ -372,8 +373,9 @@ class _VersionFile:
     def locked(self):
         parent = self.store_path.parent
         parent.mkdir(parents=True, exist_ok=True)
-        # Keep a stable lock across replacements without reading the directory.
-        key = hashlib.sha256(os.fsencode(self.store_path.name)).hexdigest()
+        # Coordinate case and Unicode aliases even before the first replacement.
+        name = unicodedata.normalize("NFD", self.store_path.name.casefold())
+        key = hashlib.sha256(os.fsencode(name)).hexdigest()
         with (parent / f".{key}.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
@@ -391,9 +393,7 @@ class _VersionFile:
     def write_snapshot(self, versions: dict[str, dict]) -> None:
         """Replace the store only after the complete snapshot closes successfully."""
         try:
-            with NamedTemporaryFile(
-                mode="w", dir=self.store_path.parent, delete_on_close=False
-            ) as f:
+            with NamedTemporaryFile(mode="w", dir=self.store_path.parent, delete_on_close=False) as f:
                 json.dump({"versions": versions}, f, indent=2)
                 # Replacement alone checks directory permissions, not file writability.
                 if self.store_path.exists():

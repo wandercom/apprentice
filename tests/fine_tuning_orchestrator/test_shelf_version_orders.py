@@ -1,5 +1,6 @@
 """Check that only successful saves become visible in a model version store."""
 
+import fcntl
 import json
 import os
 import random
@@ -30,13 +31,9 @@ def prepare_version(root, index, example_ids, manifests):
     expected_ids = example_ids.copy()
     examples = [
         TrainingExample(
-            example_id=example_id,
-            user_prompt=f"Repeat {example_id}",
-            assistant_response=example_id,
-            collected_at="2025-01-01T00:00:00+00:00",
-            source="test",
-        )
-        for example_id in example_ids
+            example_id=eid, user_prompt=f"Repeat {eid}", assistant_response=eid,
+            collected_at="2025-01-01T00:00:00+00:00", source="test",
+        ) for eid in example_ids
     ]
     version = LocalNoOpBackend(str(root / "artifacts")).fine_tune(
         FineTuneRequest(run_id=f"b{index}", base_model="toy", training_examples=examples)
@@ -130,10 +127,9 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path, manif
 def test_save_preserves_existing_store_permissions(tmp_path, manifests):
     path = tmp_path / "versions.json"
     store = ModelVersionStore(str(path))
-    first = prepare_version(tmp_path, 0, ["p1"], manifests)
+    first, second = prepare_pair(tmp_path, manifests)
     save_version(store, first)
     path.chmod(0o640)
-    second = prepare_version(tmp_path, 1, ["p2"], manifests)
     save_version(store, second)
     assert stat.S_IMODE(path.stat().st_mode) == 0o640
     check_store(store, [first, second], [], manifests)
@@ -159,6 +155,12 @@ def test_retry_preserves_intervening_save_from_another_store(tmp_path, manifests
     first, second = prepare_pair(tmp_path, manifests)
     fail_save(store, first)
     check_store(store, [], [first], manifests)
+    # A retry must contend with differently cased names even before the file exists.
+    alias = ModelVersionStore(str(tmp_path / "MODEL_VERSIONS.json"))
+    flock = fcntl.flock
+    with alias._storage.locked(), patch("fcntl.flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB)):
+        with pytest.raises(BlockingIOError):
+            save_version(store, first)
     save_version(other, second)
     check_store(other, [second], [first], manifests)
     save_version(store, first)
@@ -216,12 +218,11 @@ def test_reopen_through_missing_parent_traversal(tmp_path, manifests):
 @pytest.mark.parametrize("destination", ["versions.json", "missing/../versions.json"])
 def test_save_through_relative_symlink_updates_backing_store(tmp_path, manifests, destination):
     target = tmp_path / "versions.json"
-    first = prepare_version(tmp_path, 0, ["p1"], manifests)
+    first, second = prepare_pair(tmp_path, manifests)
     save_version(ModelVersionStore(str(target)), first)
     link = tmp_path / "current.json"
     link.symlink_to(destination)
     store = ModelVersionStore(str(link))
-    second = prepare_version(tmp_path, 1, ["p2"], manifests)
     save_version(store, second)
     assert link.is_symlink()
     check_store(ModelVersionStore(str(link)), [first, second], [], manifests)
@@ -270,8 +271,7 @@ def test_version_save_orders(tmp_path, manifests, seed):
     rng = random.Random(seed)
     path = tmp_path / "versions.json"
     store = ModelVersionStore(str(path))
-    saved = []
-    pending = []
+    saved, pending = [], []
     batches = [["p1"], ["p2", "p1"], ["p3", "p2", "p4"]]
 
     for index in range(50):
