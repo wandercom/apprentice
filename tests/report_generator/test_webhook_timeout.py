@@ -82,6 +82,35 @@ async def test_httpcore_read_timeout():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (httpcore.ConnectTimeout("dial stalled"), "Request timeout: dial stalled"),
+        (httpcore.PoolTimeout(), "Request timeout: Exceeded the 2s limit"),
+    ],
+)
+async def test_httpcore_connection_and_pool_timeouts(error, message):
+    def handler(request):
+        raise error
+
+    result = await deliver(handler, timeout_seconds=2)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == message
+
+
+@pytest.mark.asyncio
+async def test_httpcore_connection_error_remains_failure():
+    def handler(request):
+        raise httpcore.ConnectError("connection refused")
+
+    result = await deliver(handler)
+    assert result.status == DeliveryStatus.failure
+    assert result.http_status_code == 0
+    assert result.error_message == "connection refused"
+
+
+@pytest.mark.asyncio
 async def test_read_timeout_without_message():
     def handler(request):
         raise httpx.ReadTimeout("")
