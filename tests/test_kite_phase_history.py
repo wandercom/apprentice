@@ -118,7 +118,10 @@ def test_seeded_history_isolation(seed, thresholds):
             if task == target:
                 snapshot = manager.get_task_state(task)
                 if snapshot is not None:
-                    snapshot.transition_history.clear()
+                    if snapshot.transition_history:
+                        snapshot.transition_history.clear()
+                    else:
+                        snapshot.transition_history.append(marker)
             check("after snapshot edit", manager.get_transition_history(task), events)
             check("stored state", manager.get_task_state(task), expected_state)
 
