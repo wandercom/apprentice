@@ -65,11 +65,12 @@ def test_package_validate_rejects_duplicate_events(tmp_path):
     assert "duplicate event mapping 'mark' in skill package 'paper.fold'" in result.stderr
 
 
-def test_case_distinct_events_share_an_action():
-    fold = package("fold", ("mark", "fold", "crease"), ("Mark", "fold", "crease"))
+@pytest.mark.parametrize("labels", [("mark", "Mark"), ("é", "e\u0301")])
+def test_distinct_events_share_an_action(labels):
+    fold = package("fold", *((label, "fold", "crease") for label in labels))
     for packages in ([fold], [fold, package("cut")]):
         catalog = compose_skill_packages(packages)
-        for label in ("mark", "Mark"):
+        for label in labels:
             mapping = catalog.mapping_for_event(label)
             assert (mapping.event_type, mapping.skill, mapping.action) == (label, "fold", "crease")
 

@@ -464,8 +464,7 @@ def load_skill_package(
     """Load and validate a skill package YAML file."""
     data = _read_package_yaml(path)
     for overlay_path in overlay_paths or []:
-        overlay_data = _read_package_yaml(overlay_path)
-        data = merge_package_data(data, overlay_data)
+        data = merge_package_data(data, _read_package_yaml(overlay_path))
     package = SkillPackage(**data)
     _validate_catalog_uniqueness([package])
     if environment and environment not in package.environments and environment != package.runtime.name:
@@ -581,11 +580,8 @@ def _merge_named_list(
     merge_skill_members: bool = False,
 ) -> list[Any]:
     result = copy.deepcopy(base)
-    index = {
-        item.get(key): i
-        for i, item in enumerate(result)
-        if isinstance(item, dict) and item.get(key) is not None
-    }
+    index = {item[key]: i for i, item in enumerate(result) if isinstance(item, dict) and item.get(key) is not None}
+    merge = _merge_skill_like if merge_skill_members else _deep_merge_dict
     seen_events: set[str] = set()
     for item in overlay:
         if key == "event_type" and isinstance(item, dict) and isinstance(event := item.get(key), str):
@@ -595,12 +591,8 @@ def _merge_named_list(
         if not isinstance(item, dict) or item.get(key) not in index:
             result.append(item)
             continue
-        existing = result[index[item[key]]]
-        result[index[item[key]]] = (
-            _merge_skill_like(existing, item)
-            if merge_skill_members
-            else _deep_merge_dict(existing, item)
-        )
+        position = index[item[key]]
+        result[position] = merge(result[position], item)
     return result
 
 
