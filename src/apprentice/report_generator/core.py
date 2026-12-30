@@ -4,6 +4,7 @@ Core classes for report generation, formatting, and webhook delivery.
 import asyncio
 import json
 import time
+import unicodedata
 import uuid
 from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
@@ -290,8 +291,9 @@ class WebhookDelivery:
                     detail = str(exc).strip() or f"Exceeded the {timeout_seconds}s limit"
                     return result(DeliveryStatus.timeout, message=f"Request timeout: {detail}")
                 detail = str(exc)
-                if not any(char.isprintable() and not char.isspace() for char in detail):
-                    detail = type(exc).__name__
+                if not any(unicodedata.category(char)[0] in "LNPS" for char in detail):
+                    connection = isinstance(exc, (httpx.ConnectError, httpcore.ConnectError))
+                    detail = "Webhook connection failed" if connection else type(exc).__name__
                 return result(DeliveryStatus.failure, message=detail)
         except Exception as exc:
             return result(DeliveryStatus.failure, message=f"Unexpected error: {exc}")

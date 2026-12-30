@@ -1,6 +1,7 @@
 import asyncio
 import time
 from importlib.util import find_spec
+from unittest.mock import AsyncMock
 
 import httpcore
 import httpx
@@ -62,39 +63,23 @@ async def test_large_report_write_timeout_without_message():
 
 
 @pytest.mark.asyncio
-async def test_httpcore_write_timeout_preserves_detail():
-    async def handler(request):
-        raise httpcore.WriteTimeout("write stalled")
-
-    result = await deliver(handler)
-    assert result.status == DeliveryStatus.timeout
-    assert result.http_status_code == 0
-    assert result.error_message == "Request timeout: write stalled"
-
-
-@pytest.mark.asyncio
-async def test_httpcore_read_timeout():
-    def handler(request):
-        raise httpcore.ReadTimeout("read timed out")
-
-    result = await deliver(handler)
-    assert result.status == DeliveryStatus.timeout
-    assert result.http_status_code == 0
-    assert result.error_message == "Request timeout: read timed out"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("error", "message"), [
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (httpcore.WriteTimeout("write stalled"), "Request timeout: write stalled"),
+        (httpcore.ReadTimeout("read timed out"), "Request timeout: read timed out"),
         (httpcore.ConnectTimeout("dial stalled"), "Request timeout: dial stalled"),
         (httpcore.ConnectTimeout(""), "Request timeout: Exceeded the 2s limit"),
         (httpcore.PoolTimeout(""), "Request timeout: Exceeded the 2s limit"),
         (httpcore.PoolTimeout(), "Request timeout: Exceeded the 2s limit"),
     ],
 )
-async def test_httpcore_connection_and_pool_timeouts(error, message):
+async def test_httpcore_timeouts(error, message):
     def handler(request):
         raise error
 
+    if isinstance(error, httpcore.WriteTimeout):
+        handler = AsyncMock(side_effect=error)
     result = await deliver(handler, timeout_seconds=2)
     assert result.status == DeliveryStatus.timeout
     assert result.http_status_code == 0
@@ -102,14 +87,22 @@ async def test_httpcore_connection_and_pool_timeouts(error, message):
 
 
 @pytest.mark.asyncio
-async def test_httpcore_connection_error_remains_failure():
+@pytest.mark.parametrize(
+    ("error_type", "message", "task_count"),
+    [
+        (httpcore.ConnectError, "connection refused", 0),
+        (httpx.ConnectError, "DNS lookup failed for timeout.invalid", 0),
+        (httpx.ConnectError, "  connection reset by peer  ", 1),
+    ],
+)
+async def test_connection_failure_preserves_detail(error_type, message, task_count):
     def handler(request):
-        raise httpcore.ConnectError("connection refused")
+        raise error_type(message)
 
-    result = await deliver(handler)
+    result = await deliver(handler, task_count=task_count)
     assert result.status == DeliveryStatus.failure
     assert result.http_status_code == 0
-    assert result.error_message == "connection refused"
+    assert result.error_message == message
 
 
 @pytest.mark.asyncio
@@ -126,8 +119,27 @@ async def test_read_timeout_without_message():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    httpx.ConnectError(""),
+    httpx.ConnectError("\u2003\u00a0"),
+    httpx.ConnectError(" \t\n"),
+    httpcore.ConnectError(),
+    httpcore.ConnectError(" \t\n"),
+])
+async def test_connect_error_without_detail(error):
+    def handler(request):
+        raise error
+
+    result = await deliver(handler, task_count=1)
+    assert result.status == DeliveryStatus.failure
+    assert result.http_status_code == 0
+    assert result.error_message
+    assert "connection" in result.error_message.lower()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [httpx.ReadError, httpx.RemoteProtocolError])
-@pytest.mark.parametrize("message", ["", "   ", " \t\n", "\u200b", "  connection reset by peer  "])
+@pytest.mark.parametrize("message", ["", "   ", " \t\n", "\u200b", "\ufe0f", "  connection reset by peer  "])
 async def test_webhook_read_failure(error_type, message):
     def handler(request):
         raise error_type(message)
@@ -138,19 +150,6 @@ async def test_webhook_read_failure(error_type, message):
         assert result.http_status_code == 0
         expected = message if message == "  connection reset by peer  " else error_type.__name__
         assert result.error_message == expected
-
-
-@pytest.mark.asyncio
-async def test_dns_failure_with_timeout_in_hostname():
-    message = "DNS lookup failed for timeout.invalid"
-
-    def handler(request):
-        raise httpx.ConnectError(message)
-
-    result = await deliver(handler)
-    assert result.status == DeliveryStatus.failure
-    assert result.http_status_code == 0
-    assert result.error_message == message
 
 
 @pytest.mark.asyncio
