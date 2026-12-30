@@ -636,12 +636,16 @@ async def build_from_config(config_path: str) -> Any:
 
     # (14) Model Validator
     from apprentice.model_validator import ModelValidator, ValidationConfig
-    model_validator = ModelValidator(
+    from apprentice.task_validation import TaskValidator, ValidationAudit
+
+    enabled = cfg.finetuning.enable_validation_and_promotion
+    validator_type = TaskValidator if enabled else ModelValidator
+    model_validator = validator_type(
         config=ValidationConfig(),
-        evaluators=list(evaluator_registry.values()),
+        evaluators=evaluator_registry if enabled else list(evaluator_registry.values()),
         training_data_store=tds,
         model_server=ollama_client,
-        audit_logger=audit_logger,
+        audit_logger=ValidationAudit(audit_logger) if enabled else audit_logger,
     )
 
     # Attach extra components for serve daemon access

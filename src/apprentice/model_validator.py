@@ -124,6 +124,7 @@ class ValidationResult(BaseModel):
     failed_per_metric_thresholds: List[str] = Field(default_factory=list)
     evaluation_error_detail: str = ""
     samples_evaluated: int = Field(ge=0)
+    prior_candidate_count: int = Field(default=0, ge=0)
 
     model_config = ConfigDict(frozen=True)
 
@@ -297,32 +298,7 @@ class ModelValidator:
                     samples_evaluated=len(test_set.samples),
                 ))
 
-            # Compute aggregate score (round to avoid float artifacts)
-            aggregate_score = self._round_score(
-                sum(per_metric_scores.values()) / len(per_metric_scores)
-            )
-
-            # Check aggregate threshold
-            threshold_passed = self._check_threshold(
-                aggregate_score,
-                self.config.promotion_threshold,
-                self.config.threshold_comparison,
-            )
-
-            # Check per-metric thresholds
-            failed_per_metric_thresholds = []
-            if self.config.per_metric_thresholds:
-                for pmt in self.config.per_metric_thresholds:
-                    if pmt.metric_name in per_metric_scores:
-                        metric_score = per_metric_scores[pmt.metric_name]
-                        if not self._check_threshold(metric_score, pmt.min_score, pmt.comparison):
-                            failed_per_metric_thresholds.append(pmt.metric_name)
-
-            # Determine decision
-            if not threshold_passed or failed_per_metric_thresholds:
-                decision = PromotionDecision.REJECTED_BELOW_THRESHOLD
-            else:
-                decision = PromotionDecision.PROMOTED
+            aggregate_score, decision, failed_per_metric_thresholds = self._judge_scores(per_metric_scores)
 
             result = ValidationResult(
                 candidate_model_id=candidate_model_id,
@@ -356,6 +332,36 @@ class ModelValidator:
                 samples_evaluated=0,
             )
             return self._log_and_return_validation(result)
+
+    def _judge_scores(self, per_metric_scores):
+        # Compute aggregate score (round to avoid float artifacts)
+        aggregate_score = self._round_score(
+            sum(per_metric_scores.values()) / len(per_metric_scores)
+        )
+
+        # Check aggregate threshold
+        threshold_passed = self._check_threshold(
+            aggregate_score,
+            self.config.promotion_threshold,
+            self.config.threshold_comparison,
+        )
+
+        # Check per-metric thresholds
+        failed_per_metric_thresholds = []
+        if self.config.per_metric_thresholds:
+            for pmt in self.config.per_metric_thresholds:
+                if pmt.metric_name in per_metric_scores:
+                    metric_score = per_metric_scores[pmt.metric_name]
+                    if not self._check_threshold(metric_score, pmt.min_score, pmt.comparison):
+                        failed_per_metric_thresholds.append(pmt.metric_name)
+
+        # Determine decision
+        if not threshold_passed or failed_per_metric_thresholds:
+            decision = PromotionDecision.REJECTED_BELOW_THRESHOLD
+        else:
+            decision = PromotionDecision.PROMOTED
+
+        return aggregate_score, decision, failed_per_metric_thresholds
 
     def promote_candidate(
         self,

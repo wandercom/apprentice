@@ -948,11 +948,17 @@ class ApprenticeServer:
                     print(f"[pipeline] {task_name}: Fine-tune succeeded: {result.version_id}")
 
                     # Validate and promote
-                    if hasattr(apprentice, '_model_validator'):
+                    if cfg.finetuning.enable_validation_and_promotion and hasattr(apprentice, '_model_validator'):
                         try:
-                            candidate_id = result.ollama_model_name or result.version_id
-                            record = apprentice._model_validator.validate_and_promote(candidate_id)
-                            if record.final_decision.value == "promoted":
+                            candidate_id = getattr(result, "ollama_model_name", None) or result.version_id
+                            from apprentice.model_validator import PromotionDecision
+
+                            record = await apprentice._model_validator.validate_task(
+                                candidate_id, task_cfg, cfg.training_data.storage_dir, cfg.strict_structured_match
+                            )
+                            print(f"[pipeline] {task_name}: prior candidates on this set: "
+                                  f"{record.validation_result.prior_candidate_count}")
+                            if record.final_decision == PromotionDecision.PROMOTED:
                                 print(f"[pipeline] {task_name}: Model promoted: {candidate_id}")
                             else:
                                 print(f"[pipeline] {task_name}: Model not promoted: {record.final_decision.value}")

@@ -280,6 +280,7 @@ class FinetuningConfig(BaseModel):
 
     backend: FinetuningBackendName
     model_base: str
+    enable_validation_and_promotion: bool = False
     batch_size: int = Field(default=100, ge=1, le=10000)
     trigger_interval_hours: int = Field(default=24, ge=1, le=720)
     api_key: Optional[SecretStr] = None
