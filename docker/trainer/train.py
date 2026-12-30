@@ -44,10 +44,10 @@ def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
     raise last_exc
 
 
-def _cleanup_work_dir(work_dir: Path) -> None:
+def _cleanup_work_dir(work_dir: Path, *, known_exists: bool = False) -> None:
     """Remove the work directory if it exists."""
     try:
-        if work_dir.exists():
+        if known_exists or work_dir.exists():
             shutil.rmtree(str(work_dir))
             print(f"[trainer] Cleaned up {work_dir}")
     except Exception as e:
@@ -89,7 +89,8 @@ def main(*, exit_on_error: bool = False) -> None:
 
     work_dir = Path("/tmp/training")
 
-    _cleanup_work_dir(work_dir)
+    if work_dir.exists():
+        _cleanup_work_dir(work_dir, known_exists=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     data_path = work_dir / "data.jsonl"
