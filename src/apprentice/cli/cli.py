@@ -420,7 +420,7 @@ def format_output(result: CLIResult, json_mode: bool) -> str:
                 f"Success: {result.success}",
             ]
             if result.error_message:
-                lines.append(f"Error: {result.error_message}")
+                lines.append(f"Error: {result.error_message}".rstrip("\r\n"))
             else:
                 lines.append(f"Output: {result.output}")
             return "\n".join(lines)
