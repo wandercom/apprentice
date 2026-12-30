@@ -1,3 +1,4 @@
+import httpcore
 import httpx
 import pytest
 
@@ -26,6 +27,17 @@ async def deliver(handler):
         return await WebhookDelivery(client).deliver_webhook(
             report, "https://timeout.invalid/report", timeout_seconds=2
         )
+
+
+@pytest.mark.asyncio
+async def test_httpcore_read_timeout():
+    def handler(request):
+        raise httpcore.ReadTimeout("read timed out")
+
+    result = await deliver(handler)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: read timed out"
 
 
 @pytest.mark.asyncio
