@@ -651,12 +651,40 @@ def _example_config():
     return yaml.safe_load((Path(__file__).resolve().parents[1] / "examples/apprentice.yaml").read_text())
 
 
-def test_factory_scoring_example():
+@pytest.mark.parametrize(("draft", "expected"), [
+    ('{"category":"billing","priority":1}', 0.0),
+    ('{"category":"technical","priority":2}', 1.0),
+])
+def test_factory_scoring_example(tmp_path, monkeypatch, draft, expected):
+    """The shipped example, with the new option off, scores as it did before the option existed.
+
+    A draft wrong in every field scores 0.0 and a draft equal to the final output scores 1.0.
+    """
+    import yaml
+
+    from apprentice.factory import build_from_config
+
     cfg = _example_config()
     assert cfg["strict_structured_match"] is False
-    evaluator = cfg["tasks"][0]["evaluators"][0]
-    assert evaluator["type"] == "structured_match"
-    assert [field["name"] for field in evaluator["match_fields"]] == ["category", "priority"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-test-key")
+    monkeypatch.setattr("apprentice.remote_api_client.create_remote_client", MagicMock())
+    cfg.pop("skill_package", None)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    apprentice = asyncio.run(build_from_config(str(path)))
+    apprentice._training_data_store = MagicMock()
+    server = ApprenticeServer(apprentice, pipeline_interval=9999)
+    body = (
+        '{"skill":"classify_ticket","input":{"text":"test"},"draft_output":' + draft
+        + ',"final_output":{"category":"technical","priority":2}}'
+    )
+
+    status, _ = asyncio.run(_send_request(server, "POST", "/v1/labeled-examples", body))
+
+    assert status == 200
+    apprentice._training_data_store.add_example.assert_called_once()
+    assert apprentice._confidence_engine.get_snapshot("classify_ticket", 1, False).correlation_score == expected
 
 
 @pytest.mark.parametrize(("strict", "case", "expected"), [

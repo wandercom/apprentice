@@ -45,7 +45,7 @@ tasks:
         type: string
         required: true
     evaluators:
-      - type: structured_match
+      - type: exact_match
         match_fields:
           - name: category
             weight: 1.0
