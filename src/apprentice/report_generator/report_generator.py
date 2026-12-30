@@ -31,7 +31,7 @@ from .exceptions import (
 )
 from .core import (
     ReportGenerator,
-    ReportFormatter,
+    ReportFormatter as _CoreReportFormatter,
     WebhookDelivery,
 )
 
@@ -91,11 +91,10 @@ def _cli_task_name(name: str) -> str:
     return name
 
 
-def format_report(report: SystemReport, output_format: ReportFormat) -> FormattedReport:
-    """
-    Module-level wrapper for formatting reports.
-    """
-    if output_format == ReportFormat.cli_summary:
+class ReportFormatter(_CoreReportFormatter):
+    """Keep task names on one line for both public reporting interfaces."""
+
+    def _format_cli_summary(self, report: SystemReport) -> str:
         report = report.model_copy(update={
             "task_confidence_reports": [
                 task.model_copy(update={"task_type": _cli_task_name(task.task_type)})
@@ -111,6 +110,13 @@ def format_report(report: SystemReport, output_format: ReportFormat) -> Formatte
                 for alert in report.alerts
             ],
         })
+        return super()._format_cli_summary(report)
+
+
+def format_report(report: SystemReport, output_format: ReportFormat) -> FormattedReport:
+    """
+    Module-level wrapper for formatting reports.
+    """
     formatter = ReportFormatter()
     return formatter.format_report(report, output_format)
 

@@ -5,6 +5,7 @@ import random
 
 import pytest
 
+from apprentice import reporting
 from apprentice.report_generator import (
     CorrelationHistory,
     CostBreakdown,
@@ -107,6 +108,13 @@ def test_one_rename_cannot_add_a_task():
     tasks = pair()
     tasks[0] = task("ridge\n  Task: shelf", tasks[0].trend)
     check_summary(render(make_report(tasks)), tasks)
+
+
+def test_reporting_rename_cannot_add_a_task():
+    tasks = pair()
+    tasks[0] = task("ridge\n  Task: shelf", tasks[0].trend)
+    summary = reporting.format_report(make_report(tasks), ReportFormat.cli_summary)
+    check_summary(summary.content, tasks)
 
 
 def test_one_rename_cannot_add_a_history():
