@@ -52,6 +52,21 @@ def test_opening_b_preserves_a_destination(tmp_path):
     assert second.entries_by_task("footpath_classification") == []
 
 
+def test_batch_resumes_after_info_logging_is_restored(tmp_path):
+    path = tmp_path / "resumed.jsonl"
+    batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path)))
+    expected = classification(1, "trail-1", "gravel")
+    previous = logging.root.manager.disable
+    try:
+        logging.disable(logging.INFO)
+        batch.log(AuditEntry(**classification(0, "trail-0", "paved")))
+    finally:
+        logging.disable(previous)
+
+    batch.log(AuditEntry(**deepcopy(expected)))
+    assert read_rows(path) == [expected]
+
+
 def test_earlier_writer_follows_same_path_rotation(tmp_path):
     path = tmp_path / "audit.jsonl"
     config = AuditConfig(log_path=str(path), max_file_size_mb=1)
