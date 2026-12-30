@@ -13,7 +13,15 @@ HEADERS = {
 }
 
 
-async def main():
+def report_response(operation: str, response: httpx.Response) -> bool:
+    if not 200 <= response.status_code < 300:
+        print(f"{operation}: {response.status_code} {response.text}")
+        return False
+    print(f"{operation}: {response.status_code} {response.json()}")
+    return True
+
+
+async def main() -> int:
     async with httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS) as client:
         # 1. Emit an event (fire-and-forget)
         event_resp = await client.post("/v1/events", json={
@@ -51,12 +59,13 @@ async def main():
             "skill": "guest_response",
             "feedback_type": "accept",
         })
-        print(f"Feedback: {feedback_resp.status_code} {feedback_resp.json()}")
+        feedback_ok = report_response("Feedback", feedback_resp)
 
         # 4. List skills
         skills_resp = await client.get("/v1/skills")
-        print(f"Skills: {skills_resp.status_code} {skills_resp.json()}")
+        skills_ok = report_response("Skills", skills_resp)
+        return 0 if feedback_ok and skills_ok else 1
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))
