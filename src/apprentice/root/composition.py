@@ -314,6 +314,7 @@ def _parse_config(config_path: str, env: dict) -> dict:
     if not os.path.exists(config_path):
         raise parse_error(f"Config file not found: {config_path}")
 
+    diagnostic = None
     try:
         with open(config_path, "r") as f:
             raw_config = yaml.safe_load(f)
@@ -324,6 +325,7 @@ def _parse_config(config_path: str, env: dict) -> dict:
         diagnostic = "Config parse error"
         if (mark := getattr(e, "problem_mark", None)) is not None:
             diagnostic += f" at line {mark.line + 1}, column {mark.column + 1}"
+    if diagnostic is not None:
         raise parse_error(diagnostic) from None
 
     if raw_config is None:

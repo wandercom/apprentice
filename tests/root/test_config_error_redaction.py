@@ -21,6 +21,7 @@ async def test_config_parse_error_hides_alias_and_keeps_location(tmp_path):
     assert error.failed_phase == InitializationPhase.CONFIG_PARSE
     assert "Config parse error" in error.message
     assert "line 3, column 14" in error.message
+    assert error.__context__ is None
     assert key not in error.message
     assert key not in error.cause
     assert key not in "".join(traceback.format_exception(error))
