@@ -44,13 +44,15 @@ def _retry(fn, retries=3, base_delay=2.0, operation="operation"):
     raise last_exc
 
 
-def _cleanup_work_dir(work_dir: Path, *, known_exists: bool = False) -> None:
-    """Remove the work directory if it exists."""
+def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
     try:
-        if known_exists or work_dir.exists():
+        if work_dir.exists():
             shutil.rmtree(str(work_dir))
+            required = False  # Reporting success is best effort even at startup.
             print(f"[trainer] Cleaned up {work_dir}")
     except Exception as e:
+        if required:
+            _fatal(e, 1)
         print(f"[trainer] Warning: cleanup of {work_dir} failed: {e}", file=sys.stderr)
 
 
@@ -88,9 +90,7 @@ def main(*, exit_on_error: bool = False) -> None:
     num_epochs = int(os.environ.get("NUM_EPOCHS", "3"))
 
     work_dir = Path("/tmp/training")
-
-    if work_dir.exists():
-        _cleanup_work_dir(work_dir, known_exists=True)
+    _cleanup_work_dir(work_dir, required=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     data_path = work_dir / "data.jsonl"
