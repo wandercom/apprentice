@@ -3,7 +3,7 @@
 import math
 import random
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import astuple
+from dataclasses import astuple, dataclass
 from fractions import Fraction
 
 import pytest
@@ -69,3 +69,15 @@ def test_worksheet_reads(seed):
             assert list(map(read, reversed(stories))) == summaries[::-1]
             assert list(map(read, stories)) == summaries
             assert list(pool.map(read, stories * 2)) == summaries * 2
+
+
+def test_subclass_metadata_does_not_affect_scoring():
+    @dataclass(frozen=True)
+    class LabeledWeights(Weights):
+        revision: int = 4
+
+    weights = LabeledWeights(1., 1., 1., 1.)
+    evaluator = JourneyEvaluator(EvaluatorConfig(weights=weights))
+    story = Story([Step("vase", 0.4)])
+    assert evaluator.evaluate(story) == 0.875
+    assert astuple(weights) == (0.25, 0.25, 0.25, 0.25, 4)

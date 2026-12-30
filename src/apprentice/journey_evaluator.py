@@ -35,7 +35,7 @@ class Weights:
     consistency: float
 
     def __post_init__(self):
-        values = {f.name: getattr(self, f.name) for f in fields(self)}
+        values = {f.name: getattr(self, f.name) for f in fields(Weights)}
         for name, value in values.items():
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"All weight components must be finite and strictly positive. {name}={value}")
