@@ -437,7 +437,7 @@ class TrainingDataStore:
                     f"io_error_counts: Cannot read '{counts_path}': {e}"
                 )
         else:
-            self._counts = {}
+            self._load_or_reconcile_counts(counts_path)
 
     def _iter_examples(
         self, task_type: str, split: SplitKind | None = None

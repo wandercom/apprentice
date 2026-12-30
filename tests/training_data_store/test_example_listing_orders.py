@@ -136,6 +136,32 @@ def test_reopen_after_removing_populated_file(tmp_path):
     _exercise(tmp_path, [("append", "alpha"), ("remove", "alpha")])
 
 
+@pytest.mark.parametrize("remove_counts", [False, True], ids=["intact", "missing"])
+def test_append_preserves_other_task_counts(tmp_path, remove_counts):
+    store = _open_store(tmp_path)
+    counts_path = tmp_path / "_counts.json"
+    alpha = TrainingExample(
+        task_type="alpha",
+        input="x",
+        output="A",
+        timestamp="2025-01-01T00:00:00Z",
+        metadata={},
+    )
+    beta = alpha.model_copy(update={"task_type": "beta", "output": "B"})
+    assert store.add_example(alpha).example_count == 1
+    if remove_counts:
+        counts_path.unlink()
+    assert store.add_example(beta).example_count == 1
+
+    assert store.get_task_types() == ["alpha", "beta"]
+    assert json.loads(counts_path.read_text(encoding="utf-8")) == {"alpha": 1, "beta": 1}
+    for example in (alpha, beta):
+        count = store.get_example_count(example.task_type)
+        assert (count.total, count.training, count.validation) == (1, 1, 0)
+        assert store.iter_training_examples(example.task_type) == [example]
+        assert store.iter_validation_examples(example.task_type) == []
+
+
 def test_independent_writers_share_one_task(tmp_path):
     _exercise(tmp_path, [("two_writers", "alpha")])
 
