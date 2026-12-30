@@ -6,7 +6,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from itertools import zip_longest
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 
@@ -212,3 +212,28 @@ def test_concurrent_rotation_preserves_records(tmp_path, writers, size, prefill)
     actual = [row["task_name"] for file in files for row in read_rows(file)]
     assert sorted(actual) == sorted(expected + names)
     assert all(file.stat().st_size <= 1024 * 1024 for file in files)
+
+
+def test_paused_rollover_check_does_not_block_another_file(tmp_path, monkeypatch):
+    first = JsonLinesAuditLogger(AuditConfig(log_path=str(tmp_path / "a.jsonl")))
+    second = JsonLinesAuditLogger(AuditConfig(log_path=str(tmp_path / "b.jsonl")))
+    handler = first._logger.handlers[0]
+    check = handler.shouldRollover
+    paused, resume = Event(), Event()
+
+    def pause(record):
+        paused.set()
+        resume.wait(timeout=10)
+        return check(record)
+
+    monkeypatch.setattr(handler, "shouldRollover", pause)
+    row = classification(0, "trail-0", "paved")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(first.log, AuditEntry(**row))
+        try:
+            assert paused.wait(timeout=5)
+            pool.submit(second.log, AuditEntry(**row)).result(timeout=5)
+            assert read_rows(tmp_path / "b.jsonl") == [row]
+        finally:
+            resume.set()
+        pending.result()

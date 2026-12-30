@@ -1,5 +1,6 @@
 """Audit log component for structured JSON logging of system decisions."""
 
+import fcntl
 import json
 import logging
 import os
@@ -8,7 +9,6 @@ from datetime import datetime, timezone
 from enum import Enum
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from threading import RLock
 from typing import Any, Optional, Protocol
 
 from pydantic import BaseModel, Field, field_validator, ConfigDict
@@ -134,11 +134,11 @@ class _BatchLogger(logging.Logger):
 
 
 class _AuditFileHandler(RotatingFileHandler):
-    # Handler locks are private, but rotation must be atomic across writers.
-    _write_lock = RLock()
-
     def emit(self, record):
-        with self._write_lock:
+        # A sibling lock stays stable when rotation replaces the active file.
+        path = Path(self.baseFilename)
+        with path.with_name(f".{path.name}.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             super().emit(record)
 
     def shouldRollover(self, record):
