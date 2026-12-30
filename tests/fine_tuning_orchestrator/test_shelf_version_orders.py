@@ -28,12 +28,10 @@ def store(tmp_path):
 
 def prepare_version(root, index, example_ids, manifests):
     expected_ids = example_ids.copy()
-    examples = [
-        TrainingExample(
-            example_id=eid, user_prompt=f"Repeat {eid}", assistant_response=eid,
-            collected_at="2025-01-01T00:00:00+00:00", source="test",
-        ) for eid in example_ids
-    ]
+    examples = [TrainingExample(
+        example_id=eid, user_prompt=f"Repeat {eid}", assistant_response=eid,
+        collected_at="2025-01-01T00:00:00+00:00", source="test",
+    ) for eid in example_ids]
     request = FineTuneRequest(run_id=f"b{index}", base_model="toy", training_examples=examples)
     version = LocalNoOpBackend(str(root / "artifacts")).fine_tune(request)
     assert isinstance(version, ModelVersion)
@@ -60,12 +58,10 @@ def fail_save(store, version):
     real_open, real_os_open = open, os.open
     def in_store_directory(file):
         return not isinstance(file, int) and Path(os.fsdecode(file)).parent == store.store_path.parent
-
     def fail_store_write(file, mode="r", *args, **kwargs):
         if any(flag in mode for flag in "wax+") and in_store_directory(file):
             raise OSError("injected store write failure")
         return real_open(file, mode, *args, **kwargs)
-
     def fail_descriptor_write(path, flags, *args, **kwargs):
         if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT) and in_store_directory(path):
             raise OSError("injected store write failure")
@@ -122,6 +118,11 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path, manif
     check_store(store, [first], [second], manifests)
     save_version(store, second)
     check_store(store, [first, second], [], manifests)
+    third = prepare_version(tmp_path, 2, ["p4"], manifests)
+    third.metadata["shape"] = (2, 3)
+    save_version(store, third)
+    fail_save(store, prepare_version(tmp_path, 3, ["p5"], manifests))
+    assert store.get_model_version(third.version_id) == third
 
 
 @pytest.mark.parametrize("revoke", [False, True])
@@ -198,6 +199,7 @@ def test_save_and_reopen_in_directory(tmp_path, manifests, directory):
     try:
         store = ModelVersionStore(str(root / "versions.json"))
         save_version(store, version)
+        assert (root / "versions.json").is_file()
         check_store(store, [version], [], manifests)
     finally:
         if directory == "store":
@@ -227,7 +229,7 @@ def test_save_through_relative_symlink_updates_backing_store(tmp_path, manifests
     link.symlink_to(destination)
     store = ModelVersionStore(str(link))
     save_version(store, second)
-    assert link.is_symlink()
+    assert link.is_symlink() and link.is_file()
     check_store(ModelVersionStore(str(link)), [first, second], [], manifests)
     check_store(store, [first, second], [], manifests)
     check_store(ModelVersionStore(str(tmp_path / "versions.json")), [first, second], [], manifests)
@@ -251,13 +253,11 @@ def test_overlapping_saves_preserve_successes(store, tmp_path, manifests, failur
                 raise OSError("lock unavailable")
             pause()
         original_save(*args)
-
     def delayed_load():
         snapshot = original_load()
         if failure and not paused.is_set():
             pause()
         return snapshot
-
     def pause():
         paused.set()
         assert resume.wait(5)

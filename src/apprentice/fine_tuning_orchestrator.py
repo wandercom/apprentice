@@ -23,9 +23,7 @@ from typing import Any, List, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-# ============================================================================
 # Enums
-# ============================================================================
 
 class FineTuneErrorCategory(str, Enum):
     """Categorization of fine-tuning errors to drive retry and fallback logic."""
@@ -55,9 +53,7 @@ class QuantizationType(str, Enum):
     F16 = "F16"
 
 
-# ============================================================================
 # Data Models
-# ============================================================================
 
 class TrainingExample(BaseModel):
     """A single training example consisting of a user prompt and the desired assistant response, plus metadata for provenance tracking."""
@@ -172,9 +168,7 @@ ModelVersionList = List[ModelVersion]
 TrainingExampleList = List[TrainingExample]
 
 
-# ============================================================================
 # Backend Config Models
-# ============================================================================
 
 class UnslothBackendConfig(BaseModel):
     """Configuration for the Unsloth local LoRA fine-tuning backend."""
@@ -244,9 +238,7 @@ class OrchestratorConfig(BaseModel):
     max_consecutive_failures: int = Field(3, ge=1, le=100)
 
 
-# ============================================================================
 # Internal Data Models
-# ============================================================================
 
 class CommandResult(BaseModel):
     """Result of executing a subprocess command via the CommandRunner protocol."""
@@ -280,9 +272,7 @@ class OllamaRegistration(BaseModel):
     gguf_path: str
 
 
-# ============================================================================
 # Protocol / ABC Interfaces
-# ============================================================================
 
 class FineTuneBackend(ABC):
     """Protocol for fine-tuning backends."""
@@ -357,12 +347,20 @@ class LocalNoOpBackend(FineTuneBackend):
 
 class _VersionFile:
     def __init__(self, path: str):
-        self.store_path = Path(path).resolve()
+        self.store_path = Path(path)
 
     @contextmanager
     def locked(self):
+        # Resolving first can hide a missing directory traversed before "..".
+        for _ in range(40):
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            if not self.store_path.is_symlink():
+                break
+            self.store_path = self.store_path.parent / self.store_path.readlink()
+        else:
+            raise OSError("Too many symbolic links in version store path")
+        self.store_path = self.store_path.resolve()
         parent = self.store_path.parent
-        parent.mkdir(parents=True, exist_ok=True)
         # Coordinate case and Unicode aliases even before the first replacement.
         name = unicodedata.normalize("NFD", self.store_path.name.casefold())
         key = hashlib.sha256(os.fsencode(name)).hexdigest()
@@ -385,7 +383,7 @@ class _VersionFile:
 
     def load(self) -> dict[str, dict]:
         try:
-            with open(self.store_path, "r") as f:
+            with open(self.store_path.resolve(), "r") as f:
                 return json.load(f).get("versions", {})
         except FileNotFoundError:
             return {}
@@ -445,6 +443,10 @@ class ModelVersionStore:
     def _refresh(self) -> None:
         # A delayed read must not overwrite a newer save.
         previous, current = self._versions, self._load()
+        # Keep Python metadata types when the persisted representation is unchanged.
+        for key, record in previous.items():
+            if key in current and json.dumps(record) == json.dumps(current[key]):
+                current[key] = record
         with self._cache_lock:
             if self._versions is previous:
                 self._versions = current
@@ -590,9 +592,7 @@ class FineTuningOrchestrator:
             )
 
 
-# ============================================================================
 # Config Parser
-# ============================================================================
 
 def parse_orchestrator_config(raw_config: dict) -> OrchestratorConfig:
     """Parse and validate the OrchestratorConfig from a YAML configuration dictionary.
