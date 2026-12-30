@@ -95,10 +95,15 @@ async def test_read_timeout_without_message():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("message", ["", " \t\n"])
-async def test_connect_error_without_detail(message):
+@pytest.mark.parametrize("error", [
+    httpx.ConnectError(""),
+    httpx.ConnectError(" \t\n"),
+    httpcore.ConnectError(),
+    httpcore.ConnectError(" \t\n"),
+])
+async def test_connect_error_without_detail(error):
     def handler(request):
-        raise httpx.ConnectError(message)
+        raise error
 
     result = await deliver(handler, task_count=1)
     assert result.status == DeliveryStatus.failure

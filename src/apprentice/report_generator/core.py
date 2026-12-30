@@ -250,7 +250,7 @@ class WebhookDelivery:
 
                 # All other errors are failures
                 detail = str(e)
-                if isinstance(e, httpx.ConnectError) and not detail.strip():
+                if isinstance(e, (httpx.ConnectError, httpcore.ConnectError)) and not detail.strip():
                     detail = "Webhook connection failed"
                 return DeliveryResult(
                     status=DeliveryStatus.failure,
