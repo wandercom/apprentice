@@ -1,5 +1,6 @@
 """Audit history must survive edits to public snapshots (PACT:fb2bb1:phase_manager)."""
 
+from concurrent.futures import ThreadPoolExecutor
 from random import Random
 
 import pytest
@@ -10,6 +11,7 @@ from apprentice.phase_manager import (
     PhaseMetrics,
     PhaseThresholds,
     PhaseTransition,
+    TaskPhaseState,
     TransitionTrigger,
     TrendDirection,
 )
@@ -60,6 +62,38 @@ def test_clearing_state_history_preserves_coaching_event(thresholds):
     state.transition_history.clear()
     assert manager.get_task_phase("A") == Phase.COACHING
     assert manager.get_transition_history("A") == [expected]
+
+
+def test_snapshot_matches_history_during_promotion(thresholds, monkeypatch):
+    manager = PhaseManager(FixedClock())
+    first = manager.evaluate(metrics("A"), thresholds).transition
+    manager.evaluate(metrics("A"), thresholds)
+    before = manager.get_task_state("A")
+    original_copy = TaskPhaseState.model_copy
+    promoted = metrics("A", 0.9, 2)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def promote_during_copy(state, **kwargs):
+            promotion = worker.submit(manager.evaluate, promoted, thresholds)
+            promotion.result(timeout=5)
+            return original_copy(state, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TaskPhaseState, "model_copy", promote_during_copy)
+            snapshot = manager.get_task_state("A")
+
+    after = manager.get_task_state("A")
+    assert after.current_phase == Phase.AUTONOMOUS
+    expected = PhaseTransition(
+        task_id="A",
+        from_phase=Phase.COACHING,
+        to_phase=Phase.AUTONOMOUS,
+        trigger=TransitionTrigger.SUSTAINED_CORRELATION_ABOVE_THRESHOLD,
+        timestamp=FixedClock().now(),
+        metrics_snapshot=promoted,
+    )
+    assert after.transition_history == [first, expected]
+    assert snapshot in (before, after)
 
 
 def replay(samples, thresholds):
