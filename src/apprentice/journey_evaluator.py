@@ -9,7 +9,8 @@ All scoring methods are pure functions with no side effects.
 """
 
 import logging
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, fields
 from typing import Any, Optional
 
 _PACT_KEY = "PACT:journey_evaluator"
@@ -19,10 +20,6 @@ logger = logging.getLogger(__name__)
 def _log(level: str, msg: str, **kwargs) -> None:
     getattr(logger, level)(f"[{_PACT_KEY}] {msg}", **kwargs)
 
-
-# ============================================================================
-# Types
-# ============================================================================
 
 UnitScore = float  # clamped to [0.0, 1.0]
 PositiveFloat = float  # strictly positive
@@ -37,6 +34,19 @@ class Weights:
     backtracking: float
     consistency: float
 
+    def __post_init__(self):
+        values = {f.name: getattr(self, f.name) for f in fields(self)}
+        for name, value in values.items():
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"All weight components must be finite and strictly positive. {name}={value}")
+
+        # Scale before adding so even four maximum floats have a finite total.
+        scale = max(values.values())
+        total = math.fsum(value / scale for value in values.values())
+        for name, value in values.items():
+            # Preserve positivity when an extreme ratio underflows.
+            object.__setattr__(self, name, max(value / scale / total, math.ulp(0.0)))
+
 
 @dataclass(frozen=True)
 class EvaluatorConfig:
@@ -48,38 +58,14 @@ class EvaluatorConfig:
     exclude_consistency_keys: frozenset = field(default_factory=frozenset)
 
     def __post_init__(self):
-        # Handle default weights
         if self.weights is None:
-            w = Weights(0.25, 0.25, 0.25, 0.25)
-            object.__setattr__(self, 'weights', w)
-
-        # If weights is a tuple, convert to Weights
-        if isinstance(self.weights, tuple):
+            object.__setattr__(self, "weights", Weights(1., 1., 1., 1.))
+        elif isinstance(self.weights, tuple):
             if len(self.weights) != 4:
                 raise ValueError("weights tuple must have exactly 4 elements")
-            w = Weights(*self.weights)
-            object.__setattr__(self, 'weights', w)
-
-        # Validate all weights are positive
-        wt = self.weights
-        for name, val in [('goal_completion', wt.goal_completion),
-                          ('step_efficiency', wt.step_efficiency),
-                          ('backtracking', wt.backtracking),
-                          ('consistency', wt.consistency)]:
-            if val <= 0.0:
-                raise ValueError(f"All weight components must be strictly positive. {name}={val}")
-
-        # Normalize weights to sum to 1.0
-        total = wt.goal_completion + wt.step_efficiency + wt.backtracking + wt.consistency
-        if total == 0:
-            raise ValueError("All weight components must be strictly positive.")
-        normalized = Weights(
-            goal_completion=wt.goal_completion / total,
-            step_efficiency=wt.step_efficiency / total,
-            backtracking=wt.backtracking / total,
-            consistency=wt.consistency / total,
-        )
-        object.__setattr__(self, 'weights', normalized)
+            object.__setattr__(self, "weights", Weights(*self.weights))
+        elif not isinstance(self.weights, Weights):
+            object.__setattr__(self, "weights", Weights(*(getattr(self.weights, f.name) for f in fields(Weights))))
 
 
 class Step:
@@ -113,10 +99,6 @@ class JourneyScore:
 
 OptionalEvaluatorConfig = EvaluatorConfig | None
 
-
-# ============================================================================
-# JourneyEvaluator
-# ============================================================================
 
 class JourneyEvaluator:
     """Evaluates a complete Story and returns sub-scores and a composite score.
