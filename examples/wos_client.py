@@ -18,7 +18,11 @@ HEADERS = {
 
 def report_response(operation: str, response: httpx.Response) -> bool:
     if not 200 <= response.status_code < 300:
-        print(f"{operation}: {response.status_code} {response.text}")
+        message = f"{operation}: {response.status_code} {response.text}"
+        try:
+            print(message)
+        except UnicodeEncodeError:
+            print(message.encode("ascii", errors="backslashreplace").decode("ascii"))
         return False
     print(f"{operation}: {response.status_code} {response.json()}")
     return True
