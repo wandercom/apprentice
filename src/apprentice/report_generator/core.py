@@ -4,7 +4,7 @@ Core classes for report generation, formatting, and webhook delivery.
 import json
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpcore
@@ -32,7 +32,7 @@ class ReportGenerator:
     def generate_report(self, config: ReportConfig) -> SystemReport:
         """Generate a complete SystemReport from all data sources."""
         report_id = str(uuid.uuid4())
-        generated_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+        generated_at = datetime.now(timezone.utc)
 
         # Fetch task types from confidence source
         try:
@@ -71,13 +71,14 @@ class ReportGenerator:
 
         # Fetch alerts
         try:
-            alerts = self.audit_source.get_alerts()
+            since = generated_at - timedelta(hours=config.alerts_lookback_hours)
+            alerts = self.audit_source.get_alerts(since)
         except Exception as e:
             raise DataSourceError(f"Audit source unavailable: {e}")
 
         return SystemReport(
             report_id=report_id,
-            generated_at=generated_at,
+            generated_at=generated_at.isoformat().replace('+00:00', 'Z'),
             task_confidence_reports=task_confidence_reports,
             cost_breakdown=cost_breakdown,
             correlation_histories=correlation_histories,
