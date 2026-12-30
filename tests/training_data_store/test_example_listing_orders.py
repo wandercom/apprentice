@@ -112,6 +112,25 @@ def test_append_after_unfinished_line(tmp_path):
     _exercise(tmp_path, [("partial", "alpha"), ("append", "alpha")])
 
 
+@pytest.mark.parametrize("prefix", ["", '{"input":'], ids=["clean", "unfinished"])
+@pytest.mark.parametrize("bulk", [False, True], ids=["single", "batch"])
+def test_append_result_matches_export(tmp_path, prefix, bulk):
+    store = _open_store(tmp_path)
+    path = tmp_path / "alpha.jsonl"
+    path.write_text(prefix, encoding="utf-8")
+    example = TrainingExample(
+        task_type="alpha",
+        input="sample-1-0",
+        output="synthetic",
+        timestamp="2025-01-01T00:00:00Z",
+    )
+    result = store.add_examples([example])[0] if bulk else store.add_example(example)
+
+    assert result.example_count == 1
+    assert result.training_count + result.validation_count == 1
+    assert _differences(tmp_path, store, {"alpha": Counter([example.model_dump_json()])}) == []
+
+
 def test_reopen_after_removing_populated_file(tmp_path):
     _exercise(tmp_path, [("append", "alpha"), ("remove", "alpha")])
 
