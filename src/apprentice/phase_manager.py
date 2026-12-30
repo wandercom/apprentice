@@ -55,6 +55,7 @@ class TrendDirection(str, Enum):
 class TransitionTrigger(str, Enum):
     """Structured reason for a phase transition, used in audit events."""
     EXAMPLE_COUNT_AND_MODEL_READY = "EXAMPLE_COUNT_AND_MODEL_READY"
+    INSUFFICIENT_EXAMPLES_OR_MODEL_UNAVAILABLE = "INSUFFICIENT_EXAMPLES_OR_MODEL_UNAVAILABLE"
     SUSTAINED_CORRELATION_ABOVE_THRESHOLD = "SUSTAINED_CORRELATION_ABOVE_THRESHOLD"
     CORRELATION_BELOW_COACHING_TRIGGER = "CORRELATION_BELOW_COACHING_TRIGGER"
     CORRELATION_BELOW_EMERGENCY_THRESHOLD = "CORRELATION_BELOW_EMERGENCY_THRESHOLD"
@@ -192,11 +193,10 @@ def compute_phase(
         and metrics.local_model_available
     )
 
-    # (3) If insufficient examples or no model → REMOTE_ONLY
     if not has_model_and_examples:
         return PhaseComputationResult(
             phase=Phase.REMOTE_ONLY,
-            trigger=TransitionTrigger.EXAMPLE_COUNT_AND_MODEL_READY,
+            trigger=TransitionTrigger.INSUFFICIENT_EXAMPLES_OR_MODEL_UNAVAILABLE,
         )
 
     # Now we know we have enough examples and a model available
