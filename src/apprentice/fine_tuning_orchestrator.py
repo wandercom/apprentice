@@ -368,7 +368,13 @@ class _VersionFile:
         key = hashlib.sha256(os.fsencode(name)).hexdigest()
         completed = False
         try:
-            with (parent / f".{key}.lock").open("a") as lock:
+            path = parent / f".{key}.lock"
+            try:
+                handle = path.open("a")
+            except PermissionError:
+                # A restrictive umask can leave a readable lock. flock needs no writes.
+                handle = path.open("r")
+            with handle as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 yield
                 completed = True

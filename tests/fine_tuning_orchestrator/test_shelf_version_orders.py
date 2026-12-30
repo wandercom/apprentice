@@ -13,14 +13,17 @@ from unittest.mock import patch
 
 import pytest
 
-from src.fine_tuning_orchestrator import (
-    FineTuneRequest, LocalNoOpBackend, ModelVersion, ModelVersionStore, TrainingExample,
-)
+from src.fine_tuning_orchestrator import FineTuneRequest, LocalNoOpBackend, ModelVersion, ModelVersionStore, TrainingExample
 
 
 @pytest.fixture
 def manifests():
     return {}
+
+
+@pytest.fixture
+def store(tmp_path):
+    return ModelVersionStore(str(tmp_path / "versions.json"))
 
 
 def prepare_version(root, index, example_ids, manifests):
@@ -38,9 +41,7 @@ def prepare_version(root, index, example_ids, manifests):
     manifests[manifest] = expected_ids
     assert json.loads(manifest.read_text())["training_example_ids"] == expected_ids
     assert version.training_example_ids == expected_ids
-    start = "2025-01-02T00:00:00+00:00"
-    end = f"2025-01-02T00:01:{index:02d}+00:00"
-    return version.model_copy(update={"started_at": start, "completed_at": end})
+    return version.model_copy(update={"started_at": "2025-01-02T00:00:00+00:00", "completed_at": f"2025-01-02T00:01:{index:02d}+00:00"})
 
 
 def prepare_pair(tmp_path, manifests):
@@ -92,12 +93,22 @@ def check_store(store, saved, pending, manifests):
                 reader.get_model_version(version.version_id)
 
 
-def test_failed_first_save_leaves_empty_store(tmp_path, manifests):
-    store = ModelVersionStore(str(tmp_path / "versions.json"))
+@pytest.mark.parametrize("read_only_lock", [False, True])
+def test_failed_first_save_leaves_empty_store(store, tmp_path, manifests, read_only_lock):
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
     assert version.version_id == "noop-b0"
-    fail_save(store, version)
+    if read_only_lock:
+        previous = os.umask(0o222)
+        try:
+            with patch("json.dump", side_effect=OSError("write failed")), pytest.raises(OSError, match="write failed"):
+                save_version(store, version)
+        finally:
+            os.umask(previous)
+    else:
+        fail_save(store, version)
     check_store(store, [], [version], manifests)
+    save_version(store, version)
+    check_store(store, [version], [], manifests)
 
 
 @pytest.mark.parametrize("name", ["versions.json", "v" * 250 + ".json"])
@@ -114,8 +125,7 @@ def test_failed_save_preserves_previous_version_and_allows_retry(tmp_path, manif
 
 
 @pytest.mark.parametrize("revoke", [False, True])
-def test_save_preserves_existing_store_permissions(tmp_path, manifests, revoke):
-    store = ModelVersionStore(str(tmp_path / "versions.json"))
+def test_save_preserves_existing_store_permissions(store, tmp_path, manifests, revoke):
     first, second = prepare_pair(tmp_path, manifests)
     save_version(store, first)
     store.store_path.chmod(0o640)
@@ -133,8 +143,7 @@ def test_save_preserves_existing_store_permissions(tmp_path, manifests, revoke):
     check_store(store, [first, second], [], manifests)
 
 
-def test_read_only_store_rejects_save_until_writable(tmp_path, manifests):
-    store = ModelVersionStore(str(tmp_path / "versions.json"))
+def test_read_only_store_rejects_save_until_writable(store, tmp_path, manifests):
     first, second = prepare_pair(tmp_path, manifests)
     save_version(store, first)
     store.store_path.chmod(0o444)
@@ -146,17 +155,15 @@ def test_read_only_store_rejects_save_until_writable(tmp_path, manifests):
     check_store(store, [first, second], [], manifests)
 
 
-def test_retry_preserves_intervening_save_from_another_store(tmp_path, manifests):
-    path = str(tmp_path / "model_versions.json")
-    store, other = ModelVersionStore(path), ModelVersionStore(path)
+def test_retry_preserves_intervening_save_from_another_store(store, tmp_path, manifests):
+    other = ModelVersionStore(str(store.store_path))
     first, second = prepare_pair(tmp_path, manifests)
     fail_save(store, first)
     check_store(store, [], [first], manifests)
-    alias = ModelVersionStore(str(tmp_path / "MODEL_VERSIONS.json"))
+    alias = ModelVersionStore(str(tmp_path / "VERSIONS.json"))
     flock = fcntl.flock
-    with alias._storage.locked(), patch("fcntl.flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB)):
-        with pytest.raises(BlockingIOError):
-            save_version(store, first)
+    with alias._storage.locked(), patch("fcntl.flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB)), pytest.raises(BlockingIOError):
+        save_version(store, first)
     save_version(other, second)
     check_store(other, [second], [first], manifests)
     save_version(store, first)
@@ -165,20 +172,19 @@ def test_retry_preserves_intervening_save_from_another_store(tmp_path, manifests
 
 @pytest.mark.parametrize("search_only", [False, True])
 def test_failed_save_refreshes_records_from_another_store(tmp_path, manifests, search_only):
-    root = tmp_path / "store"
-    store = ModelVersionStore(str(root / "versions.json"))
+    store = ModelVersionStore(str(tmp_path / "store" / "versions.json"))
     first, second = prepare_pair(tmp_path, manifests)
     save_version(ModelVersionStore(str(store.store_path)), first)
     try:
         if search_only:
-            root.chmod(0o100)
+            store.store_path.parent.chmod(0o100)
             with pytest.raises(OSError):
                 save_version(store, second)
         else:
             fail_save(store, second)
         check_store(store, [first], [second], manifests)
     finally:
-        root.chmod(0o700)
+        store.store_path.parent.chmod(0o700)
     save_version(store, second)
     check_store(store, [first, second], [], manifests)
 
@@ -198,8 +204,7 @@ def test_save_and_reopen_in_directory(tmp_path, manifests, directory):
             root.chmod(0o700)
 
 
-def test_lock_close_error_after_commit(tmp_path, manifests):
-    store = ModelVersionStore(str(tmp_path / "versions.json"))
+def test_lock_close_error_after_commit(store, tmp_path, manifests):
     version = prepare_version(tmp_path, 0, ["p1"], manifests)
 
     @contextmanager
@@ -216,9 +221,8 @@ def test_lock_close_error_after_commit(tmp_path, manifests):
 
 @pytest.mark.parametrize("destination", ["versions.json", "missing/../versions.json"])
 def test_save_through_relative_symlink_updates_backing_store(tmp_path, manifests, destination):
-    target = tmp_path / "versions.json"
     first, second = prepare_pair(tmp_path, manifests)
-    save_version(ModelVersionStore(str(target)), first)
+    save_version(ModelVersionStore(str(tmp_path / "versions.json")), first)
     link = tmp_path / "current.json"
     link.symlink_to(destination)
     store = ModelVersionStore(str(link))
@@ -226,7 +230,7 @@ def test_save_through_relative_symlink_updates_backing_store(tmp_path, manifests
     assert link.is_symlink()
     check_store(ModelVersionStore(str(link)), [first, second], [], manifests)
     check_store(store, [first, second], [], manifests)
-    check_store(ModelVersionStore(str(target)), [first, second], [], manifests)
+    check_store(ModelVersionStore(str(tmp_path / "versions.json")), [first, second], [], manifests)
     link.unlink()
     link.symlink_to("rotated.json")
     third = prepare_version(tmp_path, 2, ["p3"], manifests)
@@ -236,8 +240,7 @@ def test_save_through_relative_symlink_updates_backing_store(tmp_path, manifests
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_overlapping_saves_preserve_successes(tmp_path, manifests, failure):
-    store = ModelVersionStore(str(tmp_path / "versions.json"))
+def test_overlapping_saves_preserve_successes(store, tmp_path, manifests, failure):
     first, second = prepare_pair(tmp_path, manifests)
     paused, resume = Event(), Event()
     original_save, original_load = store._save, store._load
@@ -272,16 +275,13 @@ def test_overlapping_saves_preserve_successes(tmp_path, manifests, failure):
 
 
 @pytest.mark.parametrize("seed", range(10))
-def test_version_save_orders(tmp_path, manifests, seed):
+def test_version_save_orders(store, tmp_path, manifests, seed):
     rng = random.Random(seed)
-    store = ModelVersionStore(str(tmp_path / "versions.json"))
     saved, pending = [], []
     batches = [["p1"], ["p2", "p1"], ["p3", "p2", "p4"]]
     for index in range(50):
-        action = rng.choices(
-            ["save", "fail", "retry", "duplicate", "reopen"],
-            weights=[4, 3, 2 if pending else 0, 1 if saved else 0, 1],
-        )[0]
+        weights = [4, 3, 2 if pending else 0, 1 if saved else 0, 1]
+        action = rng.choices(["save", "fail", "retry", "duplicate", "reopen"], weights=weights)[0]
         if action == "reopen":
             store = ModelVersionStore(str(tmp_path / "versions.json"))
         elif action == "duplicate":
