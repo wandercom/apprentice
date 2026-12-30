@@ -1,0 +1,136 @@
+"""Recovery regressions for PACT:339426:training_data_store."""
+
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from random import Random
+from threading import Barrier, Lock
+from unittest.mock import Mock, patch
+
+import pytest
+
+from apprentice import training_data_store as storage
+
+
+def open_store(path):
+    store = storage.TrainingDataStore()
+    store.initialize(storage.TrainingDataStoreConfig(base_dir=str(path), holdout_percentage=0.5))
+    return store
+
+
+def example(number):
+    return storage.TrainingExample(
+        task_type="sample",
+        input=f"item-{number}",
+        output=f"answer-{number}",
+        timestamp="2025-01-01T00:00:00Z",
+    )
+
+
+def check_store(store, expected):
+    training = list(store.iter_training_examples("sample"))
+    validation = list(store.iter_validation_examples("sample"))
+    counts = store.get_example_count("sample")
+    assert Counter(row.model_dump_json() for row in training + validation) == expected
+    assert (counts.training, counts.validation) == (len(training), len(validation))
+    assert counts.total == len(training) + len(validation) == expected.total()
+
+
+def interrupt_and_retry(store, path, row):
+    @contextmanager
+    def interrupt_append(filename, mode, **kwargs):
+        with open(filename, mode, **kwargs) as stream:
+            if mode != "a" or Path(filename) != path / "sample.jsonl":
+                yield stream
+                return
+
+            def partial_write(line):
+                written = stream.write(line[:12])
+                assert written == 12
+                stream.flush()
+                raise OSError("interrupted append")
+
+            writer = Mock(wraps=stream)
+            writer.write.side_effect = partial_write
+            yield writer
+
+    with patch.object(storage, "open", interrupt_append, create=True):
+        with pytest.raises(OSError, match="interrupted append"):
+            store.add_example(row)
+
+    recovered = open_store(path)
+    recovered.add_example(row)
+    return recovered
+
+
+def append_concurrently(path, rows):
+    writers = [open_store(path), open_store(path)]
+    ready = Barrier(2, timeout=5)
+    save_lock = Lock()
+
+    def append(writer, row):
+        save = writer._save_counts
+
+        def synchronized_save():
+            ready.wait()
+            # Isolate lost updates from overlapping writes to the JSON file.
+            with save_lock:
+                save()
+
+        with patch.object(writer, "_save_counts", synchronized_save):
+            writer.add_example(row)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(append, writers, rows))
+    # initialize() would repair the persisted total before we could inspect it.
+    return writers[0]
+
+
+def test_interrupted_append_then_retry(tmp_path):
+    row = example(0)
+    recovered = interrupt_and_retry(open_store(tmp_path), tmp_path, row)
+    check_store(recovered, Counter([row.model_dump_json()]))
+
+
+def test_concurrent_count_updates(tmp_path):
+    rows = [example(0), example(1)]
+    writer = append_concurrently(tmp_path, rows)
+    check_store(writer, Counter(row.model_dump_json() for row in rows))
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_seeded_recovery(tmp_path, seed):
+    rng = Random(seed)
+    actions = rng.choices(
+        ["append", "reopen", "retry", "concurrent"],
+        weights=[6, 2, 1, 1],
+        k=50,
+    )
+    store = open_store(tmp_path)
+    expected = Counter()
+    failures = []
+    for step, action in enumerate(actions, start=1):
+        rows = []
+        if action == "reopen":
+            store = open_store(tmp_path)
+        elif action == "concurrent":
+            rows = [example(2 * step), example(2 * step + 1)]
+            store = append_concurrently(tmp_path, rows)
+        else:
+            row = example(rng.randrange(8))
+            rows = [row]
+            if action == "retry":
+                store = interrupt_and_retry(store, tmp_path, row)
+            else:
+                store.add_example(row)
+
+        expected.update(row.model_dump_json() for row in rows)
+        try:
+            check_store(store, expected)
+        except AssertionError as error:
+            # Exercise the entire trace even when an early action loses data.
+            failures.append(f"step {step} ({action}): {error}")
+
+    if failures:
+        pytest.fail(f"seed {seed}, {len(failures)} failed checks, first failure at {failures[0]}")
