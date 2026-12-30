@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -379,12 +380,16 @@ class ModelVersionStore:
             except (IOError, json.JSONDecodeError) as e:
                 raise IOError(f"IOError reading model version store: {e}")
 
-    def _save(self) -> None:
-        """Persist versions to disk."""
+    def _save(self, versions: dict[str, dict]) -> None:
+        """Replace the store only after the complete snapshot closes successfully."""
         try:
             self.store_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.store_path, 'w') as f:
-                json.dump({'versions': self._versions}, f, indent=2)
+            with NamedTemporaryFile(
+                mode="w", dir=self.store_path.parent, delete_on_close=False
+            ) as f:
+                json.dump({"versions": versions}, f, indent=2)
+                f.close()
+                Path(f.name).replace(self.store_path)
         except IOError as e:
             raise IOError(f"IOError writing model version to disk: {e}")
 
@@ -404,8 +409,9 @@ class ModelVersionStore:
         if model_version.version_id in self._versions:
             raise ValueError(f"Duplicate version_id: {model_version.version_id}")
 
-        self._versions[model_version.version_id] = model_version.model_dump()
-        self._save()
+        versions = {**self._versions, model_version.version_id: model_version.model_dump()}
+        self._save(versions)
+        self._versions = versions
 
     def get_model_version(self, version_id: str) -> ModelVersion:
         """Retrieve a specific ModelVersion by its version_id.
