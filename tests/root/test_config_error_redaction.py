@@ -24,3 +24,18 @@ async def test_config_parse_error_hides_alias_and_keeps_location(tmp_path):
     assert key not in error.message
     assert key not in error.cause
     assert key not in "".join(traceback.format_exception(error))
+
+
+async def test_config_parse_error_without_location_hides_input(tmp_path):
+    config = tmp_path / "config.yaml"
+    key = "FAKE-PLUM-42"
+    config.write_text(f"api_key: {key}\x00\n", encoding="utf-8")
+
+    with pytest.raises(InitializationError) as caught:
+        await initialize_composition_root(str(config), env={})
+
+    error = caught.value
+    assert error.failed_phase == InitializationPhase.CONFIG_PARSE
+    assert error.message == "Config parse error"
+    assert key not in error.cause
+    assert key not in "".join(traceback.format_exception(error))
