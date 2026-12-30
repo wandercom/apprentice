@@ -14,6 +14,7 @@ import json
 import logging
 import signal
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -858,9 +859,8 @@ def execute_ingest(ingest_args: IngestArgs, config_path: str) -> dict:
     if not examples:
         return {"status": "empty", "count": 0, "message": "No examples found in file"}
 
-    results = store.add_examples(examples)
-    total = sum(r.example_count for r in results)
-    tasks_loaded = {r.task_type: r.example_count for r in results}
+    store.add_examples(examples)
+    tasks_loaded = dict(Counter(example.task_type for example in examples))
 
     return {
         "status": "ok",
