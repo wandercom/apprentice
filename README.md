@@ -160,7 +160,7 @@ When running `apprentice serve`, the following endpoints are available:
 
 ## Configuration
 
-Save this standalone example as `apprentice.yaml` and set `ANTHROPIC_API_KEY` in your environment. Each task has its own training minimum, evaluator, and confidence thresholds. The daily and monthly spending limits cover both tasks. Adjust the token costs to match your provider's rates.
+Save this standalone example as `apprentice.yaml`. The loader reads separate thresholds for each task and a shared budget of $10 per day and $150 per month. Before making requests, set `ANTHROPIC_API_KEY` in your environment and adjust the token costs to match your provider's rates.
 
 ```yaml
 provider:
@@ -172,9 +172,7 @@ local_model: {endpoint: "http://localhost:11434", model_name: "llama3.1:8b"}
 
 tasks:
   - task_name: classify_ticket
-    prompt_template: |
-      Classify this ticket. Return JSON with string fields "category" and "priority".
-      Ticket: {text}
+    prompt_template: 'Classify this ticket. Return compact JSON with "category" then "priority" as strings. Ticket: {text}'
     input_schema: [{name: text, type: string}]
     output_schema: [{name: category, type: string}, {name: priority, type: string}]
     evaluators:
@@ -184,14 +182,11 @@ tasks:
     thresholds: {local_ready: 0.70, local_only: 0.85}
 
   - task_name: extract_entities
-    prompt_template: |
-      Extract named entities. Return JSON with a comma-separated string in "entities".
-      Text: {text}
+    prompt_template: 'Extract named entities. Return compact JSON with a comma-separated "entities" string. Text: {text}'
     input_schema: [{name: text, type: string}]
     output_schema: [{name: entities, type: string}]
     evaluators:
-      - type: semantic_similarity
-        semantic_model: all-MiniLM-L6-v2
+      - type: exact_match
         match_fields: [{name: entities}]
     min_training_examples: 100
     thresholds: {local_ready: 0.75, local_only: 0.90}
@@ -207,7 +202,13 @@ audit: {log_path: .apprentice/audit.log}
 training_data: {storage_dir: .apprentice/training_data/}
 ```
 
-To start the HTTP server locally, run `apprentice --config apprentice.yaml serve --host 127.0.0.1 --port 8787`. See [`examples/apprentice.yaml`](examples/apprentice.yaml) for more options.
+To start the HTTP server locally, run `apprentice --config apprentice.yaml serve --host 127.0.0.1 --port 8787`.
+
+- **Phase changes** use the first task's settings for both tasks (50 examples, `local_ready` 0.70 and `local_only` 0.85). The loader reads the settings for `extract_entities` (100 examples, 0.75 and 0.90), but the server does not apply them.
+- **Scoring** uses `exact_match` for both tasks. The loader requires `match_fields`, but the evaluator ignores them and compares the raw output strings. Equivalent JSON can score zero if whitespace or key order differs.
+- **Fine-tuning** with `local_lora` is simulated. The server writes run metadata to `manifest.json` without training a model.
+
+See [`examples/apprentice.yaml`](examples/apprentice.yaml) for more options.
 
 ### External Skill Packages
 
