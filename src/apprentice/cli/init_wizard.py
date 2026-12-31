@@ -9,6 +9,13 @@ import sys
 from io import StringIO
 from pathlib import Path
 
+import yaml
+
+
+def _quote_name(name: str) -> str:
+    """Escape controls and Unicode line breaks before YAML can fold them."""
+    return yaml.safe_dump(name, default_style='"', allow_unicode=False, width=sys.maxsize).rstrip()
+
 
 def _prompt(label: str, default: str = "") -> str:
     """Prompt user with optional default value."""
@@ -128,15 +135,17 @@ def run_wizard(output_path: str = "./apprentice.yaml") -> str:
 
     input_schema_lines = []
     for f in input_field_list:
-        input_schema_lines.append(f'    - name: {f}\n      type: string\n      required: true')
+        input_schema_lines.append(f'    - name: {_quote_name(f)}\n      type: string\n      required: true')
 
     output_schema_lines = []
     for f in output_field_list:
-        output_schema_lines.append(f'    - name: {f}\n      type: string\n      required: true')
+        output_schema_lines.append(f'    - name: {_quote_name(f)}\n      type: string\n      required: true')
 
     match_fields_lines = []
     for f in match_field_list:
-        match_fields_lines.append(f'        - name: {f}\n          weight: 1.0\n          case_sensitive: true')
+        match_fields_lines.append(
+            f"        - name: {_quote_name(f)}\n          weight: 1.0\n          case_sensitive: true"
+        )
 
     # Indent prompt template for YAML block scalar
     pt_lines = prompt_template.split("\n")
@@ -162,7 +171,7 @@ local_model:
   health_check_path: /health
 
 tasks:
-  - task_name: {task_name}
+  - task_name: {_quote_name(task_name)}
     prompt_template: |2
 {pt_yaml}
     input_schema:
