@@ -1107,7 +1107,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         output = format_output(result, args.global_flags.json_mode)
         print(output, file=sys.stdout)
 
-        return 0
+        return 1 if isinstance(result, RunResult) and not result.success else 0
 
     except KeyboardInterrupt:
         # User pressed Ctrl+C
