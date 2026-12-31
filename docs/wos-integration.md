@@ -79,10 +79,17 @@ and structure of both a dotted key like `contact.PHONE` and a nested object like
 In text, the client replaces callbacks such as `202‑555‑0142` (nonbreaking
 hyphens), `+44 (0)20 7946 0142` and `+1 (202) 555-0142x17` with one token each.
 It keeps the surrounding text and punctuation, even in `请回电12025550142。`.
-It also looks for numbers supplied in phone fields in either request. For
-example, if `metadata.phone` is `5550142`, it masks `5550142` in the ticket
-text and recommendation context while leaving other seven-digit references
-alone. These patterns cover common formats and can miss others.
+For local callbacks, the client compares the digits in phone fields from
+either request with those in the ticket text and recommendation context.
+For example, whether `metadata.phone` is `5550142` or `"555-0142"`, the client
+masks `5550142`, `555-0142` and `555.0142` while keeping unrelated seven-digit
+references. It matches the main number separately from the extension, so
+`5550142x17` and `555-0142 ext. 17` each become a single token. These patterns
+cover common formats and can miss others.
+
+The client replaces each email address separately, including addresses
+separated by `，`, `、` or `/`. In `导出失败，demo@example.invalid`, it keeps
+`导出失败，` so the model can still classify the issue.
 
 The client also scans JSON keys. A recipient address such as `回信@demo.invalid`
 becomes a token. Its role (such as `cc`) stays intact even when the domain ends

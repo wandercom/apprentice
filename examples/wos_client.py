@@ -12,6 +12,7 @@ from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unicodedata import category
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
@@ -106,14 +107,20 @@ def _sensitive_fields(sample: Path) -> set[str]:
 
 
 def _phone_pattern(callbacks: set[str]) -> str:
-    """Match common formats and literal callbacks from either request."""
-    sep = r"[\s.\u2010-\u2015\u2212-]?"
-    international = rf"\+(?:\d{{1,3}}{sep}\(0\){sep})?\d(?:{sep}\d){{7,14}}"
-    grouped = rf"(?:(?:\+\d{{1,3}}|1){sep})?(?:\(\d{{2,4}}\)|\d{{3}}){sep}\d{{3,4}}{sep}\d{{4}}"
-    # Match known local numbers without masking unrelated seven-digit references.
-    numbers = [international, grouped, *map(re.escape, sorted(callbacks, key=len, reverse=True))]
-    extension = r"(?:\s*(?i:x|ext(?:ension)?\.?|#)\s*\d+)?"
-    return rf"(?<!\d)(?:{'|'.join(numbers)}){extension}(?!\d)"
+    """Recognize common formats and known callbacks from either request."""
+    sep = r"[\s.\u2010-\u2015\u2212-]"
+    international = rf"\+(?:\d{{1,3}}{sep}?\(0\){sep}?)?\d(?:{sep}?\d){{7,14}}"
+    grouped = rf"(?:(?:\+\d{{1,3}}|1){sep}?)?(?:\(\d{{2,4}}\)|\d{{3}}){sep}?\d{{3,4}}{sep}?\d{{4}}"
+    extension = r"\s*(?i:x|ext(?:ension)?\.?|#)\s*\d+"
+    # Only allow shorter numbers when the digits match a supplied callback.
+    numbers = [international, grouped]
+    for callback in sorted(callbacks, key=len, reverse=True):
+        if len(re.findall(r"\d", callback)) >= 7:
+            numbers.append(re.escape(callback))
+        digits = re.findall(r"\d", re.sub(rf"(?<=\d){extension}$", "", callback))
+        if 7 <= len(digits) <= 15:
+            numbers.append((sep + "*").join(digits))
+    return rf"(?<!\d)(?:{'|'.join(numbers)})(?:{extension})?(?!\d)"
 
 
 def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict, dict]:
@@ -124,8 +131,12 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     keys: list[str] = []
     sensitive_paths: set[str] = set()
     callbacks: set[str] = set()
-    # Match up to mailbox delimiters so Unicode combining marks stay with the address.
-    local_char = r'[^\s@()<>\[\]:;,"\\]'
+    # Reject non-finite numbers and lone surrogates in either body before posting.
+    bodies = json.dumps((event, request), allow_nan=False, ensure_ascii=False)
+    bodies.encode("utf-8")
+    # Treat Unicode punctuation as delimiters without splitting combining marks in mailboxes.
+    punctuation = "".join(c for c in set(bodies) if not c.isascii() and category(c).startswith("P"))
+    local_char = rf'[^\s@()<>\[\]:;,"\\/{punctuation}]'
     email = rf"(?<!{local_char}){local_char}+@[\w.-]+\.[^\W\d_]{{2,}}"
 
     def prepare(value: Any, parent: str = "", key: str = "") -> Any:
@@ -137,9 +148,7 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
         if (normalized in fields or leaf in fields) and not re.fullmatch(email, key):
             sensitive_paths.add(path)
             if leaf in {"phone", "phonenumber", "mobile", "telephone"} and isinstance(value, (str, int)):
-                number = str(value).strip()
-                if len(re.findall(r"\d", number)) >= 7:
-                    callbacks.add(number)
+                callbacks.add(str(value).strip())
             if value is not None and not isinstance(value, str):
                 return json.dumps(value, sort_keys=True)
         if isinstance(value, dict):
@@ -156,11 +165,7 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     # The tokenizer only scans values. Scan keys as free text in the same
     # registry, keeping original paths intact for sensitive-field matching.
     data[""] = keys
-    context = MiddlewareContext(
-        request_id=request.get("request_id") or "",
-        task_name=request["skill"],
-        input_data=data,
-    )
+    context = MiddlewareContext(request_id=request.get("request_id") or "", task_name=request["skill"], input_data=data)
     patterns = {"email": email, "phone": _phone_pattern(callbacks)}
     policy = PIITokenizerConfig(
         enabled_entity_types=[kind for kind in PIITokenizerConfig().enabled_entity_types if kind not in patterns],
@@ -193,16 +198,12 @@ def load_requests(config_path: Path | None) -> tuple[dict, dict]:
         config = json.loads(config_path.read_text(encoding="utf-8"))
         if not isinstance(config, dict):
             raise ValueError("expected a JSON object")
-        event = config.get("event")
-        request = config.get("recommendation")
+        event, request = config.get("event"), config.get("recommendation")
         if not isinstance(event, dict) or not isinstance(request, dict):
             raise ValueError("expected event and recommendation objects")
         for body, field in ((event, "event_type"), (request, "skill")):
             if not isinstance(body.get(field), str) or not body[field].strip():
                 raise ValueError(f"expected a non-empty {field}")
-            # Check both bodies before posting the event. The JSON decoder accepts
-            # non-finite numbers and escaped lone surrogates that HTTPX can't send.
-            json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
         if not isinstance(request.get("context"), dict):
             raise ValueError("expected a recommendation.context object")
         fields = _sensitive_fields(Path(__file__).with_name("apprentice.yaml"))
@@ -225,9 +226,7 @@ def load_requests(config_path: Path | None) -> tuple[dict, dict]:
             "skill": "guest_response",
             "context": {
                 "conversation_id": "conv-demo-1",
-                "recent_messages": [
-                    {"role": "guest", "text": "When is check-in time?"},
-                ],
+                "recent_messages": [{"role": "guest", "text": "When is check-in time?"}],
             },
             "request_id": "req-demo-1",
         },
