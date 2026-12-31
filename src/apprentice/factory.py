@@ -279,6 +279,7 @@ class RouterAuditAdapter:
                 "total_latency_ms": entry.total_latency_ms,
                 "is_degraded": entry.is_degraded,
                 "is_fallback": entry.is_fallback,
+                "error_detail": entry.error_detail,
             },
         )
         self._logger.log(audit_entry)

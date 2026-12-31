@@ -228,6 +228,7 @@ class AuditLogger(Protocol):
 
 class StandInGate(Protocol):
     """Protocol for the optional record of what a stand-in may answer."""
+    unavailable: bool  # A check may have been lost, so no answer is routine.
     def check_due(self) -> bool: ...
     def any_working(self, task: str) -> bool: ...
     def kind_of(self, task: str, answer: str, request: dict) -> Optional[str]: ...
@@ -444,6 +445,9 @@ class RequestRouter:
             else:
                 result = await self._execute_routing(request, decision)
 
+            if result.is_degraded and self.stand_in is not None:
+                error_detail = "stand_in_record_unavailable: checks aren't being kept"
+
             # Record spend
             await self.budget_manager.record_spend(result.total_cost_usd)
 
@@ -468,6 +472,7 @@ class RequestRouter:
                 result = result.model_copy(update={
                     "response": result.remote_response,
                     "actual_action": RoutingAction.BOTH_RETURN_REMOTE,
+                    "is_degraded": self.stand_in.unavailable,
                 })
                 if self.config.enable_audit_logging:
                     await self._log_audit_safe(build_audit_entry(request, decision, result, "stand_in_withdrawn"))
@@ -753,7 +758,7 @@ class RequestRouter:
             is_coaching_sample=decision.is_coaching_sample,
             total_cost_usd=sum(r.cost for r in (local_response, remote_response) if r is not None),
             total_latency_ms=(asyncio.get_event_loop().time() - start_time) * 1000,
-            is_degraded=False,
+            is_degraded=gate.unavailable,
             is_fallback=False,
             local_response=local_response,
             remote_response=remote_response,

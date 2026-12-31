@@ -62,7 +62,7 @@ class StandInGate:
         self._records: dict[_Key, dict] = {}
         self._tries: dict[tuple[str, str], int] = {}
         self._answers: OrderedDict[str, _Key] = OrderedDict()
-        self._stopped = False
+        self.unavailable = False  # The record can't be trusted, so nothing is earned.
         self._owes_warning = False
         self._catch_up()
 
@@ -179,7 +179,7 @@ class StandInGate:
 
     def _works(self, key: _Key) -> bool:
         record = self._records.get(key)
-        return not self._stopped and record is not None and self._state(record) == "working"
+        return not self.unavailable and record is not None and self._state(record) == "working"
 
     def _state(self, record: dict) -> str:
         if record["state"] != "working":
@@ -208,7 +208,7 @@ class StandInGate:
         try:
             self._must_save(key, "waits", case_id=request_id, **waiting._asdict())
         except (OSError, ValueError):
-            pass  # Already logged. The costly answer must still go out.
+            pass  # The costly answer still goes out, marked as degraded.
 
     def _check(self, key: _Key, case_id: str, right: bool, settled_by: str) -> Standing:
         self._refuse_self_marking(key.version, settled_by)
@@ -220,11 +220,11 @@ class StandInGate:
         if self._owes_warning:
             self._warn_others()
         try:
-            if not self._stopped and self._ledger.has_news():
+            if not self.unavailable and self._ledger.has_news():
                 with self._turn():
                     pass
         except (OSError, ValueError):
-            self._stopped = True
+            self.unavailable = True
             logger.exception("The stand-in's record failed, so nothing counts as earned")
 
     def _warn_others(self) -> None:
@@ -238,7 +238,7 @@ class StandInGate:
 
     @contextmanager
     def _turn(self) -> Iterator[None]:
-        if self._stopped:
+        if self.unavailable:
             raise OSError("the stand-in's record failed earlier; repair it and restart")
         ready = False
         try:
@@ -251,7 +251,7 @@ class StandInGate:
                 ready = True
                 yield
         finally:
-            self._stopped = self._stopped or not ready
+            self.unavailable = self.unavailable or not ready
 
     def _save(self, key: _Key, event: str, undo: bool = False, **details: object) -> None:
         entry = {"event": event, "at": self._now(), **key._asdict(), "in_front": self._rules.in_front, **details}
@@ -264,7 +264,7 @@ class StandInGate:
             with self._turn():
                 self._save(key, event, **details)
         except (OSError, ValueError):
-            self._stopped = True
+            self.unavailable = True
             # The case itself may hold somebody's message, so it stays out of the log.
             kept = {name: details[name] for name in ("case_id", "right", "settled_by") if name in details}
             logger.exception("Nothing counts as earned now. Not saved: %s", json.dumps([event, key, kept]))

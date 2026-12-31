@@ -201,6 +201,32 @@ def test_live_a_full_disk_never_blocks_the_costly_answer(tmp_path, monkeypatch):
     assert not app.stand_in.any_working(TASK)
 
 
+def test_live_a_check_lost_with_its_mark_shows_until_the_others_know(tmp_path, monkeypatch):
+    world = World(answer("billing"), answer("technical"))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in={}))
+    app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
+    other = asyncio.run(build(tmp_path, monkeypatch, world, stand_in={})).stand_in
+    logged = []
+    monkeypatch.setattr(app._router.audit_logger._logger, "log", logged.append)
+
+    def full(*_):
+        raise OSError("no space left")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("os.pwrite", full)
+        [lost] = ask(app)
+        # Nothing could be written, so the others can't know yet.
+        assert other.works(TASK, "billing", LOCAL)
+    [later] = ask(app)
+
+    for result in (lost, later):
+        assert "technical" in result.output["content"]
+        assert result.status.value == "degraded"
+    assert [entry.details["is_degraded"] for entry in logged] == [True, True]
+    assert all("stand_in_record_unavailable" in entry.details["error_detail"] for entry in logged)
+    assert not other.works(TASK, "billing", LOCAL)
+
+
 @pytest.mark.parametrize("setting", ["kind_field", "request_field", "match_fields"])
 def test_the_kind_must_be_a_field_the_task_has(tmp_path, monkeypatch, setting):
     config = yaml.safe_load(EXAMPLE.read_text())
