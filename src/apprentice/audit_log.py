@@ -82,7 +82,7 @@ class AuditEntry(BaseModel):
     def to_json_line(self) -> str:
         """Serialize this AuditEntry to a single-line compact JSON string.
         
-        Uses Pydantic's model_dump_json() with no indentation.
+        Preserves Pydantic's JSON conversions before sorting keys recursively.
         Does not include a trailing newline character.
         The output is deterministic for a given entry (sorted keys).
         
@@ -93,12 +93,8 @@ class AuditEntry(BaseModel):
             ValueError: If details dict contains non-JSON-serializable value
         """
         try:
-            # model_dump_json produces compact JSON by default
-            json_str = self.model_dump_json()
-            # Ensure no newlines (should not be present in compact JSON)
-            if '\n' in json_str:
-                json_str = json_str.replace('\n', '')
-            return json_str
+            row = json.loads(self.model_dump_json())
+            return json.dumps(row, sort_keys=True, separators=(",", ":"))
         except (TypeError, ValueError) as e:
             raise ValueError(f"Details dict contains non-JSON-serializable value: {e}")
 
