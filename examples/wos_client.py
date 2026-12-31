@@ -60,7 +60,7 @@ async def main(
                 "role": "GUEST",
             },
         })
-        write_message(output, f"Event: {event_resp.status_code} {event_resp.json()}")
+        event_ok = report_response("Event", event_resp, output)
 
         # 2. Get a recommendation
         rec_resp = await client.post("/v1/recommendations", json={
@@ -91,7 +91,7 @@ async def main(
         # 4. List skills
         skills_resp = await client.get("/v1/skills")
         skills_ok = report_response("Skills", skills_resp, output)
-        return 0 if feedback_ok and skills_ok else 1
+        return 0 if event_ok and feedback_ok and skills_ok else 1
 
 
 if __name__ == "__main__":
