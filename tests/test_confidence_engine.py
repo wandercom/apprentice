@@ -1518,3 +1518,30 @@ def test_strict_config_names_task_before_nested_validation():
             "strict_structured_match": True,
             "tasks": [{"task_name": "shape", "evaluators": [{"type": "structured_match"}]}],
         })
+
+
+def test_looking_at_the_status_adds_no_evidence(tmp_path):
+    from apprentice.evaluators import ExactMatchEvaluator
+
+    config = ConfidenceEngineConfig(
+        window_size=10, max_window_age_seconds=3600.0, trend_sensitivity=0.1, trend_window_size=3,
+        task_evaluator_configs={"task_a": {"evaluator_type": "exact_match"}},
+        phase_thresholds={"phase1_to_phase2_example_count": 1, "phase2_to_phase3_correlation": 0.9, "sustained_windows": 3,
+                          "coaching_trigger": 0.7, "emergency_threshold": 0.3},
+        persistence_dir=str(tmp_path),
+    )
+    engine = ConfidenceEngine(config, {"exact_match": ExactMatchEvaluator()})
+
+    def look():
+        return engine.get_snapshot("task_a", example_count=5, local_model_available=True)
+
+    engine.record_comparison("task_a", "in", "same", "same")
+    first = look()
+    assert [look().phase for _ in range(5)] == [first.phase] * 5
+    assert look().consecutive_windows_above_threshold == 1
+
+    for _ in range(2):
+        engine.record_comparison("task_a", "in", "same", "same")
+        last = look()
+    assert last.consecutive_windows_above_threshold == 3
+    assert last.phase != first.phase

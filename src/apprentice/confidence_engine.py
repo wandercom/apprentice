@@ -195,6 +195,9 @@ class ConfidenceEngine:
         # Internal state: consecutive windows above threshold counters
         self._consecutive_windows_counters: dict[str, int] = {}
 
+        # Tasks compared since their last snapshot. Looking twice isn't more evidence.
+        self._newly_compared: set[str] = set()
+
         # Internal state: previous score map for shift detection
         self._previous_scores: dict[str, float] = {}
 
@@ -337,6 +340,7 @@ class ConfidenceEngine:
                 evaluation_score=score,
             )
             self._windows[task_id].add(pair_input)
+            self._newly_compared.add(task_id)
 
             return EvaluationOutcome(
                 task_id=task_id,
@@ -425,10 +429,11 @@ class ConfidenceEngine:
         phase_threshold_dict.setdefault("sustained_windows", 3)
         phase_threshold_dict.setdefault("cooldown_windows", 0)
         phase_thresholds = PhaseThresholds(**phase_threshold_dict)
-        if aggregate.mean_score is not None and aggregate.mean_score >= phase_thresholds.phase2_to_phase3_correlation:
-            consecutive_windows += 1
-        else:
+        if aggregate.mean_score is None or aggregate.mean_score < phase_thresholds.phase2_to_phase3_correlation:
             consecutive_windows = 0
+        elif task_id in self._newly_compared:
+            consecutive_windows += 1
+        self._newly_compared.discard(task_id)
         self._consecutive_windows_counters[task_id] = consecutive_windows
 
         metrics = PhaseMetrics(

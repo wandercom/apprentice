@@ -280,6 +280,8 @@ class RouterAuditAdapter:
                 "is_degraded": entry.is_degraded,
                 "is_fallback": entry.is_fallback,
                 "error_detail": entry.error_detail,
+                "check_due": entry.is_coaching_sample,
+                "both_answered": bool(entry.local_model_id and entry.remote_model_id),
             },
         )
         self._logger.log(audit_entry)
