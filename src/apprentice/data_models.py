@@ -129,15 +129,15 @@ class ConfidenceSnapshot(BaseModel):
                 return (value + (target - offset)).replace(tzinfo=timezone(target))
         return value.isoformat()  # No whole-minute offset can keep this instant in years 1–9999.
 
-    @field_validator("last_updated", mode="before")
+    @field_validator("last_updated", mode="before")  # JSON and all-string records both need explicit parsing.
     def parse_json_timestamp(cls, value: Any, info: ValidationInfo) -> Any:
-        if not isinstance(value, str) or (info.mode != "json" and info.context is not cls._decoded_json):
+        if not isinstance(value, str) or (info.mode == "python" and info.context is not cls._decoded_json):
             return value
         if "+23:59:" in value or "-23:59:" in value:
             parsed = datetime.fromisoformat(value)
             if cls.serialize_last_updated(parsed) == value:  # Only accept the exact overflow fallback.
                 return parsed
-        return cls._timestamp_adapter.validate_json(json.dumps(value), strict=True) if info.mode == "json" else value
+        return value if info.mode == "python" else cls._timestamp_adapter.validate_json(json.dumps(value), strict=True)
 
 AuditEntry = _model("AuditEntry", "Frozen Pydantic model representing a single auditable decision.", _date("timestamp"),
     _nonempty("request_id"), _dicts("metadata"), extra="forbid", timestamp=datetime, request_id=str, task_id=TaskId,

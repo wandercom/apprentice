@@ -7,7 +7,14 @@ from random import Random
 import pytest
 from pydantic import ValidationError
 
-from src.data_models import ConfidenceSnapshot, Phase, deserialize_model, serialize_model, validate_model
+from src.data_models import (
+    ConfidenceSnapshot,
+    Phase,
+    create_confidence_snapshot,
+    deserialize_model,
+    serialize_model,
+    validate_model,
+)
 
 
 def _direct(card):
@@ -142,3 +149,22 @@ def test_caller_context_cannot_relax_strict_timestamp_validation(boundary_snapsh
     with pytest.raises(ValidationError) as exc:
         ConfidenceSnapshot.model_validate(fields, strict=True, context="decoded_json")
     assert [error["loc"] for error in exc.value.errors()] == [("last_updated",)]
+
+
+def _from_strings(card):
+    row = json.loads(card.model_dump_json(), parse_int=str, parse_float=str)
+    return ConfidenceSnapshot.model_validate_strings(row)
+
+
+@pytest.mark.parametrize("score", [0.0, 0.5, 0.75, 1.0])
+@pytest.mark.parametrize("sample_count", [0, 1])
+@pytest.mark.parametrize("offset_minutes", [0, 330, -240])
+def test_factory_snapshot_from_strings(score, sample_count, offset_minutes):
+    zone = timezone(timedelta(minutes=offset_minutes))
+    noon = datetime(2025, 1, 6, 12, tzinfo=UTC)
+    card = create_confidence_snapshot("seed", score, sample_count, 0.5, 0.75, last_updated=noon.astimezone(zone))
+    _check_card(_from_strings(card), card)
+
+
+def test_boundary_snapshot_from_strings(boundary_snapshot):
+    assert _from_strings(boundary_snapshot) == boundary_snapshot
