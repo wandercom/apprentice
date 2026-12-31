@@ -76,6 +76,8 @@ It preserves the spelling and structure of both a dotted key like `contact.PHONE
 and a nested object like `{"contact": {"Phone": 2025550142}}`.
 In ticket text, it replaces callbacks such as `12025550142`, `+44 20 7946 0142`
 and `+1 (202) 555-0142x17` with one token each, including any extension.
+In `请回电12025550142。`, for example, it masks the number and keeps the
+surrounding text and punctuation. No spaces are needed around the number.
 These patterns cover common formats and can miss others.
 
 The client also scans JSON keys. An email address used as a recipient key

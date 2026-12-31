@@ -272,28 +272,28 @@ class TestClientConfig(unittest.TestCase):
     None, "+1 (202) 555-0142", "(202) 555-0142", "202 555 0142", "202-555-0142",
     "+1 (202) 555-0142x17", "2025550142X17", "202-555-0142 ext. 17", "12025550142", "+44 20 7946 0142",
 ])
-def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback):
+@pytest.mark.parametrize("message", [" Please call {}.", "请回电{}。", "{}可以吗？", "请回电{}谢谢。"])
+def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback, message):
     path, demo = documented_config(tmp_path)
     address, recipient = "demo@example.invalid", "copy@example.invalid"
     fields = {name: f"synthetic-{name}" for name in offline_app._real_config.pii.sensitive_fields}
     phone_keys = ("phone", "contact.phone", "Phone", "contact.PHONE", "phone_number", "mobile", "telephone")
     fields.update(dict.fromkeys(phone_keys, phone), secret="synthetic-secret")
     metadata = {**fields, "recipients": {recipient: "cc"}, "contact": {"PhOnE": phone, "attempts": 2}}
-    suffix = f" Please call {callback}." if callback else ""
+    suffix = message.format(callback) if callback else ""
     ticket = {"metadata": metadata, "text": f"How do I change the sign-in address {address}?{suffix}"}
     demo["event"]["payload"]["input"] = demo["recommendation"]["context"] = ticket
-    path.write_text(json.dumps(demo), encoding="utf-8")
+    path.write_text(json.dumps(demo, ensure_ascii=False), encoding="utf-8")
     server = ApprenticeServer(offline_app)
     assert run_demo(path, lambda request: handle_request(server, request)) == 0
     (example,) = offline_app._training_data_store.iter_training_examples(demo["recommendation"]["skill"])
-    assert address not in example.input and str(phone) not in example.input
+    assert all(str(value) not in example.input for value in (address, phone, callback) if value is not None)
     stored = json.loads(example.input)
     assert stored["metadata"].keys() == metadata.keys()
     assert stored["metadata"]["contact"] == {"PhOnE": stored["metadata"]["phone"], "attempts": 2}
     assert stored["metadata"]["recipients"] == {TokenRegistry().tokenize(recipient, "email"): "cc"}
     assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", stored["metadata"][name]) for name in fields)
-    if callback == phone:
-        assert stored["text"].endswith(f' Please call {stored["metadata"]["phone"]}.')
-    elif callback:
-        assert re.search(r" Please call <PII:phone:[0-9a-f]+>\.$", stored["text"])
+    if callback:
+        token = stored["metadata"]["phone"] if callback == phone else TokenRegistry().tokenize(callback, "phone")
+        assert stored["text"].endswith(message.format(token))
     offline_app.run.assert_awaited_once_with(demo["recommendation"]["skill"], stored)

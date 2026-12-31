@@ -139,8 +139,9 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     international = r"\+\d(?:[\s.-]?\d){7,14}"
     grouped = r"(?:(?:\+\d{1,3}|1)[\s.-]?)?(?:\(\d{2,4}\)|\d{3})[\s.-]?\d{3,4}[\s.-]?\d{4}"
     extension = r"(?:\s*(?i:x|ext(?:ension)?\.?|#)\s*\d+)?"
-    # Match the entire callback before the built-in matcher can split it.
-    phone_pattern = rf"(?<!\w)(?:{international}|{grouped}){extension}\b"
+    # A callback can touch letters in unspaced text. Guard against matching
+    # only part of a longer digit sequence without requiring word boundaries.
+    phone_pattern = rf"(?<!\d)(?:{international}|{grouped}){extension}(?!\d)"
     policy = PIITokenizerConfig(
         enabled_entity_types=[kind for kind in PIITokenizerConfig().enabled_entity_types if kind != "phone"],
         sensitive_fields=sorted(sensitive_paths),
