@@ -756,6 +756,11 @@
           Point at a remote API and a local model. Apprentice handles the rest: data collection,
           fine-tuning, phase transitions, quality monitoring.
         </p>
+        <p>
+          For the library example, copy <code>apprentice.yaml</code> and <code>skill-package.yaml</code>
+          from <code>examples/</code> to your working directory. Configure your provider in
+          <code>apprentice.yaml</code>, then run the Python code inside an async function.
+        </p>
         <p style="margin-top: 24px;">
           <a href="https://github.com/jmcentire/apprentice" class="btn btn-primary">View on GitHub</a>
         </p>
@@ -767,11 +772,13 @@
 <span class="code-comment"># As a library</span>
 <span class="code-keyword">from</span> apprentice <span class="code-keyword">import</span> Apprentice
 
-app = <span class="code-keyword">await</span> Apprentice.<span class="code-func">create</span>(<span class="code-string">"apprentice.yaml"</span>)
-response = <span class="code-keyword">await</span> app.<span class="code-func">run</span>(<span class="code-string">"classify_ticket"</span>, {
-    <span class="code-string">"text"</span>: <span class="code-string">"Payment didn't go through"</span>
-})
-<span class="code-comment"># response.source → "local" or "remote"</span>
+app = <span class="code-keyword">await</span> Apprentice.<span class="code-func">from_config</span>(<span class="code-string">"apprentice.yaml"</span>)
+<span class="code-keyword">async with</span> app:
+    response = <span class="code-keyword">await</span> app.<span class="code-func">run</span>(<span class="code-string">"classify_ticket"</span>, {
+        <span class="code-string">"text"</span>: <span class="code-string">"My payment didn't go through"</span>,
+    })
+    print(response.output)
+    print(response.source.value)  <span class="code-comment"># "local" or "remote"</span>
 
 <span class="code-comment"># As a CLI</span>
 <span class="code-cmd">apprentice serve</span> config.yaml

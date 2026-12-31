@@ -37,21 +37,20 @@ The confidence engine doesn't trust the local model by default. It earns trust t
 pip install apprentice-ai
 ```
 
+Copy [`apprentice.yaml`](examples/apprentice.yaml) and [`skill-package.yaml`](examples/skill-package.yaml)
+to your working directory. Configure your provider in `apprentice.yaml`, then run
+this code inside an async function.
+
 ```python
 from apprentice import Apprentice
 
-app = await Apprentice.create("apprentice.yaml")
-
-# Routing is automatic — you don't choose the model
-response = await app.run("classify_ticket", {
-    "text": "My payment didn't go through",
-    "metadata": {"source": "email"}
-})
-
-print(response.result)   # {"category": "billing", "priority": 2}
-print(response.source)   # "local" or "remote" or "dual"
-
-await app.close()
+app = await Apprentice.from_config("apprentice.yaml")
+async with app:
+    response = await app.run("classify_ticket", {
+        "text": "My payment didn't go through",
+    })
+    print(response.output)
+    print(response.source.value)  # "local" or "remote"
 ```
 
 ## How It Works
