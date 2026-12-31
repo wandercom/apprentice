@@ -1,6 +1,4 @@
-"""
-Core classes for report generation, formatting, and webhook delivery.
-"""
+"""Core classes for report generation, formatting, and webhook delivery."""
 import asyncio
 import json
 import time
@@ -14,14 +12,7 @@ import anyio
 import httpcore
 import httpx
 
-from .models import (
-    SystemReport,
-    ReportConfig,
-    FormattedReport,
-    ReportFormat,
-    DeliveryResult,
-    DeliveryStatus,
-)
+from .models import SystemReport, ReportConfig, FormattedReport, ReportFormat, DeliveryResult, DeliveryStatus
 from .exceptions import DataSourceError, EmptyReportError, FormattingError
 
 
@@ -186,10 +177,13 @@ class WebhookDelivery:
         self._pending = set()
 
     async def _post(self, url, data, timeout, deadline):
-        async def post():
+        async def post(waiter=None):
             # Scheduling delays can consume the entire budget before dispatch.
             if anyio.current_time() >= deadline:
                 raise TimeoutError
+            # Task.cancel() cancels the awaited future before the caller can run cleanup.
+            if waiter is not None and waiter.cancelled():
+                raise asyncio.CancelledError
             # Check completion here, before unrelated callbacks can delay the waiter.
             try:
                 response = await self.client.post(url, json=data, timeout=timeout)
@@ -209,23 +203,29 @@ class WebhookDelivery:
         # A transport may suppress cancellation. Stop waiting independently
         # and keep ownership of the POST until its cleanup finishes.
         if loop is not None:
-            task = loop.create_task(post())
+            waiter = loop.create_future()
+            task = loop.create_task(post(waiter))
             self._pending.add(task)
 
             def finished(done):
                 self._pending.discard(done)
                 if not done.cancelled():
                     done.exception()  # Observe errors even after the caller leaves.
+                if not waiter.done():
+                    waiter.set_result(None)
 
             task.add_done_callback(finished)
             try:
-                completed, _ = await asyncio.wait({task}, timeout=deadline - anyio.current_time())
-                if not completed:
-                    raise TimeoutError
-                return task.result()
+                async with asyncio.timeout_at(deadline):
+                    await waiter
+            except TimeoutError:
+                # A timely POST still counts if another callback delayed the waiter.
+                if not task.done():
+                    raise
             finally:
                 if not task.done():
                     task.cancel()
+            return task.result()
 
         import trio
 

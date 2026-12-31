@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 import time
 from importlib.util import find_spec
@@ -10,19 +11,16 @@ import pytest
 
 from apprentice.report_generator.core import WebhookDelivery
 from apprentice.report_generator.models import (
-    CorrelationHistory,
-    CostBreakdown,
-    DeliveryStatus,
-    SystemReport,
-    TaskConfidenceReport,
-    TrendDirection,
+    CorrelationHistory, CostBreakdown, DeliveryStatus, SystemReport, TaskConfidenceReport, TrendDirection,
 )
+
+REPORT_ID = "fc139501-d173-4921-8974-91a39eda6a5b"
 
 
 async def deliver(handler, *, task_count=0, timeout_seconds=2):
     tasks = [f"task-{i}" for i in range(task_count)]
     report = SystemReport(
-        report_id="fc139501-d173-4921-8974-91a39eda6a5b",
+        report_id=REPORT_ID,
         generated_at="2026-01-01T00:00:00Z",
         task_confidence_reports=[
             TaskConfidenceReport(
@@ -32,12 +30,9 @@ async def deliver(handler, *, task_count=0, timeout_seconds=2):
             for task in tasks
         ],
         cost_breakdown=CostBreakdown(
-            total_remote_spend="0.00",
-            estimated_local_savings="0.00",
+            total_remote_spend="0.00", estimated_local_savings="0.00",
             cost_per_task=dict.fromkeys(tasks, "0.00"),
-            budget_limit="10.00",
-            budget_remaining="10.00",
-            budget_utilization_pct=0.0,
+            budget_limit="10.00", budget_remaining="10.00", budget_utilization_pct=0.0,
         ),
         correlation_histories=[
             CorrelationHistory(task_type=task, windows_requested=1, windows_available=0, windows=[])
@@ -79,15 +74,12 @@ async def test_large_report_write_timeout_without_message():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error_type", "message"),
-    [
-        (httpcore.WriteTimeout, "write stalled"),
-        (httpcore.ReadTimeout, "read timed out"),
-        (httpcore.ConnectTimeout, "dial stalled"),
-        (httpcore.PoolTimeout, "pool busy"),
-    ],
-)
+@pytest.mark.parametrize(("error_type", "message"), [
+    (httpcore.WriteTimeout, "write stalled"),
+    (httpcore.ReadTimeout, "read timed out"),
+    (httpcore.ConnectTimeout, "dial stalled"),
+    (httpcore.PoolTimeout, "pool busy"),
+])
 async def test_httpcore_timeouts(error_type, message):
     error = error_type(message)
     handler = AsyncMock(side_effect=error) if error_type is httpcore.WriteTimeout else raising(error)
@@ -96,15 +88,12 @@ async def test_httpcore_timeouts(error_type, message):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error_type", "message", "task_count"),
-    [
-        (httpcore.ConnectError, "connection refused", 0),
-        (httpcore.ConnectError, "DNS lookup failed for timeout.invalid", 0),
-        (httpx.ConnectError, "DNS lookup failed for timeout.invalid", 1),
-        (httpx.ConnectError, "  connection reset by peer  ", 1),
-    ],
-)
+@pytest.mark.parametrize(("error_type", "message", "task_count"), [
+    (httpcore.ConnectError, "connection refused", 0),
+    (httpcore.ConnectError, "DNS lookup failed for timeout.invalid", 0),
+    (httpx.ConnectError, "DNS lookup failed for timeout.invalid", 1),
+    (httpx.ConnectError, "  connection reset by peer  ", 1),
+])
 async def test_connection_failure_preserves_detail(error_type, message, task_count):
     result = await deliver(raising(error_type(message)), task_count=task_count)
     assert result.status == DeliveryStatus.failure
@@ -113,20 +102,13 @@ async def test_connection_failure_preserves_detail(error_type, message, task_cou
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "task_count", "limit"),
-    [
-        (httpcore.ConnectTimeout(""), 0, 2),
-        (httpcore.ConnectTimeout(), 0, 2),
-        (httpcore.ConnectTimeout(), 1, 2),
-        (httpcore.ConnectTimeout(), 1, 7),
-        (httpcore.PoolTimeout(""), 0, 2),
-        (httpcore.PoolTimeout(), 0, 2),
-        (httpcore.PoolTimeout(), 1, 2),
-        (httpcore.PoolTimeout(), 1, 7),
-        (httpx.ReadTimeout(""), 0, 2),
-    ],
-)
+@pytest.mark.parametrize(("error", "task_count", "limit"), [
+    (httpcore.ConnectTimeout(""), 0, 2), (httpcore.ConnectTimeout(), 0, 2),
+    (httpcore.ConnectTimeout(), 1, 2), (httpcore.ConnectTimeout(), 1, 7),
+    (httpcore.PoolTimeout(""), 0, 2), (httpcore.PoolTimeout(), 0, 2),
+    (httpcore.PoolTimeout(), 1, 2), (httpcore.PoolTimeout(), 1, 7),
+    (httpx.ReadTimeout(""), 0, 2),
+])
 async def test_timeout_without_message(error, task_count, limit):
     assert_timeout(await deliver(raising(error), task_count=task_count, timeout_seconds=limit), limit)
 
@@ -149,13 +131,10 @@ async def test_connect_error_without_detail(error):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [httpx.ReadError, httpx.RemoteProtocolError])
-@pytest.mark.parametrize(
-    "message",
-    [
-        "", "   ", " \t\n", "\u200b", "\ufe0f", "\u2800", "\u3164",
-        "\u115f \u1160\u200b\uffa0", "  connection reset by peer  ",
-    ],
-)
+@pytest.mark.parametrize("message", [
+    "", "   ", " \t\n", "\u200b", "\ufe0f", "\u2800", "\u3164",
+    "\u115f \u1160\u200b\uffa0", "  connection reset by peer  ",
+])
 async def test_webhook_read_failure(error_type, message):
     for count in (0, 1):
         result = await deliver(raising(error_type(message)), task_count=count)
@@ -163,6 +142,27 @@ async def test_webhook_read_failure(error_type, message):
         assert result.http_status_code == 0
         expected = message if message == "  connection reset by peer  " else error_type.__name__
         assert result.error_message == expected
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_dispatch_sends_only_on_manual_retry():
+    report_ids = []
+
+    def handler(request):
+        report_ids.append(json.loads(request.content)["report_id"])
+        return httpx.Response(204)
+
+    job = asyncio.create_task(deliver(handler, task_count=1, timeout_seconds=5))
+    asyncio.get_running_loop().call_soon(job.cancel, "withdrawn")
+    with pytest.raises(asyncio.CancelledError) as cancelled:
+        await job
+    assert cancelled.value.args == ("withdrawn",)
+    assert report_ids == []
+
+    retry = await deliver(handler, task_count=1, timeout_seconds=5)
+    assert retry.status == DeliveryStatus.success
+    assert retry.http_status_code == 204
+    assert report_ids == [REPORT_ID]
 
 
 @pytest.mark.asyncio
