@@ -233,14 +233,14 @@ class TestConfidenceEngineInit:
         # Error should indicate empty registry
         assert exc_info.value is not None
 
-    def test_init_error_missing_evaluator_for_task(
-        self, make_engine, valid_config
-    ):
-        """Raises when task references evaluator type not in registry."""
-        # task_a needs 'exact_match', but we only provide 'semantic_similarity'
-        wrong_registry = {"semantic_similarity": MagicMock()}
-        with pytest.raises(Exception):
-            make_engine(config=valid_config, evaluator_registry=wrong_registry)
+    @pytest.mark.parametrize("missing", ["exact_match", "structured_match"])
+    def test_init_error_missing_evaluator_for_task(self, make_engine, valid_config, missing):
+        available = "semantic_similarity" if missing == "exact_match" else "exact_match"
+        if missing == "structured_match":
+            task = valid_config.task_evaluator_configs["task_a"]
+            task["labeled_params"] = {"strict_structured_match": True, "match_fields": ["a"]}
+        with pytest.raises(ValueError, match=f"task_a.*{missing}"):
+            make_engine(config=valid_config, evaluator_registry={available: MagicMock()})
 
     def test_init_error_empty_task_evaluator_configs(
         self, make_engine, valid_phase_thresholds,
@@ -1482,12 +1482,12 @@ class TestInvariants:
         assert snapshot.phase == "REMOTE_ONLY"
 
 
+@pytest.mark.parametrize("source", ["params", "labeled_params"])
 @pytest.mark.parametrize("fields", [{}, {"match_fields": []}])
-def test_strict_structured_task_requires_fields(valid_config, fields):
-    params = {"strict_structured_match": True, **fields}
-    config = valid_config.model_copy(update={"task_evaluator_configs": {
-        "shape": {"evaluator_type": "structured_match", "params": params},
-    }})
+def test_strict_structured_task_requires_fields(valid_config, source, fields):
+    task = {"evaluator_type": "structured_match", "params": {"match_fields": ["a"]}}
+    task[source] = {"strict_structured_match": True, **fields}
+    config = valid_config.model_copy(update={"task_evaluator_configs": {"shape": task}})
     with pytest.raises(ValueError, match="shape.*match_fields"):
         ConfidenceEngine(config, {"structured_match": MagicMock()})
 

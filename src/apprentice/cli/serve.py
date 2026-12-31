@@ -495,16 +495,15 @@ class ApprenticeServer:
             return
 
         ce = getattr(self._apprentice, "_confidence_engine", None)
-        cfg = getattr(self._apprentice, "_real_config", None)
+        select_fields = getattr(ce, "labeled_match_fields", None)
+        names = select_fields(task_name) if callable(select_fields) else None
         comparison_fields = {}
-        if ce is not None and getattr(cfg, "strict_structured_match", False) is True:
-            names = ce.labeled_match_fields(task_name)
-            if names is not None:
-                try:
-                    comparison_fields = _comparison_fields(body, names)
-                except InvalidOperation:
-                    await self._send_response(writer, 400, {"error": "Comparison number out of range"})
-                    return
+        if names:
+            try:
+                comparison_fields = _comparison_fields(body, names)
+            except InvalidOperation:
+                await self._send_response(writer, 400, {"error": "Comparison number out of range"})
+                return
 
         try:
             from apprentice.training_data_store import TrainingExample

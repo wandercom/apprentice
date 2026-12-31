@@ -2,10 +2,17 @@
 
 import asyncio
 import json
-import pytest
-from unittest.mock import AsyncMock, MagicMock
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+import yaml
+
+from apprentice import Apprentice, build_from_config
 from apprentice.cli.serve import ApprenticeServer, SecurityConfig
+from apprentice.confidence_engine import ConfidenceEngine
+from apprentice.evaluators import StructuredMatchEvaluator
 from apprentice.package_runtime import PackageRuntimeState
 from apprentice.skill_package import SkillPackage
 
@@ -31,7 +38,7 @@ def _build_mock_apprentice():
     # Confidence engine
     a._confidence_engine = MagicMock()
     a._confidence_engine.record_comparison = MagicMock()
-    a._confidence_engine.labeled_match_fields.return_value = list("abcd")
+    a._confidence_engine.labeled_match_fields.return_value = None
     snap = MagicMock()
     snap.correlation_score = 0.85
     snap.phase = "COACHING"
@@ -594,199 +601,192 @@ class TestAuth:
         assert status == 200
 
 
-@pytest.mark.parametrize("strict", [False, True])
-async def test_labeled_example_structured_score(strict):
-    from apprentice.evaluators import StructuredMatchEvaluator, TaskEvaluatorConfig, TaskResponse
+def _example_config():
+    cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "examples/apprentice.yaml").read_text())
+    cfg["provider"].update(api_base_url="https://remote.invalid", api_key="", model="remote")
+    cfg["local_model"].update(endpoint="http://local.invalid", model_name="local")
+    cfg["finetuning"]["model_base"] = "local"
+    cfg.pop("skill_package", None)
+    return cfg
 
-    apprentice = _build_mock_apprentice()
-    apprentice._real_config.strict_structured_match = strict
+
+def _shape_config(strict):
+    cfg = _example_config()
+    if strict is None:
+        del cfg["strict_structured_match"]
+    else:
+        cfg["strict_structured_match"] = strict
+    task = cfg["tasks"][0]
+    task["task_name"] = "shape"
+    task["output_schema"] = [{"name": key, "type": "string", "required": True} for key in "abcde"]
+    task["evaluators"] = [{"type": "structured_match", "match_fields": [{"name": key} for key in "abcd"]}]
+    return cfg
+
+
+def _build_example(tmp_path, monkeypatch, cfg):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("apprentice.factory.os", SimpleNamespace(environ={}))
+    monkeypatch.setattr("apprentice.remote_api_client.create_remote_client", MagicMock())
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    apprentice = asyncio.run(build_from_config(str(path)))
+    apprentice._training_data_store = MagicMock(wraps=apprentice._training_data_store)
+    return apprentice
+
+
+def _check_score(apprentice, body, expected, route="/v1/labeled-examples"):
+    """Exercise the real engine and inspect the comparison recorded by the HTTP handler."""
     server = ApprenticeServer(apprentice, pipeline_interval=9999)
+    engine = apprentice._confidence_engine
+    with patch.object(engine, "record_comparison", wraps=engine.record_comparison) as record:
+        status, _ = asyncio.run(_send_request(server, "POST", route, body))
+    task = (json.loads(body) if isinstance(body, str) else body)["skill"]
+    snapshot = engine.get_snapshot(task, 1, False)
+    comparisons = 0 if expected is None else 1
+    assert status == (400 if expected is None else 200)
+    assert snapshot.correlation_score == expected
+    assert snapshot.sample_count == record.call_count == comparisons
+    store = apprentice._training_data_store
+    stored = comparisons if route == "/v1/labeled-examples" else 0
+    assert store.add_example.call_count == store.get_example_count(task).total == stored
+    return record.call_args.kwargs if record.called else None
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("task", ["shape", "group:shape"])
+def test_labeled_example_structured_score(tmp_path, monkeypatch, strict, task):
+    apprentice = _build_example(tmp_path, monkeypatch, _shape_config(strict))
     draft = {"a": 1, "b": 2, "c": 3, "d": 4}
     final = {**draft, "d": 5}
-    status, _ = await _send_request(server, "POST", "/v1/labeled-examples", {
-        "skill": "shape", "draft_output": draft, "final_output": final,
-    })
-    assert status == 200
-    args = apprentice._confidence_engine.record_comparison.call_args.kwargs
+    body = {"skill": task, "draft_output": draft, "final_output": final}
+    args = _check_score(apprentice, body, 0.75 if strict else 1.0)
+    assert args.get("labeled_example", False) is strict
     if strict:
         assert args["local_fields"] == draft
         assert args["remote_fields"] == final
     else:
         assert "local_fields" not in args and "remote_fields" not in args
 
-    def response(side):
-        return TaskResponse(
-            task_id="shape", timestamp="2025-01-01T00:00:00Z",
-            output=args[f"{side}_output"], fields=args.get(f"{side}_fields", {}),
-        )
 
-    config = TaskEvaluatorConfig(
-        evaluator_type="structured_match", match_fields=list(final), strict_structured_match=strict,
-    )
-    result = StructuredMatchEvaluator().evaluate(response("local"), response("remote"), config)
-    assert result.score == (0.75 if strict else 1.0)
-
-
-async def test_strict_labeled_example_preserves_decimal_precision():
-    apprentice = _build_mock_apprentice()
-    apprentice._real_config.strict_structured_match = True
-    server = ApprenticeServer(apprentice, pipeline_interval=9999)
+def test_strict_labeled_example_preserves_decimal_precision(tmp_path, monkeypatch):
+    apprentice = _build_example(tmp_path, monkeypatch, _shape_config(True))
     # Send raw JSON so the client cannot round the two numbers before the POST.
     body = (
         '{"skill":"shape","draft_output":{"a":1,"b":2,"c":3,"d":9007199254740992.0},'
         '"final_output":{"a":1,"b":2,"c":3,"d":9007199254740993.0}}'
     )
-    status, _ = await _send_request(server, "POST", "/v1/labeled-examples", body)
-    assert status == 200
-    args = apprentice._confidence_engine.record_comparison.call_args.kwargs
+    args = _check_score(apprentice, body, 0.75)
     assert args["local_fields"]["d"] == 9007199254740992
     assert args["remote_fields"]["d"] == 9007199254740993
 
 
-def _example_config():
-    from pathlib import Path
-
-    import yaml
-
-    return yaml.safe_load((Path(__file__).resolve().parents[1] / "examples/apprentice.yaml").read_text())
-
-
-def _example_server(tmp_path, monkeypatch, cfg):
-    import yaml
-
-    from apprentice.factory import build_from_config
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-test-key")
-    monkeypatch.setattr("apprentice.remote_api_client.create_remote_client", MagicMock())
-    cfg.pop("skill_package", None)
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(cfg))
-    apprentice = asyncio.run(build_from_config(str(path)))
-    apprentice._training_data_store = MagicMock()
-    server = ApprenticeServer(apprentice, pipeline_interval=9999)
-    return apprentice, server
-
-
-@pytest.mark.parametrize(("strict", "groups", "expected"), [
-    (True, [["category"], ["priority"]], 0.5),
-    (True, [["priority"], ["category"]], 0.5),
-    (True, [["category", "priority"]], 0.5),
-    (True, [["category"], ["category", "priority"]], 0.5),
-    (False, [["category"], ["priority"]], 1.0),
-])
+@pytest.mark.parametrize(
+    ("strict", "groups", "expected"),
+    [
+        (True, [["category"], ["priority"]], 0.5),
+        (True, [["priority"], ["category"]], 0.5),
+        (True, [["category", "priority"]], 0.5),
+        (True, [["category"], ["category", "priority"]], 0.5),
+        (False, [["category"], ["priority"]], 1.0),
+    ],
+)
 def test_labeled_structured_evaluators(tmp_path, monkeypatch, strict, groups, expected):
     cfg = _example_config()
     cfg["strict_structured_match"] = strict
     cfg["tasks"][0]["evaluators"] = [
-        {"type": "structured_match", "match_fields": [{"name": name} for name in group]}
-        for group in groups
+        {"type": "structured_match", "match_fields": [{"name": name} for name in group]} for group in groups
     ]
-    apprentice, server = _example_server(tmp_path, monkeypatch, cfg)
-    body = (
-        '{"skill":"classify_ticket","draft_output":{"category":"billing"},'
-        '"final_output":{"category":"billing"}}'
-    )
-
-    status, _ = asyncio.run(_send_request(server, "POST", "/v1/labeled-examples", body))
-
-    assert status == 200
-    assert apprentice._confidence_engine.get_snapshot("classify_ticket", 1, False).correlation_score == expected
+    answer = {"category": "billing"}
+    body = {"skill": "classify_ticket", "draft_output": answer, "final_output": answer}
+    _check_score(_build_example(tmp_path, monkeypatch, cfg), body, expected)
 
 
-@pytest.mark.parametrize(("draft", "expected"), [
-    ('{"category":"billing","priority":1}', 0.0),
-    ('{"category":"technical","priority":2}', 1.0),
-])
-def test_factory_scoring_example(tmp_path, monkeypatch, draft, expected):
-    """The shipped example, with the new option off, scores as it did before the option existed.
-
-    A draft wrong in every field scores 0.0 and a draft equal to the final output scores 1.0.
-    """
+@pytest.mark.parametrize("category,priority,expected", [("billing", 1, 0.0), ("technical", 2, 1.0)])
+def test_factory_scoring_example(tmp_path, monkeypatch, category, priority, expected):
+    """The shipped example still scores by exact output equality."""
     cfg = _example_config()
     assert cfg["strict_structured_match"] is False
-    apprentice, server = _example_server(tmp_path, monkeypatch, cfg)
-    body = (
-        '{"skill":"classify_ticket","input":{"text":"test"},"draft_output":' + draft
-        + ',"final_output":{"category":"technical","priority":2}}'
-    )
-
-    status, _ = asyncio.run(_send_request(server, "POST", "/v1/labeled-examples", body))
-
-    assert status == 200
-    apprentice._training_data_store.add_example.assert_called_once()
-    assert apprentice._confidence_engine.get_snapshot("classify_ticket", 1, False).correlation_score == expected
+    body = {
+        "skill": "classify_ticket",
+        "input": {"text": "test"},
+        "draft_output": {"category": category, "priority": priority},
+        "final_output": {"category": "technical", "priority": 2},
+    }
+    _check_score(_build_example(tmp_path, monkeypatch, cfg), body, expected)
 
 
-@pytest.mark.parametrize(("strict", "case", "expected"), [
-    (True, "ignored", 0.75),
-    (True, "unused_output", 0.75),
-    (True, "invalid_field", None),
-    (True, "ordinary", 0.75),
-    (True, "decimal", 0.75),
-    (False, "ordinary", 1.0),
-    (True, "missing", 0.75),
-    (False, "missing", 1.0),
-    (True, "secondary", 1.0),
-    (True, "exact_first", 0.75),
-    (True, "semantic_similarity", 1.0),
-    (True, "feedback", 1.0),
-    (False, "feedback", 1.0),
-])
+@pytest.mark.parametrize("source", ["factory", "injected", "params"])
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("case", ["wrong", "missing", "draft_missing", "final_missing", "exact", "feedback"])
+def test_injected_structured_scoring(tmp_path, monkeypatch, source, strict, case):
+    apprentice = _build_example(tmp_path, monkeypatch, _shape_config(strict))
+    engine = apprentice._confidence_engine
+    if source == "params":
+        params = {"match_fields": list("abcd"), "strict_structured_match": strict}
+        task = {"evaluator_type": "structured_match", "params": params}
+        config = engine._config.model_copy(update={"task_evaluator_configs": {"shape": task}})
+        engine = ConfidenceEngine(config, {"structured_match": StructuredMatchEvaluator()})
+    if source != "factory":
+        apprentice = Apprentice(
+            apprentice._config,
+            config_loader=apprentice._config_loader,
+            confidence_engine=engine,
+            training_data_store=apprentice._training_data_store,
+        )
+    if case == "feedback":
+        body = {"request_id": "req-1", "skill": "shape", "feedback_type": "accept"}
+        _check_score(apprentice, body, 1.0, "/v1/feedback")
+        return
+
+    draft = {"a": 1, "b": 2, "c": 3, "d": 4}
+    final = {**draft, "d": 5 if case == "wrong" else 4}
+    if case in ("missing", "draft_missing"):
+        del draft["d"]
+    if case in ("missing", "final_missing"):
+        del final["d"]
+    body = {"skill": "shape", "draft_output": draft, "final_output": final}
+    _check_score(apprentice, body, 0.75 if strict and case != "exact" else 1.0)
+
+
+@pytest.mark.parametrize(
+    ("strict", "case", "expected"),
+    [
+        (True, "ordinary", 0.75),
+        (False, "ordinary", 1.0),
+        (None, "ordinary", 1.0),
+        (True, "ignored", 0.75),
+        (True, "unused_output", 0.75),
+        (True, "unused_nonzero", 0.75),
+        (True, "invalid_field", None),
+        (True, "decimal", 0.75),
+        (True, "tiny", 0.75),
+        (True, "secondary", 1.0),
+        (True, "exact_first", 0.75),
+        (True, "semantic_similarity", 1.0),
+    ],
+)
 def test_factory_scoring(tmp_path, monkeypatch, strict, case, expected):
-    import yaml
-
-    from apprentice.factory import build_from_config
-
-    cfg = _example_config()
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-test-key")
-    monkeypatch.setattr("apprentice.remote_api_client.create_remote_client", MagicMock())
-    cfg.pop("skill_package", None)
-    cfg["strict_structured_match"] = strict
-    task = cfg["tasks"][0]
-    task["task_name"] = "shape"
-    task["output_schema"] = [{"name": key, "type": "string", "required": True} for key in "abcde"]
-    primary = {"type": "structured_match", "match_fields": [{"name": key} for key in "abcd"]}
-    task["evaluators"] = [primary]
+    cfg = _shape_config(strict)
+    evaluators = cfg["tasks"][0]["evaluators"]
     if case == "secondary":
-        task["evaluators"].append({"type": "exact_match", "match_fields": [{"name": "e"}]})
+        evaluators.append({"type": "exact_match", "match_fields": [{"name": "e"}]})
     if case == "exact_first":
-        task["evaluators"].insert(0, {"type": "exact_match", "match_fields": [{"name": "e"}]})
+        evaluators.insert(0, {"type": "exact_match", "match_fields": [{"name": "e"}]})
     if case == "semantic_similarity":
-        primary.update(type=case, semantic_model="fake")
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(cfg))
-    apprentice = asyncio.run(build_from_config(str(path)))
-    apprentice._training_data_store = MagicMock()
-    server = ApprenticeServer(apprentice, pipeline_interval=9999)
-    route = "/v1/labeled-examples"
-    body = (
-        '{"skill":"shape","draft_output":{"a":1,"b":2,"c":3,"d":4},'
-        '"final_output":{"a":1,"b":2,"c":3,"d":5}}'
-    )
+        evaluators[0].update(type=case, semantic_model="fake")
+    apprentice = _build_example(tmp_path, monkeypatch, cfg)
+    body = '{"skill":"shape","draft_output":{"a":1,"b":2,"c":3,"d":4},"final_output":{"a":1,"b":2,"c":3,"d":5}}'
     if case == "ignored":
         body = body[:-1] + ',"extra":0e99999999999999999999}'
-    elif case == "unused_output":
-        body = body[:-2] + ',"extra":0e99999999999999999999}}'
+    elif case in ("unused_output", "unused_nonzero"):
+        number = "0e99999999999999999999" if case == "unused_output" else "1e99999999999999999999"
+        body = body[:-2] + ',"extra":' + number + "}}"
     elif case == "invalid_field":
         body = body.replace('"d":5', '"d":[1e99999999999999999999]')
     elif case == "decimal":
         body = body.replace('"d":4', '"d":9007199254740992.0').replace('"d":5', '"d":9007199254740993.0')
-    elif case == "missing":
-        body = body.replace(',"d":4', '').replace(',"d":5', '')
+    elif case == "tiny":
+        body = body.replace('"d":4', '"d":1e-500').replace('"d":5', '"d":2e-500')
     elif case == "secondary":
         body = body.replace('"d":5', '"d":4')
-    elif case == "feedback":
-        route = "/v1/feedback"
-        body = {"request_id": "req-1", "skill": "shape", "feedback_type": "accept"}
-
-    status, _ = asyncio.run(_send_request(server, "POST", route, body))
-    if expected is None:
-        assert status == 400
-        apprentice._training_data_store.add_example.assert_not_called()
-    else:
-        assert status == 200
-        if case != "feedback":
-            apprentice._training_data_store.add_example.assert_called_once()
-    assert apprentice._confidence_engine.get_snapshot("shape", 1, False).correlation_score == expected
+    _check_score(apprentice, body, expected)
