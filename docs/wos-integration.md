@@ -53,6 +53,60 @@ WOS Support Agent
   {status: "recorded", match_score: 0.85}
 ```
 
+## Run the packaged ticket example
+
+The [sample configuration](../examples/apprentice.yaml) registers `classify_ticket`.
+Its [skill package](../examples/skill-package.yaml) maps `ticket.classified`
+to a labeled example using `payload.input` and `payload.output`. The recommendation
+asks about a second ticket using `context.text`.
+
+The client's JSON file contains two complete request bodies. Supply an `event`
+with an `event_type` and a `recommendation` with a `skill` and a `context` object.
+
+```json
+{
+  "event": {
+    "event_type": "ticket.classified",
+    "payload": {
+      "ticket_id": "demo-1",
+      "input": {"text": "Where can I download my invoice?"},
+      "output": {"category": "billing", "priority": 3}
+    }
+  },
+  "recommendation": {
+    "skill": "classify_ticket",
+    "context": {"text": "The export button opens a blank page."},
+    "request_id": "demo-2"
+  }
+}
+```
+
+To try this sample offline, run the following test from the repository root
+with the development dependencies available. It reads the JSON above and uses
+an in-memory transport and a simulated model response. It needs no server or API key.
+
+```bash
+python -m pytest tests/examples/test_wos_packaged_demo.py
+```
+
+For a local server, follow the [Quick Start](../README.md#quick-start) for
+provider setup and run `apprentice --config apprentice.yaml serve` from `examples/`.
+Save the JSON above as `wos-demo.json` in the repository root. In a second
+terminal, run the client from that root.
+
+```bash
+python examples/wos_client.py --config wos-demo.json
+```
+
+Look for `'mapped': True` in the event response. HTTP 200 alone can also mean
+the package had no matching event. After a successful recommendation, the
+client sends one `accept` for the configured skill using the returned
+`recommendation_id` as the feedback `request_id`, then lists the skills.
+
+Without `--config`, the client sends the original `message_received` event and
+requests `guest_response`. The following mappings and requests describe that
+chat integration.
+
 ## Event Types
 
 | Event Type | Task Mapping | Source |

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -42,13 +45,25 @@ def create_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS)
 
 
-async def main(
-    output: Callable[[str], None] = print,
-    client_factory: Callable[[], httpx.AsyncClient] = create_client,
-) -> int:
-    async with client_factory() as client:
-        # 1. Emit an event (fire-and-forget)
-        event_resp = await client.post("/v1/events", json={
+def load_requests(config_path: Path | None) -> tuple[dict, dict]:
+    """Use the supplied request bodies as-is, or run the original chat demo."""
+    if config_path is not None:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError("expected a JSON object")
+        event = config.get("event")
+        request = config.get("recommendation")
+        if not isinstance(event, dict) or not isinstance(request, dict):
+            raise ValueError("expected event and recommendation objects")
+        for body, field in ((event, "event_type"), (request, "skill")):
+            if not isinstance(body.get(field), str) or not body[field].strip():
+                raise ValueError(f"expected a non-empty {field}")
+        if not isinstance(request.get("context"), dict):
+            raise ValueError("expected a recommendation.context object")
+        return event, request
+
+    return (
+        {
             "event_type": "message_received",
             "conversation_id": "conv-demo-1",
             "agent_id": "agent-42",
@@ -59,11 +74,8 @@ async def main(
                 "text": "When is check-in time?",
                 "role": "GUEST",
             },
-        })
-        event_ok = report_response("Event", event_resp, output)
-
-        # 2. Get a recommendation
-        rec_resp = await client.post("/v1/recommendations", json={
+        },
+        {
             "skill": "guest_response",
             "context": {
                 "conversation_id": "conv-demo-1",
@@ -72,7 +84,29 @@ async def main(
                 ],
             },
             "request_id": "req-demo-1",
-        })
+        },
+    )
+
+
+async def main(
+    output: Callable[[str], None] = print,
+    client_factory: Callable[[], httpx.AsyncClient] = create_client,
+    *,
+    config_path: Path | None = None,
+) -> int:
+    try:
+        event, request = load_requests(config_path)
+    except (OSError, ValueError) as exc:
+        write_message(output, f"Invalid config: {exc}")
+        return 1
+
+    async with client_factory() as client:
+        # 1. Emit an event (fire-and-forget)
+        event_resp = await client.post("/v1/events", json=event)
+        event_ok = report_response("Event", event_resp, output)
+
+        # 2. Get a recommendation
+        rec_resp = await client.post("/v1/recommendations", json=request)
         if not 200 <= rec_resp.status_code < 300:
             write_message(output, f"Recommendation failed: {rec_resp.status_code}")
             return 1
@@ -83,7 +117,7 @@ async def main(
         # 3. Submit feedback on the recommendation
         feedback_resp = await client.post("/v1/feedback", json={
             "request_id": recommendation["recommendation_id"],
-            "skill": "guest_response",
+            "skill": request["skill"],
             "feedback_type": "accept",
         })
         feedback_ok = report_response("Feedback", feedback_resp, output)
@@ -95,5 +129,9 @@ async def main(
 
 
 if __name__ == "__main__":
-    if exit_code := asyncio.run(main()):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--config", type=Path, help="JSON file with event and recommendation request bodies")
+    # When invoked via runpy, the caller's arguments are still in sys.argv.
+    args, _ = parser.parse_known_args()
+    if exit_code := asyncio.run(main(config_path=args.config)):
         raise SystemExit(exit_code)
