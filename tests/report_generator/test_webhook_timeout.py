@@ -67,7 +67,8 @@ def assert_timeout(result, limit, detail=None):
     if detail:
         assert detail in message
     else:
-        assert re.search(rf"(?<![\d.]){limit}\s*s(?:ec(?:ond)?s?)?\b", message, re.I)
+        duration = re.search(r"(?<![\d.+-])([+-]?\d+)\s*s(?:ec(?:ond)?s?)?\b", message, re.I)
+        assert duration and int(duration.group(1)) == limit
 
 
 @pytest.mark.asyncio
