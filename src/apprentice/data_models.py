@@ -202,7 +202,9 @@ class ConfidenceSnapshot(BaseModel):
     @field_validator('last_updated', mode='before')
     @classmethod
     def parse_json_timestamp(cls, value: Any, info: ValidationInfo) -> Any:
-        if info.mode != 'json' or not isinstance(value, str):
+        if not isinstance(value, str) or (
+            info.mode != 'json' and info.context != 'decoded_json'
+        ):
             return value
         # Only the extreme offsets need ISO parsing with seconds.
         if value.startswith(('0001-01-01T00:00:', '9999-12-31T23:59:')) and (
@@ -211,6 +213,8 @@ class ConfidenceSnapshot(BaseModel):
             parsed = datetime.fromisoformat(value)
             if parsed.isoformat() == value:
                 return parsed
+        if info.mode != 'json':
+            return value
         # A before validator receives decoded strings. Keep strict JSON datetime rules.
         return cls._timestamp_adapter.validate_json(json.dumps(value), strict=True)
 
@@ -892,9 +896,8 @@ def validate_model(data: dict, model_type: str) -> list:
     model_class = _get_model_class(model_type)
 
     try:
-        # Use model_validate with mode='json' to handle serialized data properly
-        # This allows datetime strings and other JSON-serialized formats
-        model_class.model_validate(data, strict=False)
+        # Distinguish decoded JSON from strict Python construction in field validators.
+        model_class.model_validate(data, strict=False, context='decoded_json')
         return []
     except Exception as e:
         # Convert Pydantic validation errors to structured list

@@ -1,11 +1,13 @@
 """Offline JSON regression tests for independent weekly confidence snapshots."""
 
+import json
 from datetime import UTC, datetime, timedelta, timezone
 from random import Random
 
 import pytest
+from pydantic import ValidationError
 
-from src.data_models import ConfidenceSnapshot, Phase, deserialize_model, serialize_model
+from src.data_models import ConfidenceSnapshot, Phase, deserialize_model, serialize_model, validate_model
 
 
 def _direct(card):
@@ -113,3 +115,25 @@ def test_offset_seconds_at_datetime_limits(round_trip, timestamp):
     )
     # Aware datetime equality compares instants even when UTC is out of range.
     assert round_trip(original) == original
+
+
+@pytest.mark.parametrize("timestamp", ["0001-01-01T00:00:00+23:59:59", "9999-12-31T23:59:59-23:59:59"])
+def test_validate_serialized_snapshot_at_offset_limits(timestamp):
+    original = ConfidenceSnapshot(
+        task_id="seed",
+        score=0.0,
+        phase=Phase.PHASE_1_REMOTE_ONLY,
+        sample_count=0,
+        threshold_phase2=0.5,
+        threshold_phase3=0.75,
+        last_updated=datetime.fromisoformat(timestamp),
+    )
+    payload = serialize_model(original)
+    assert deserialize_model(payload, "ConfidenceSnapshot") == original
+    decoded = json.loads(payload)
+    assert validate_model(decoded, "ConfidenceSnapshot") == []
+
+    fields = original.model_dump()
+    fields["last_updated"] = decoded["last_updated"]
+    with pytest.raises(ValidationError, match="last_updated"):
+        ConfidenceSnapshot(**fields)
