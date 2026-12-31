@@ -63,6 +63,7 @@ class StandInGate:
         self._tries: dict[tuple[str, str], int] = {}
         self._answers: OrderedDict[str, _Key] = OrderedDict()
         self._stopped = False
+        self._owes_warning = False
         self._catch_up()
 
     # -- what the router asks -------------------------------------------------
@@ -134,7 +135,7 @@ class StandInGate:
                 tries = self._tries.get((task, kind), 0)
                 passed = total > 0 and clears(right, total, self._rules.mark, tries, self._rules.risk).passed
                 self._save(
-                    self._key(task, kind, version), "exam",
+                    self._key(task, kind, version), "exam", undo=True,
                     attempt=tries + 1, cases=seen, passed=passed, settled_by=settled_by,
                 )
         return self.report(task, version)
@@ -216,12 +217,24 @@ class StandInGate:
 
     def _catch_up(self) -> None:
         """Take in what other processes wrote, or stop trusting the record."""
+        if self._owes_warning:
+            self._warn_others()
         try:
             if not self._stopped and self._ledger.has_news():
                 with self._turn():
                     pass
         except (OSError, ValueError):
+            self._stopped = True
             logger.exception("The stand-in's record failed, so nothing counts as earned")
+
+    def _warn_others(self) -> None:
+        """Mark the record as missing a result, now or as soon as the disk lets us."""
+        try:
+            self._ledger.leave_open()
+            self._owes_warning = False
+        except OSError:
+            self._owes_warning = True
+            logger.exception("The stand-in's record can't be marked as missing a result; trying again later")
 
     @contextmanager
     def _turn(self) -> Iterator[None]:
@@ -240,13 +253,13 @@ class StandInGate:
         finally:
             self._stopped = self._stopped or not ready
 
-    def _save(self, key: _Key, event: str, **details: object) -> None:
+    def _save(self, key: _Key, event: str, undo: bool = False, **details: object) -> None:
         entry = {"event": event, "at": self._now(), **key._asdict(), "in_front": self._rules.in_front, **details}
-        self._ledger.add(entry)
+        self._ledger.add(entry, undo)
         self._apply(entry)
 
     def _must_save(self, key: _Key, event: str, **details: object) -> None:
-        """Save it, or set the record aside so that a restart earns nothing."""
+        """Save it, or leave the record open so that no process trusts it again."""
         try:
             with self._turn():
                 self._save(key, event, **details)
@@ -255,7 +268,7 @@ class StandInGate:
             # The case itself may hold somebody's message, so it stays out of the log.
             kept = {name: details[name] for name in ("case_id", "right", "settled_by") if name in details}
             logger.exception("Nothing counts as earned now. Not saved: %s", json.dumps([event, key, kept]))
-            self._ledger.set_aside()
+            self._warn_others()
             raise
 
     def _apply(self, entry: dict) -> None:

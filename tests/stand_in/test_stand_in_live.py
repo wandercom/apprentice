@@ -14,7 +14,7 @@ from apprentice.stand_in_ledger import Ledger
 
 def test_live_an_earned_kind_is_answered_without_paying(tmp_path, monkeypatch):
     world = World(answer("billing"), answer("billing"))
-    app = asyncio.run(build(tmp_path, monkeypatch, world, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, stand_in={}))
     app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
 
     results = ask(app, 40)
@@ -26,7 +26,7 @@ def test_live_an_earned_kind_is_answered_without_paying(tmp_path, monkeypatch):
 @pytest.mark.parametrize("exam", [[], cases("account", 60)], ids=["never examined", "another kind"])
 def test_live_an_unearned_kind_goes_to_the_costly_model(tmp_path, monkeypatch, exam):
     world = World(answer("billing"), answer("technical"))
-    app = asyncio.run(build(tmp_path, monkeypatch, world, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, stand_in={}))
     if exam:
         app.stand_in.exam(TASK, LOCAL, exam, "people")
 
@@ -39,7 +39,7 @@ def test_live_an_unearned_kind_goes_to_the_costly_model(tmp_path, monkeypatch, e
 
 def test_live_one_mistake_sends_the_next_request_back(tmp_path, monkeypatch):
     world = World(answer("billing"), answer("billing"))
-    app = asyncio.run(build(tmp_path, monkeypatch, world, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, stand_in={}))
     app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
     [first] = ask(app)
     assert first.source.value == "local"
@@ -51,7 +51,7 @@ def test_live_one_mistake_sends_the_next_request_back(tmp_path, monkeypatch):
 
 def test_live_when_the_two_differ_the_costly_answer_goes_out(tmp_path, monkeypatch):
     world = World(answer("billing"), answer("technical"))
-    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in={}))
     app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
 
     [result] = ask(app)
@@ -62,7 +62,7 @@ def test_live_when_the_two_differ_the_costly_answer_goes_out(tmp_path, monkeypat
     assert "message 0" in case.request and "technical" in case.costly
 
 
-@pytest.mark.parametrize("settings", [{}, {"stand_in": True}], ids=["phases", "stand-in"])
+@pytest.mark.parametrize("settings", [{}, {"stand_in": {}}], ids=["phases", "stand-in"])
 def test_live_no_money_never_means_an_unproven_answer(tmp_path, monkeypatch, settings):
     world = World(answer("billing"), answer("billing"))
     app = asyncio.run(build(tmp_path, monkeypatch, world, broke=True, **settings))
@@ -71,9 +71,10 @@ def test_live_no_money_never_means_an_unproven_answer(tmp_path, monkeypatch, set
     assert (world.local_calls, world.paid_calls) == (0, 0)
 
 
-def test_live_paid_calls_use_up_the_money(tmp_path, monkeypatch):
-    # The API answers under a dated name that has no price of its own.
-    monkeypatch.setattr("stand_in_helpers.COSTLY", "some-model-20260101")
+@pytest.mark.parametrize("answered_by", ["some-model-20260101", "claude-3-haiku"], ids=["no price", "another price"])
+def test_live_paid_calls_use_up_the_money(tmp_path, monkeypatch, answered_by):
+    # The name the API answers under never changes what the configuration says a call costs.
+    monkeypatch.setattr("stand_in_helpers.COSTLY", answered_by)
     world = World(answer("billing"), answer("billing"))
     budget = {**yaml.safe_load(EXAMPLE.read_text())["budget"], "on_exhausted": "stop", "max_daily_cost_usd": 0.0107}
     app = asyncio.run(build(tmp_path, monkeypatch, world, budget=budget))
@@ -93,27 +94,42 @@ def test_live_paid_calls_use_up_the_money(tmp_path, monkeypatch):
 
 def test_live_no_money_still_leaves_what_was_earned(tmp_path, monkeypatch):
     world = World(answer("billing"), answer("billing"))
-    app = asyncio.run(build(tmp_path, monkeypatch, world, broke=True, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, broke=True, stand_in={}))
     app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
-    assert ask(app)[0].source.value == "local"
 
-    world.local = answer("account")
-    with pytest.raises(BudgetExhaustedError):
-        ask(app)
+    async def earned_then_not():
+        async with app:
+            earned = await app.run(TASK, {"text": "a message"})
+            world.local = answer("account")
+            with pytest.raises(BudgetExhaustedError):
+                await app.run(TASK, {"text": "a message"})
+            return earned.source.value, world.local_calls
+
+    assert asyncio.run(earned_then_not()) == ("local", 2)
 
 
 def test_live_a_failing_costly_model_never_means_an_unproven_answer(tmp_path, monkeypatch):
     world = World(answer("billing"), None)
-    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in={}))
     with pytest.raises(Exception, match="remote_unavailable"):
         ask(app)
 
 
-def test_live_an_answer_that_misses_a_field_goes_to_the_costly_model(tmp_path, monkeypatch):
-    world = World('{"category": "billing"}', answer("billing"))
-    app = asyncio.run(build(tmp_path, monkeypatch, world, stand_in=True))
-    app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
-    assert ask(app)[0].source.value == "remote"
+@pytest.mark.parametrize("rules", [
+    {}, {"kind_field": None}, {"kind_field": None, "request_field": "text"},
+], ids=["kind from the answer", "one kind", "kind from the request"])
+def test_live_an_answer_that_misses_a_field_goes_to_the_costly_model(tmp_path, monkeypatch, rules):
+    world = World(answer("billing"), answer("billing"))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, stand_in=rules))
+    app.stand_in.exam(TASK, LOCAL, cases("billing", 60, request={"text": "message 0"}), "people")
+
+    async def whole_then_partial():
+        async with app:
+            whole = await app.run(TASK, {"text": "message 0"})
+            world.local = '{"category": "billing"}'
+            return whole.source.value, (await app.run(TASK, {"text": "message 0"})).source.value
+
+    assert asyncio.run(whole_then_partial()) == ("local", "remote")
 
 
 def lose_it(app):
@@ -123,7 +139,7 @@ def lose_it(app):
 @pytest.mark.parametrize("costly", [answer("billing"), None], ids=["costly answers", "costly fails"])
 def test_live_a_mistake_settled_while_a_model_answers_counts(tmp_path, monkeypatch, costly):
     world = World(answer("billing"), costly)
-    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in={}))
     app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
     world.while_paying = lambda: lose_it(app)
     if costly is None:
@@ -136,7 +152,7 @@ def test_live_a_mistake_settled_while_a_model_answers_counts(tmp_path, monkeypat
 @pytest.mark.parametrize("check_share", [0.01, 1.0], ids=["cheap alone", "both answered"])
 def test_live_a_mistake_settled_just_before_the_answer_leaves_counts(tmp_path, monkeypatch, check_share):
     world = World(answer("billing"), answer("billing"))
-    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=check_share, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=check_share, stand_in={}))
     app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
     record_spend = app._router.budget_manager.record_spend
 
@@ -155,7 +171,7 @@ def test_live_a_mistake_settled_just_before_the_answer_leaves_counts(tmp_path, m
 @pytest.mark.parametrize("broke", [True, False], ids=["no money", "costly model down"])
 def test_live_checks_that_cannot_be_made_pause_the_kind(tmp_path, monkeypatch, broke):
     world = World(answer("billing"), None)
-    app = asyncio.run(build(tmp_path, monkeypatch, world, broke=broke, check_share=1.0, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, broke=broke, check_share=1.0, stand_in={}))
     app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
 
     async def ask_until_refused():
@@ -174,10 +190,10 @@ def test_live_checks_that_cannot_be_made_pause_the_kind(tmp_path, monkeypatch, b
 
 def test_live_a_full_disk_never_blocks_the_costly_answer(tmp_path, monkeypatch):
     world = World(answer("billing"), answer("technical"))
-    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in=True))
+    app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in={}))
     app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
 
-    def full(ledger, entry):
+    def full(ledger, entry, undo=False):
         raise OSError("no space left")
 
     monkeypatch.setattr(Ledger, "add", full)

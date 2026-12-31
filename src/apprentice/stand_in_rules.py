@@ -48,12 +48,12 @@ class StandInRules(BaseModel):
         named: list[object] = []
         if self.request_field is not None:
             named.append(request.get(self.request_field))
-        if self.kind_field is not None or self.match_fields:
+        needed = [*definition.get("output", ()), *self.match_fields]
+        if self.kind_field is not None or needed:
             try:
                 value = json.loads(answer)
             except ValueError:
                 return None
-            needed = [*definition.get("output", ()), *self.match_fields]
             if not isinstance(value, dict) or any(value.get(field) is None for field in needed):
                 return None
             if self.kind_field is not None:

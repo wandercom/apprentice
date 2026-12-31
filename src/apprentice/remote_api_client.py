@@ -280,12 +280,12 @@ class BaseRemoteClient(ABC):
         return str(self)
 
     def _pricing_for(self, answered_by: str) -> Optional[TokenPricing]:
-        """Price the model that answered, or the one asked for if it goes by an alias."""
-        for model in (answered_by, self.config.model):
-            pricing = get_pricing(self.config.provider, model, self.config.pricing_overrides)
-            if pricing is not None:
-                return pricing
-        return None
+        """Use the configured rates for the model asked for, whatever name it
+        answers under. Money was set aside at those rates."""
+        overrides = self.config.pricing_overrides
+        if self.config.model in overrides.entries:
+            return overrides.entries[self.config.model]
+        return get_pricing(self.config.provider, answered_by, overrides)
 
     @abstractmethod
     async def _make_api_request(

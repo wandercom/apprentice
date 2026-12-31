@@ -74,7 +74,7 @@ async def build(tmp_path, monkeypatch, world, broke=False, check_share=0.01, **s
     del config["skill_package"]
     config.update(settings)
     if "stand_in" in config:
-        config["stand_in"] = {"mark": 0.9, "kind_field": "category", "check_share": check_share}
+        config["stand_in"] = {"mark": 0.9, "kind_field": "category", "check_share": check_share, **settings["stand_in"]}
     if broke:
         config["budget"]["max_daily_cost_usd"] = 0.01  # Less than one request costs.
         config["budget"]["on_exhausted"] = "stop"

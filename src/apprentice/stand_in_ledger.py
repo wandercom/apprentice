@@ -1,7 +1,10 @@
 """The stand-in's record on disk: numbered lines that are only ever added.
 
-Several processes may share one file. If a line can't be saved, the file is set
-aside, so that a restart can't bring back a pass that a mistake had ended.
+Several processes may share one record. A small file beside it, which is also
+their lock, says whether the record is whole and how long it is. It says "open"
+before a line is written and "whole" after, so a save that was cut off, or lines
+that went missing, show up in every process and after every restart. Its bytes
+are replaced in place, which needs no space on a full disk.
 """
 
 import fcntl
@@ -12,6 +15,17 @@ from contextlib import contextmanager
 from pathlib import Path
 
 _PACT_KEY = "PACT:stand_in_ledger"
+_OPEN = b"open  %020d\n" % 0
+
+
+def _whole(size: int) -> bytes:
+    return b"whole %020d\n" % size
+
+
+def _put(descriptor: int, mark: bytes) -> None:
+    if os.pwrite(descriptor, mark, 0) != len(mark):
+        raise OSError("the record's mark was cut short")
+    os.fsync(descriptor)
 
 
 class Ledger:
@@ -19,53 +33,66 @@ class Ledger:
 
     def __init__(self, path: Path):
         self._path = Path(path)
-        self._lock_path = self._path.with_name(self._path.name + ".lock")
-        self.stopped_path = self._path.with_name(self._path.name + ".stopped")
+        self._mark_path = self._path.with_name(self._path.name + ".lock")
+        self._descriptor = -1
+        self._mark = b""
         self._read_to = 0
         self._count = 0
 
     def has_news(self) -> bool:
-        """Has any process changed the file since this one last read it?"""
+        """Has any process changed the record since this one last read it?"""
+        mark = self._mark_path.read_bytes() if self._mark_path.exists() else b""
         size = self._path.stat().st_size if self._path.exists() else 0
-        return self.stopped_path.exists() or size != self._read_to
+        return mark != self._mark or size != self._read_to
 
     @contextmanager
     def turn(self) -> Iterator[list[dict]]:
         """Keep other processes out, and start with what they have added."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            if self.stopped_path.exists():
-                raise OSError(f"{self.stopped_path} holds a record that missed a result")
-            yield self._read()
-        finally:
-            os.close(descriptor)
+        with self._lock() as self._descriptor:
+            mark = os.pread(self._descriptor, len(_OPEN) + 1, 0)
+            entries = self._read(mark)
+            self._mark = mark
+            yield entries
 
-    def add(self, entry: dict) -> None:
-        """Save one entry. Call it only inside a turn."""
+    def add(self, entry: dict, undo: bool = False) -> None:
+        """Save one entry. Call it only inside a turn. If it can't be saved, the
+        record stays open, unless `undo` says the record is right without it."""
         line = (json.dumps({"n": self._count + 1, **entry}) + "\n").encode()
+        _put(self._descriptor, _OPEN)
         try:
             with self._path.open("ab") as file:
                 file.write(line)
                 file.flush()
                 os.fsync(file.fileno())
         except OSError:
-            if self._path.exists():
+            if undo:
                 os.truncate(self._path, self._read_to)
+                _put(self._descriptor, _whole(self._read_to))
             raise
         self._count += 1
         self._read_to += len(line)
+        self._mark = _whole(self._read_to)
+        _put(self._descriptor, self._mark)
 
-    def set_aside(self) -> None:
-        """Rename the file. That needs no space, so it works on a full disk."""
-        if self._path.exists():
-            os.replace(self._path, self.stopped_path)
+    def leave_open(self) -> None:
+        """Say that a result is missing, so that no process trusts the record."""
+        with self._lock() as descriptor:
+            _put(descriptor, _OPEN)
 
-    def _read(self) -> list[dict]:
+    @contextmanager
+    def _lock(self) -> Iterator[int]:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(self._mark_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+    def _read(self, mark: bytes) -> list[dict]:
         data = self._path.read_bytes() if self._path.exists() else b""
-        if len(data) < self._read_to:
-            raise ValueError(f"{self._path} lost entries that were already read")
+        if (mark or data) and mark != _whole(len(data)) or len(data) < self._read_to:
+            raise ValueError(f"{self._path} isn't whole: a save was cut off, or lines went missing")
         entries: list[dict] = []
         for line in data[self._read_to :].splitlines(keepends=True):
             number = self._count + 1
