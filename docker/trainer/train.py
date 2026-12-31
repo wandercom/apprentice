@@ -8,10 +8,11 @@ import shutil
 import subprocess
 import sys
 import time
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from functools import partial
 from pathlib import Path
 
+_PACT_KEY = "PACT:docker_trainer_train"
 EXIT_GCS_ERROR = 2
 EXIT_TRAINING_ERROR = 3
 EXIT_CONVERSION_ERROR = 4
@@ -59,9 +60,25 @@ def _retry(fn, retries=3, base_delay=2.0, operation="operation", *, destination=
             time.sleep(delay)
 
 
+@contextmanager
+def _nonblocking(stream):
+    """A stalled log reader must not hold up failure reporting or the final flush."""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError):  # In-memory streams have no descriptor.
+        yield
+        return
+    blocking = os.get_blocking(fd)
+    os.set_blocking(fd, False)
+    try:
+        yield
+    finally:
+        os.set_blocking(fd, blocking)
+
+
 def _warn_cleanup(path: Path, error: Exception) -> None:
     if not isinstance(error, FileNotFoundError):
-        with suppress(Exception):  # A broken stderr must not interrupt uploads.
+        with suppress(Exception), _nonblocking(sys.stderr):
             print(f"[trainer] Warning: cleanup of {path} failed: {error}", file=sys.stderr)
 
 
@@ -78,7 +95,7 @@ def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
 
 
 def _fatal(error: Exception, code: int) -> None:
-    with suppress(Exception):  # A logging failure must not mask the original error.
+    with suppress(Exception), _nonblocking(sys.stderr):
         print(f"[trainer] FATAL: {type(error).__name__}: {error}", file=sys.stderr)
     sys.exit(code)
 
@@ -115,14 +132,9 @@ def main(*, exit_on_error: bool = False) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     data_path = work_dir / "data.jsonl"
-    model_dir = work_dir / "model"
     merged_dir = work_dir / "merged"
     gguf_path = work_dir / "model.gguf"
     metrics_path = work_dir / "metrics.json"
-
-    gcs_data_blob = f"{gcs_prefix}/{run_id}/data.jsonl"
-    gcs_gguf_blob = f"{gcs_prefix}/{run_id}/model.gguf"
-    gcs_metrics_blob = f"{gcs_prefix}/{run_id}/metrics.json"
 
     print(f"[trainer] Starting run {run_id}")
     print(f"[trainer] Base model: {base_model}")
@@ -145,25 +157,20 @@ def main(*, exit_on_error: bool = False) -> None:
 
         gcs_client = retry_storage(storage.Client, operation="GCS client init")
         bucket = gcs_client.bucket(gcs_bucket)
+        gcs_data_blob = f"{gcs_prefix}/{run_id}/data.jsonl"
         blob = bucket.blob(gcs_data_blob)
         retry_storage(
             lambda: _download(blob, str(data_path)), destination=str(data_path), exit_on_error=exit_on_error,
             base_delay=5.0, operation=f"GCS download gs://{gcs_bucket}/{gcs_data_blob}",
         )
 
-        examples = []
         with open(data_path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    examples.append(json.loads(line))
-
+            examples = [json.loads(line) for line in map(str.strip, f) if line]
         if not examples:
             print("[trainer] FATAL: Training data file is empty", file=sys.stderr)
             sys.exit(EXIT_GCS_ERROR)
 
         print(f"[trainer] Loaded {len(examples)} training examples")
-
         print("[trainer] Loading model and tokenizer...")
         from unsloth import FastLanguageModel
         model, tokenizer = FastLanguageModel.from_pretrained(
@@ -190,7 +197,7 @@ def main(*, exit_on_error: bool = False) -> None:
         from transformers import TrainingArguments
 
         training_args = TrainingArguments(
-            output_dir=str(model_dir), per_device_train_batch_size=2, gradient_accumulation_steps=4,
+            output_dir=str(work_dir / "model"), per_device_train_batch_size=2, gradient_accumulation_steps=4,
             warmup_steps=5, num_train_epochs=num_epochs, learning_rate=learning_rate,
             fp16=True, logging_steps=10, save_strategy="no", optim="adamw_8bit",
         )
@@ -246,12 +253,11 @@ def main(*, exit_on_error: bool = False) -> None:
             _warn_cleanup(f16_gguf, error)
         _cleanup_work_dir(merged_dir)
 
-        train_duration = time.monotonic() - train_start
         metrics = {
             "final_loss": result.training_loss,
             "num_steps": result.global_step,
             "num_epochs_completed": float(num_epochs),
-            "training_duration_seconds": train_duration,
+            "training_duration_seconds": time.monotonic() - train_start,
             "additional_metrics": {
                 "gguf_size_bytes": gguf_size,
                 "quantization_type": quantization_type,
@@ -264,20 +270,14 @@ def main(*, exit_on_error: bool = False) -> None:
         with open(metrics_path, "w") as f:
             json.dump(metrics, f, indent=2)
 
-        print("[trainer] Uploading GGUF to GCS...")
-        gguf_blob = bucket.blob(gcs_gguf_blob)
-        retry_storage(
-            lambda: gguf_blob.upload_from_filename(str(gguf_path)),
-            base_delay=10.0, operation=f"GCS upload GGUF ({gguf_size / 1024 / 1024:.1f} MB)",
-        )
+        def upload(path, name, delay, detail=""):
+            print(f"[trainer] Uploading {name} to GCS...")
+            blob = bucket.blob(f"{gcs_prefix}/{run_id}/{path.name}")
+            operation = f"GCS upload {name}{detail}"
+            retry_storage(lambda: blob.upload_from_filename(str(path)), base_delay=delay, operation=operation)
 
-        print("[trainer] Uploading metrics to GCS...")
-        metrics_blob = bucket.blob(gcs_metrics_blob)
-        retry_storage(
-            lambda: metrics_blob.upload_from_filename(str(metrics_path)),
-            base_delay=5.0, operation="GCS upload metrics",
-        )
-
+        upload(gguf_path, "GGUF", 10.0, f" ({gguf_size / 1024 / 1024:.1f} MB)")
+        upload(metrics_path, "metrics", 5.0)
         print(f"[trainer] Done. Artifacts at gs://{gcs_bucket}/{gcs_prefix}/{run_id}/")
         print(f"[trainer] Total duration: {time.monotonic() - train_start:.0f}s")
 
@@ -292,7 +292,7 @@ if __name__ == "__main__":
         _fatal(e, 1)
     finally:  # A failed flush at interpreter shutdown would replace the job's exit code with 120.
         for stream in (sys.stdout, sys.stderr):
-            with suppress(Exception):
+            with suppress(Exception), _nonblocking(stream) if sys.exc_info()[0] else nullcontext():
                 try:
                     stream.flush()
                 except OSError:

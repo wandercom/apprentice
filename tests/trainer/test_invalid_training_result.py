@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 import unittest
@@ -21,6 +22,10 @@ class TrainingResultTests(unittest.TestCase):
             '{"role":"assistant","content":"Four."}]}\n'
         )
         self.job.open = mock_open(read_data=example)
+
+    def test_component_traceability(self):
+        module = runpy.run_path(str(self.job.script))
+        self.assertEqual(module.get("_PACT_KEY"), "PACT:docker_trainer_train")
 
     def run_with_result(self, loss, steps, **kwargs):
         job = self.job
@@ -102,6 +107,12 @@ class TrainingResultTests(unittest.TestCase):
     def test_full_stderr_pipe(self):
         self.check_pipe("full")
 
+    def test_full_blocking_stderr_pipe(self):
+        self.check_pipe("blocking-full")
+
+    def test_full_blocking_stderr_during_cleanup_failure(self):
+        self.check_pipe("blocking-full-cleanup-failure")
+
     def test_disconnected_stderr_pipe(self):
         self.check_pipe("disconnected")
 
@@ -138,21 +149,31 @@ def _run_with_pipe():
     mode, loss, steps = sys.argv[1:]
     case = TrainingResultTests()
     case.setUp()
+    blocking_full = mode in ("blocking-full", "blocking-full-cleanup-failure")
     if mode != "healthy":
         reader, writer = os.pipe()
-        os.dup2(writer, 1 if mode == "disconnected-stdout" else 2)
-        os.close(writer)
-        if mode == "full":
-            os.set_blocking(2, False)
-            with case.assertRaises(BlockingIOError):
-                while True:
-                    os.write(2, b"x" * 4096)
+        if mode == "full" or blocking_full:
+            # Fill safely before attaching stderr. Only the original "full" case drains at cleanup.
+            os.set_blocking(writer, False)
+            for chunk in (b"x" * 4096, b"x"):
+                with case.assertRaises(BlockingIOError):
+                    while True:
+                        os.write(writer, chunk)
+            os.set_blocking(writer, blocking_full)
         elif mode != "disconnected-stdout":
             os.close(reader)
+        os.dup2(writer, 1 if mode == "disconnected-stdout" else 2)
+        os.close(writer)
+        if blocking_full:
+            case.assertTrue(os.get_blocking(2))
+
+    original_mode = os.get_blocking(2)
+    final_cleanup = Mock()
 
     def cleanup(path):
         if not case.job.train.called:
             return
+        final_cleanup(path)
         if mode == "disconnected-stdout":
             # Send only the final cleanup message to the child's buffered stdout.
             sys.stdout = sys.__stdout__
@@ -160,8 +181,10 @@ def _run_with_pipe():
         elif mode == "full":
             # The log reader catches up only when the final cleanup starts.
             os.read(reader, 4096)
-        elif mode == "disconnected-cleanup-failure":
+        elif mode in ("disconnected-cleanup-failure", "blocking-full-cleanup-failure"):
             raise PermissionError("cleanup denied")
 
     code, _ = case.run_invalid(float(loss), int(steps), stderr=sys.stderr, remove_effect=cleanup)
+    final_cleanup.assert_called_once_with("/tmp/training")
+    case.assertEqual(os.get_blocking(2), original_mode)
     sys.exit(code)
