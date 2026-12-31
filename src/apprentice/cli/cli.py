@@ -9,15 +9,18 @@ Thin shell with three responsibilities:
 
 import argparse
 import asyncio
+import csv
 import inspect
 import json
 import logging
+import re
 import signal
 import sys
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional, TextIO
 
 import yaml
 
@@ -783,77 +786,74 @@ def execute_pii_evaluate(pii_evaluate_args: PIIEvaluateArgs) -> int:
     return 0
 
 
-def execute_ingest(ingest_args: IngestArgs, config_path: str) -> dict:
-    """Parse the entire JSONL or CSV batch before appending any training examples.
+def _ingest_csv_rows(source: TextIO) -> Iterator[dict]:
+    """Count CRLF once toward the CSV field limit, preserving quoted line breaks."""
+    newlines: deque[str] = deque()
 
-    Only the training data store is needed for this command.
-    """
-    import csv as csv_mod
-    from apprentice.training_data_store import (
-        TrainingDataStore,
-        TrainingDataStoreConfig,
-        TrainingExample,
-    )
+    def normalized_lines() -> Iterator[str]:
+        for line in source:
+            if line.endswith("\n"):
+                newlines.append("\r\n" if line.endswith("\r\n") else "\n")
+            yield line.replace("\r\n", "\n")
+
+    header = None
+    for fields in csv.reader(normalized_lines(), strict=True):
+        # Restore embedded newlines in column order, then discard the record terminator.
+        for i, field in enumerate(fields):
+            if "\n" in field:
+                fields[i] = re.sub("\n", lambda _: newlines.popleft(), field)
+        newlines.clear()
+        if header is None:
+            header = fields
+        elif fields:
+            yield dict(zip_longest(header, fields))
+
+
+def execute_ingest(ingest_args: IngestArgs, config_path: str) -> dict:
+    """Parse the entire JSONL or CSV batch before appending any training examples."""
     from apprentice import config_loader
+    from apprentice.training_data_store import TrainingDataStore, TrainingDataStoreConfig, TrainingExample
 
     file_path = Path(ingest_args.file_path)
     if not file_path.exists():
         raise FileNotFoundError(f"Ingest file not found: {file_path}")
 
-    # Detect format
     fmt = ingest_args.format
     if fmt == "auto":
         suffix = file_path.suffix.lower()
-        if suffix in (".jsonl", ".ndjson"):
-            fmt = "jsonl"
-        elif suffix == ".csv":
-            fmt = "csv"
-        else:
+        fmt = {".jsonl": "jsonl", ".ndjson": "jsonl", ".csv": "csv"}.get(suffix)
+        if fmt is None:
             raise ValueError(f"Cannot auto-detect format for '{suffix}'. Use --format jsonl|csv")
 
-    # Load config to get training data store path
     cfg = config_loader.load_config(Path(config_path))
     store = TrainingDataStore()
-    store.initialize(TrainingDataStoreConfig(
-        base_dir=cfg.training_data.storage_dir,
-    ))
-
-    # Parse file into TrainingExample objects
+    store.initialize(TrainingDataStoreConfig(base_dir=cfg.training_data.storage_dir))
     examples: list[TrainingExample] = []
     now = datetime.now(timezone.utc).isoformat()
+
+    def collect_example(row: dict, location: str) -> None:
+        task = ingest_args.task or row.get("task_type", "")
+        if not task:
+            raise ValueError(f"{location}: missing task_type (use --task to set)")
+        metadata = row.get("metadata", {})
+        if fmt == "csv":
+            metadata = json.loads(metadata) if metadata else {}
+        examples.append(TrainingExample(
+            input=row["input"], output=row["output"], task_type=task,
+            timestamp=row.get("timestamp", now), metadata=metadata,
+        ))
 
     if fmt == "jsonl":
         with open(file_path, "r", encoding="utf-8") as f:
             for line_num, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                task = ingest_args.task or row.get("task_type", "")
-                if not task:
-                    raise ValueError(f"Line {line_num}: missing task_type (use --task to set)")
-                examples.append(TrainingExample(
-                    input=row["input"],
-                    output=row["output"],
-                    task_type=task,
-                    timestamp=row.get("timestamp", now),
-                    metadata=row.get("metadata", {}),
-                ))
+                if stripped := line.strip():
+                    collect_example(json.loads(stripped), f"Line {line_num}")
     elif fmt == "csv":
         with open(file_path, "r", encoding="utf-8", newline="") as f:
             try:
-                for line_num, row in enumerate(csv_mod.DictReader(f, strict=True), 2):
-                    task = ingest_args.task or row.get("task_type", "")
-                    if not task:
-                        raise ValueError(f"Row {line_num}: missing task_type (use --task to set)")
-                    examples.append(TrainingExample(
-                        input=row["input"],
-                        output=row["output"],
-                        task_type=task,
-                        timestamp=row.get("timestamp", now),
-                        metadata=json.loads(row["metadata"]) if row.get("metadata") else {},
-                    ))
-            except csv_mod.Error as e:
+                for line_num, row in enumerate(_ingest_csv_rows(f), 2):
+                    collect_example(row, f"Row {line_num}")
+            except csv.Error as e:
                 raise ValueError(f"CSV parse error in {file_path.name}: {e}") from e
 
     if not examples:

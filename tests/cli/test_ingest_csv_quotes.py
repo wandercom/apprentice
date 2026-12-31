@@ -38,8 +38,8 @@ training_data: {storage_dir: store}
         encoding="utf-8",
     )
 
-    def run(rows):
-        Path("batch.csv").write_text("task_type,input,output\n" + rows, encoding="utf-8", newline="")
+    def run(rows, *, header_end="\n"):
+        Path("batch.csv").write_text(f"task_type,input,output{header_end}{rows}", encoding="utf-8", newline="")
         code = cli.main(["ingest", "batch.csv"])
         return code, capsys.readouterr()
 
@@ -93,3 +93,34 @@ def test_quoted_multiline_answer_preserves_comma_and_newline(ingest, line_break)
 
     assert code == 0, output.err
     assert stored_pairs() == [("invoice", answer), ("key", "access")]
+
+
+@pytest.mark.parametrize(
+    "unfinished",
+    ['sort_mail,invoice,"see ""receipt""', 'sort_mail,"invoice,billing\nsort_mail,key,access'],
+    ids=["escaped-quote-at-eof", "unclosed-input"],
+)
+def test_truncated_field_without_final_newline_rejects_previous_row(ingest, unfinished):
+    code, output = ingest("sort_mail,postcard,mail\n" + unfinished)
+
+    assert code == 1
+    assert "CSV" in output.err
+    assert not any(path.read_bytes() for path in Path("store").glob("*.jsonl"))
+
+
+def test_record_like_line_inside_answer_and_closing_quote_at_eof(ingest):
+    code, output = ingest('sort_mail,invoice,"billing,\nsort_mail,key,access\nsee ""receipt"""')
+
+    assert code == 0, output.err
+    assert stored_pairs() == [("invoice", 'billing,\nsort_mail,key,access\nsee "receipt"')]
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_long_multiline_answer_imports_as_one_record(ingest, line_break):
+    # This manifest has 125,999 characters with LF and 132,998 with CRLF.
+    lines = [f"item-{i:04d},billing" for i in range(7000)]
+    answer = line_break.join(lines)
+    code, output = ingest(f'sort_mail,manifest,"{answer}"{line_break}', header_end=line_break)
+
+    assert code == 0, output.err
+    assert [(item, text.splitlines()) for item, text in stored_pairs()] == [("manifest", lines)]
