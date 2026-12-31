@@ -18,6 +18,10 @@ local_model:
   max_retries: 1
   health_check_path: /health
 
+# Set to true to compare configured fields on structured labeled examples.
+# Missing fields count as mismatches, even when absent from both answers.
+strict_structured_match: false
+
 tasks:
   - task_name: classify_ticket
     prompt_template: |

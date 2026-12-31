@@ -33,6 +33,7 @@ from apprentice.stand_in import StandInRules
 
 class EvaluatorTypeName(Enum):
     """Discriminated evaluator type identifiers."""
+    structured_match = "structured_match"
     exact_match = "exact_match"
     semantic_similarity = "semantic_similarity"
     llm_judge = "llm_judge"
@@ -439,6 +440,7 @@ class ApprenticeConfig(BaseModel):
     """Root configuration model. Frozen and immutable after construction."""
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
+    strict_structured_match: bool = False
     provider: ProviderConfig
     local_model: LocalModelConfig
     tasks: List[TaskConfig] = Field(min_length=1)
@@ -457,6 +459,24 @@ class ApprenticeConfig(BaseModel):
     stand_in: Optional[StandInConfig] = None
     skill_package: Optional[SkillPackageRefConfig] = None
     skill_packages: Optional[List[SkillPackageRefConfig]] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_structured_fields(cls, data: Any) -> Any:
+        # Include the task name before nested list validation loses that context.
+        if isinstance(data, dict) and data.get("strict_structured_match") is True:
+            tasks = data.get("tasks")
+            if not isinstance(tasks, list):
+                return data
+            for task in tasks:
+                if not isinstance(task, dict) or not isinstance(task.get("evaluators"), list):
+                    continue
+                for ev in task["evaluators"]:
+                    if (isinstance(ev, dict)
+                            and ev.get("type") in ("structured_match", EvaluatorTypeName.structured_match)
+                            and not ev.get("match_fields")):
+                        raise ValueError(f"Task '{task.get('task_name')}' requires match_fields")
+        return data
 
     @model_validator(mode="after")
     def validate_cross_field_constraints(self) -> "ApprenticeConfig":
@@ -661,8 +681,11 @@ def load_config(path: Path, env: Optional[Mapping[str, str]] = None) -> Apprenti
                             message=err.get("msg", str(err)),
                         )
                     )
+                message = f"Config validation failed for {path}: {len(validation_errors)} error(s)"
+                if data.get("strict_structured_match") is True and validation_errors:
+                    message += f" - {validation_errors[0].message}"
                 raise ConfigValidationError(
-                    message=f"Config validation failed for {path}: {len(validation_errors)} error(s)",
+                    message=message,
                     path=str(path),
                     validation_errors=validation_errors,
                 )
