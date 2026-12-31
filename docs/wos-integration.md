@@ -65,11 +65,13 @@ The client's UTF-8 JSON file contains two complete request bodies. Supply an
 object. Omit `request_id` to let the server assign the recommendation ID.
 
 Use synthetic data only. The client checks both bodies for finite numbers and
-valid Unicode before sending either request. Because the packaged event handler
-stores mapped fields directly, the client uses Apprentice's default PII tokenizer
-to replace detected values such as email addresses in the event data and
-recommendation context. It leaves the event type, skill, request ID and original
-JSON file unchanged.
+valid Unicode before sending either request. The packaged event handler stores
+mapped fields directly, so the client tokenizes the event data and recommendation
+context before sending them. It adds `pii.sensitive_fields` from the
+`apprentice.yaml` beside the script to Apprentice's default protections. For
+example, it replaces a phone number in `payload.input.metadata.phone` with a
+token whether you supply a formatted string or a JSON number. The event type,
+skill, request ID and original JSON file stay unchanged.
 
 ```json
 {

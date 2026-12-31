@@ -10,7 +10,7 @@ from collections.abc import Callable
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
@@ -82,10 +82,36 @@ def create_client(*, local_demo: bool = False) -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS, transport=transport)
 
 
-def _tokenize_inputs(event: dict, request: dict) -> tuple[dict, dict]:
+def _sensitive_fields(sample: Path) -> set[str]:
+    """Read the sample's PII policy without resolving provider credentials."""
+    import yaml
+
+    from apprentice.config_loader import PIIConfig
+    from apprentice.pii_tokenizer import PIITokenizerConfig
+
+    try:
+        settings = yaml.safe_load(sample.read_text(encoding="utf-8"))
+        pii = PIIConfig.model_validate(settings["pii"])
+    except (KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise ValueError(f"invalid pii section in {sample.name}") from exc
+    return set(PIITokenizerConfig().sensitive_fields).union(pii.sensitive_fields)
+
+
+def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict, dict]:
     """Protect configured data before the package handler stores mapped fields."""
     from apprentice.middleware import MiddlewareContext
-    from apprentice.pii_tokenizer import PIITokenizer
+    from apprentice.pii_tokenizer import PIITokenizer, PIITokenizerConfig
+
+    def prepare(value: Any, key: str = "") -> Any:
+        # PIITokenizer only replaces strings. JSON metadata can also contain
+        # sensitive values such as a phone number supplied as an integer.
+        if key in fields and value is not None and not isinstance(value, str):
+            return json.dumps(value, sort_keys=True)
+        if isinstance(value, dict):
+            return {name: prepare(item, name) for name, item in value.items()}
+        if isinstance(value, list):
+            return [prepare(item) for item in value]
+        return value
 
     # Packages can map fields anywhere in the event. Keep routing names and
     # the optional request ID separate from the data to be tokenized.
@@ -93,9 +119,10 @@ def _tokenize_inputs(event: dict, request: dict) -> tuple[dict, dict]:
     context = MiddlewareContext(
         request_id=request.get("request_id") or "",
         task_name=request["skill"],
-        input_data={"event": event_data, "context": request["context"]},
+        input_data=prepare({"event": event_data, "context": request["context"]}),
     )
-    inputs = PIITokenizer().pre_process(context).input_data
+    tokenizer = PIITokenizer(PIITokenizerConfig(sensitive_fields=sorted(fields)))
+    inputs = tokenizer.pre_process(context).input_data
     return (
         {"event_type": event["event_type"], **inputs["event"]},
         {**request, "context": inputs["context"]},
@@ -120,7 +147,8 @@ def load_requests(config_path: Path | None) -> tuple[dict, dict]:
             json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
         if not isinstance(request.get("context"), dict):
             raise ValueError("expected a recommendation.context object")
-        return _tokenize_inputs(event, request)
+        fields = _sensitive_fields(Path(__file__).with_name("apprentice.yaml"))
+        return _tokenize_inputs(event, request, fields)
 
     return (
         {

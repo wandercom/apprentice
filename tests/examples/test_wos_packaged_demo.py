@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
+import pytest
 
 from apprentice import config_loader
 from apprentice.cli.serve import ApprenticeServer
@@ -39,6 +40,11 @@ def documented_config(directory):
     return path, json.loads(sample.group(1))
 
 
+def run_demo(config_path, respond):
+    client = httpx.AsyncClient(base_url="http://example.test", transport=httpx.MockTransport(respond))
+    return asyncio.run(main(client_factory=lambda: client, config_path=config_path))
+
+
 async def handle_request(server, request):
     """Give the real server exactly what the local client writes to the socket."""
     connection = _LocalConnection(request.url.host, request.url.port)
@@ -56,36 +62,39 @@ async def handle_request(server, request):
     return httpx.Response(int(head.split()[1]), content=content)
 
 
-async def test_packaged_demo(tmp_path):
-    config_path, demo = documented_config(tmp_path)
+@pytest.fixture
+def offline_app(tmp_path):
     # The loader replaces this list and the CLI reads it after loading.
     with patch.object(config_loader, "_UNRESOLVED_VARS", []):
         config = config_loader.load_config(EXAMPLES / "apprentice.yaml", env={})
-    package = load_skill_package(EXAMPLES / config.skill_package.path)
-    tasks = {task.task_name for task in config.tasks}
-    skill = demo["recommendation"]["skill"]
     store = TrainingDataStore()
     store.initialize(TrainingDataStoreConfig(base_dir=str(tmp_path), holdout_percentage=0))
-    state = PackageRuntimeState()
-    comparisons = Mock(spec=["record_comparison"])
+    return SimpleNamespace(
+        run=AsyncMock(return_value=SimpleNamespace(output={"category": "technical", "priority": 3})),
+        _real_config=config,
+        _skill_package=load_skill_package(EXAMPLES / config.skill_package.path),
+        _training_data_store=store,
+        _middleware_pipeline=MiddlewarePipeline([PIITokenizer()]),
+        _package_runtime_state=PackageRuntimeState(),
+        _confidence_engine=Mock(spec=["record_comparison"]),
+    )
+
+
+def test_packaged_demo(tmp_path, offline_app):
+    config_path, demo = documented_config(tmp_path)
+    config = offline_app._real_config
+    package = offline_app._skill_package
+    skill = demo["recommendation"]["skill"]
+    server = ApprenticeServer(offline_app)
     recommendation_id = "offline-recommendation-7"
     calls = []
-
-    offline_model = AsyncMock(return_value=SimpleNamespace(output={"category": "technical", "priority": 3}))
-    server = ApprenticeServer(SimpleNamespace(
-        run=offline_model,
-        _skill_package=package,
-        _training_data_store=store,
-        _package_runtime_state=state,
-        _confidence_engine=comparisons,
-    ))
 
     async def respond(request):
         path = request.url.path
         body = json.loads(request.content) if request.content else None
         calls.append((request.method, path, body))
         if path == "/v1/recommendations":
-            assert body["skill"] in tasks
+            assert body["skill"] in {task.task_name for task in config.tasks}
             text = body["context"]["text"]
             assert isinstance(text, str) and text.strip()
             attempts = config.provider.max_retries + 1
@@ -107,7 +116,7 @@ async def test_packaged_demo(tmp_path):
             assert label["category"] and label["priority"]
 
             assert result["mapped"] is True
-            (example,) = store.iter_training_examples(skill)
+            (example,) = offline_app._training_data_store.iter_training_examples(skill)
             assert example.task_type == mapping.skill
             assert json.loads(example.input) == ticket
             assert json.loads(example.output) == label
@@ -121,12 +130,9 @@ async def test_packaged_demo(tmp_path):
             assert skill in {item["name"] for item in result["skills"]}
         return response
 
-    def client_factory():
-        return httpx.AsyncClient(base_url="http://example.test", transport=httpx.MockTransport(respond))
-
     with patch("apprentice.wos_handler.uuid") as ids:
         ids.uuid4.return_value = recommendation_id
-        assert await main(client_factory=client_factory, config_path=config_path) == 0
+        assert run_demo(config_path, respond) == 0
     feedback = {"request_id": recommendation_id, "skill": skill, "feedback_type": "accept"}
     assert calls == [
         ("POST", "/v1/events", demo["event"]),
@@ -134,10 +140,10 @@ async def test_packaged_demo(tmp_path):
         ("POST", "/v1/feedback", feedback),
         ("GET", "/v1/skills", None),
     ]
-    offline_model.assert_awaited_once_with(skill, demo["recommendation"]["context"])
-    (decision,) = state.all_statuses()
+    offline_app.run.assert_awaited_once_with(skill, demo["recommendation"]["context"])
+    (decision,) = offline_app._package_runtime_state.all_statuses()
     assert (decision.task_name, decision.decisions, decision.confidence) == (skill, 1, 1.0)
-    comparisons.record_comparison.assert_called_once_with(
+    offline_app._confidence_engine.record_comparison.assert_called_once_with(
         task_id=skill, input_data=f"feedback:{recommendation_id}", local_output="{}", remote_output="score:1.0"
     )
 
@@ -164,14 +170,9 @@ class TestClientConfig(unittest.TestCase):
 
         run_script(httpx, *args)
         transport = httpx.AsyncClient.call_args.kwargs.get("transport")
-        if args:
-            self.assertIsNotNone(transport)
-        else:
-            self.assertIsNone(transport)
-        self.assertEqual(
-            [call.args[0] for call in client.post.await_args_list],
-            ["/v1/events", "/v1/recommendations", "/v1/feedback"],
-        )
+        self.assertEqual(transport is not None, bool(args))
+        paths = [call.args[0] for call in client.post.await_args_list]
+        self.assertEqual(paths, ["/v1/events", "/v1/recommendations", "/v1/feedback"])
         self.assertEqual(client.post.await_args_list[1].kwargs["timeout"][1], 180.0)
         client.get.assert_awaited_once_with("/v1/skills")
         return [call.kwargs["json"] for call in client.post.await_args_list]
@@ -278,22 +279,21 @@ class TestClientConfig(unittest.TestCase):
         factory.assert_not_called()
 
 
-async def test_synthetic_contact_storage(tmp_path):
+@pytest.mark.parametrize("phone", ["+1 (202) 555-0142", 2025550142])
+def test_synthetic_contact_storage(tmp_path, offline_app, phone):
     path, demo = documented_config(tmp_path)
     address = "demo@example.invalid"
-    demo["event"]["payload"]["input"]["text"] = f"How do I change the sign-in address {address}?"
+    metadata = {name: f"synthetic-{name}" for name in offline_app._real_config.pii.sensitive_fields}
+    metadata.update(phone=phone, secret="synthetic-secret")
+    ticket = demo["event"]["payload"]["input"]
+    ticket["text"] = f"How do I change the sign-in address {address}?"
+    ticket["metadata"] = demo["recommendation"]["context"]["metadata"] = metadata
     path.write_text(json.dumps(demo), encoding="utf-8")
-    store = TrainingDataStore()
-    store.initialize(TrainingDataStoreConfig(base_dir=str(tmp_path), holdout_percentage=0))
-    app = SimpleNamespace(
-        _skill_package=load_skill_package(EXAMPLES / "skill-package.yaml"),
-        _training_data_store=store,
-        _middleware_pipeline=MiddlewarePipeline([PIITokenizer()]),
-        run=AsyncMock(return_value=SimpleNamespace(output={"category": "account", "priority": 3})),
-    )
-    transport = httpx.MockTransport(lambda request: handle_request(ApprenticeServer(app), request))
-    client = httpx.AsyncClient(base_url="http://example.test", transport=transport)
-    result = await main(client_factory=lambda: client, config_path=path)
-    examples = store.iter_training_examples(demo["recommendation"]["skill"])
-    assert examples or result == 1
-    assert all(address not in example.input for example in examples)
+    server = ApprenticeServer(offline_app)
+    assert run_demo(path, lambda request: handle_request(server, request)) == 0
+    (example,) = offline_app._training_data_store.iter_training_examples(demo["recommendation"]["skill"])
+    assert address not in example.input and str(phone) not in example.input
+    stored = json.loads(example.input)["metadata"]
+    assert stored.keys() == metadata.keys()
+    assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", value) for value in stored.values())
+    assert offline_app.run.await_args.args[1]["metadata"] == stored
