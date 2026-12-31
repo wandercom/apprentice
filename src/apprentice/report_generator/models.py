@@ -161,7 +161,7 @@ class Alert(BaseModel):
     alert_type: AlertType
     severity: AlertSeverity
     message: str
-    task_type: Optional[str] = None
+    task_type: Optional[str] = ""
     timestamp: str
 
 
