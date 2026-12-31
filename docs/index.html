@@ -504,9 +504,10 @@
       progressively train a local model, then withdraw the expensive dependency &mdash;
       while maintaining quality guarantees. Automatically. With receipts.
     </p>
-    <pre style="display: inline-block; text-align: left; margin-bottom: 32px; padding: 16px 32px;"><code><span class="code-cmd">pip install</span> apprentice-ai</code></pre>
+    <pre style="display: inline-block; text-align: left; margin-bottom: 32px; padding: 16px 32px;"><code><span class="code-comment"># From the repository root</span>
+<span class="code-cmd">python -m pip install</span> -e .</code></pre>
     <div class="cta-group">
-      <a href="https://github.com/jmcentire/apprentice" class="btn btn-primary">Get Started</a>
+      <a href="#quickstart" class="btn btn-primary">Get Started</a>
       <a href="https://pypi.org/project/apprentice-ai/" class="btn btn-outline">PyPI</a>
       <a href="#how-it-works" class="btn btn-outline">See How It Works</a>
     </div>
@@ -746,39 +747,47 @@
   <div class="container">
     <div class="quickstart-grid">
       <div>
-        <h2>Up and running in 60 seconds</h2>
+        <h2>Quick start</h2>
         <p>
-          Python 3.12+, three dependencies. <code>pip install apprentice-ai</code> and go.
-          For NER-based PII detection: <code>pip install apprentice-ai[ml]</code>.
+          Use Python 3.12+ and a source checkout. From the repository root,
+          install the version that matches the example YAML files.
+          For NER-based PII detection, use <code>python -m pip install -e ".[ml]"</code>.
         </p>
         <p>
-          Define your tasks in YAML &mdash; prompt templates, evaluators, confidence thresholds.
-          Point at a remote API and a local model. Apprentice handles the rest: data collection,
-          fine-tuning, phase transitions, quality monitoring.
+          <code>apprentice.yaml</code> loads <code>skill-package.yaml</code> from the same
+          directory. Set the environment variable referenced by <code>provider.api_key</code>
+          to your provider key, omitting the <code>env:</code> prefix from the variable name.
+        </p>
+        <p>
+          Run the Python code inside an async function with <code>examples/</code>
+          as your working directory.
         </p>
         <p style="margin-top: 24px;">
-          <a href="https://github.com/jmcentire/apprentice" class="btn btn-primary">View on GitHub</a>
+          <a href="https://github.com/wandercom/apprentice" class="btn btn-primary">View on GitHub</a>
         </p>
       </div>
       <div>
-        <pre><code><span class="code-comment"># Install from PyPI</span>
-<span class="code-cmd">pip install</span> apprentice-ai
+        <pre><code><span class="code-comment"># From the repository root</span>
+<span class="code-cmd">python -m pip install</span> -e .
+<span class="code-cmd">cd</span> examples
 
 <span class="code-comment"># As a library</span>
 <span class="code-keyword">from</span> apprentice <span class="code-keyword">import</span> Apprentice
 
-app = <span class="code-keyword">await</span> Apprentice.<span class="code-func">create</span>(<span class="code-string">"apprentice.yaml"</span>)
-response = <span class="code-keyword">await</span> app.<span class="code-func">run</span>(<span class="code-string">"classify_ticket"</span>, {
-    <span class="code-string">"text"</span>: <span class="code-string">"Payment didn't go through"</span>
-})
-<span class="code-comment"># response.source → "local" or "remote"</span>
+app = <span class="code-keyword">await</span> Apprentice.<span class="code-func">from_config</span>(<span class="code-string">"apprentice.yaml"</span>)
+<span class="code-keyword">async with</span> app:
+    response = <span class="code-keyword">await</span> app.<span class="code-func">run</span>(<span class="code-string">"classify_ticket"</span>, {
+        <span class="code-string">"text"</span>: <span class="code-string">"My payment didn't go through"</span>,
+    })
+    print(response.output)
+    print(response.source.value)  <span class="code-comment"># "local" or "remote"</span>
 
 <span class="code-comment"># As a CLI</span>
 <span class="code-cmd">apprentice serve</span> config.yaml
 <span class="code-cmd">apprentice status</span> config.yaml
 <span class="code-cmd">apprentice report</span> config.yaml
 
-<span class="code-comment"># PII evaluation (optional: pip install apprentice-ai[ml])</span>
+<span class="code-comment"># Optional PII evaluation</span>
 <span class="code-cmd">apprentice pii-ingest</span> <span class="code-flag">--limit</span> 1000
 <span class="code-cmd">apprentice pii-evaluate</span> <span class="code-flag">--mode</span> hybrid</code></pre>
       </div>

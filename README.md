@@ -33,25 +33,29 @@ The confidence engine doesn't trust the local model by default. It earns trust t
 
 ## Quick Start
 
+Use Python 3.12+ and a [source checkout](https://github.com/wandercom/apprentice).
+From the repository root, install the version that matches the example YAML files.
+
 ```bash
-pip install apprentice-ai
+python -m pip install -e .
+cd examples
 ```
+
+[`apprentice.yaml`](examples/apprentice.yaml) loads [`skill-package.yaml`](examples/skill-package.yaml)
+from the same directory. Set the environment variable referenced by `provider.api_key`
+to your provider key, omitting the `env:` prefix from the variable name.
+Run this code inside an async function with `examples/` as your working directory.
 
 ```python
 from apprentice import Apprentice
 
-app = await Apprentice.create("apprentice.yaml")
-
-# Routing is automatic — you don't choose the model
-response = await app.run("classify_ticket", {
-    "text": "My payment didn't go through",
-    "metadata": {"source": "email"}
-})
-
-print(response.result)   # {"category": "billing", "priority": 2}
-print(response.source)   # "local" or "remote" or "dual"
-
-await app.close()
+app = await Apprentice.from_config("apprentice.yaml")
+async with app:
+    response = await app.run("classify_ticket", {
+        "text": "My payment didn't go through",
+    })
+    print(response.output)
+    print(response.source.value)  # "local" or "remote"
 ```
 
 ## How It Works
