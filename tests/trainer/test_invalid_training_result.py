@@ -1,5 +1,6 @@
 """Exercise the container entry point with completed and unusable trainer results."""
 
+import io
 import json
 import os
 import runpy
@@ -71,6 +72,9 @@ class TrainingResultTests(unittest.TestCase):
     def test_zero_steps(self):
         self.check_invalid(0.25, 0, "global_step")
 
+    def test_zero_loss_with_zero_steps(self):
+        self.check_invalid(0.0, 0, "global_step")
+
     def test_negative_steps(self):
         self.check_invalid(0.25, -1, "global_step")
 
@@ -86,17 +90,17 @@ class TrainingResultTests(unittest.TestCase):
     def test_direct_main_raises_for_zero_steps(self):
         self.check_direct_failure(0.25, 0, "global_step")
 
-    def check_pipe(self, mode):
+    def check_pipe(self, mode, *python_options):
         # Only a real interpreter shutdown catches a failed final flush (exit 120).
         child = "from tests.trainer.test_invalid_training_result import _run_with_pipe\n_run_with_pipe()"
         for loss, steps, metric in (("0.25", "0", "global_step"), ("nan", "7", "training_loss")):
             with self.subTest(loss=loss, steps=steps):
                 result = subprocess.run(
-                    [sys.executable, "-B", "-c", child, mode, loss, steps],
+                    [sys.executable, "-B", *python_options, "-c", child, mode, loss, steps],
                     cwd=self.job.script.parents[2], capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(result.returncode, 3, result.stderr)
-                if mode in ("healthy", "disconnected-stdout"):
+                if mode == "healthy" or mode.endswith("-stdout"):
                     self.assertIn("[trainer] FATAL:", result.stderr)
                     self.assertIn(metric, result.stderr)
                     self.assertNotIn("Exception ignored", result.stderr)
@@ -121,6 +125,12 @@ class TrainingResultTests(unittest.TestCase):
 
     def test_disconnected_stdout_during_cleanup(self):
         self.check_pipe("disconnected-stdout")
+
+    def test_full_blocking_stdout_during_cleanup(self):
+        self.check_pipe("blocking-full-stdout")
+
+    def test_full_blocking_unbuffered_stdout_during_cleanup(self):
+        self.check_pipe("blocking-full-stdout", "-u")
 
     def check_valid(self, loss, steps):
         job = self.job
@@ -149,35 +159,41 @@ def _run_with_pipe():
     mode, loss, steps = sys.argv[1:]
     case = TrainingResultTests()
     case.setUp()
-    blocking_full = mode in ("blocking-full", "blocking-full-cleanup-failure")
+    blocking_full = mode.startswith("blocking-full")
+    pipe_fd = 1 if mode.endswith("-stdout") else 2
     if mode != "healthy":
         reader, writer = os.pipe()
         if mode == "full" or blocking_full:
-            # Fill safely before attaching stderr. Only the original "full" case drains at cleanup.
+            # Fill safely before attaching the pipe. Only "full" drains at cleanup.
             os.set_blocking(writer, False)
             for chunk in (b"x" * 4096, b"x"):
                 with case.assertRaises(BlockingIOError):
                     while True:
                         os.write(writer, chunk)
             os.set_blocking(writer, blocking_full)
-        elif mode != "disconnected-stdout":
+        elif pipe_fd == 2:
             os.close(reader)
-        os.dup2(writer, 1 if mode == "disconnected-stdout" else 2)
+        if mode == "blocking-full-stdout" and not sys.stdout.write_through:
+            # Leave training logs pending in both buffers so cleanup can trigger a write.
+            sys.stdout.write("x" * io.DEFAULT_BUFFER_SIZE)
+            sys.stdout.write("x" * (io.DEFAULT_BUFFER_SIZE - 1))
+        os.dup2(writer, pipe_fd)
         os.close(writer)
         if blocking_full:
-            case.assertTrue(os.get_blocking(2))
+            case.assertTrue(os.get_blocking(pipe_fd))
 
-    original_mode = os.get_blocking(2)
+    original_modes = os.get_blocking(1), os.get_blocking(2)
     final_cleanup = Mock()
 
     def cleanup(path):
         if not case.job.train.called:
             return
         final_cleanup(path)
-        if mode == "disconnected-stdout":
-            # Send only the final cleanup message to the child's buffered stdout.
+        if pipe_fd == 1:
+            # Route only the final cleanup message to the child's real stdout.
             sys.stdout = sys.__stdout__
-            os.close(reader)
+            if mode == "disconnected-stdout":
+                os.close(reader)
         elif mode == "full":
             # The log reader catches up only when the final cleanup starts.
             os.read(reader, 4096)
@@ -186,5 +202,5 @@ def _run_with_pipe():
 
     code, _ = case.run_invalid(float(loss), int(steps), stderr=sys.stderr, remove_effect=cleanup)
     final_cleanup.assert_called_once_with("/tmp/training")
-    case.assertEqual(os.get_blocking(2), original_mode)
+    case.assertEqual((os.get_blocking(1), os.get_blocking(2)), original_modes)
     sys.exit(code)

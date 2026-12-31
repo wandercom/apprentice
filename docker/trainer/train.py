@@ -87,7 +87,8 @@ def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
         if work_dir.exists():
             shutil.rmtree(str(work_dir))
             required = False  # Reporting success is best effort even at startup.
-            print(f"[trainer] Cleaned up {work_dir}")
+            with _nonblocking(sys.stdout) if sys.exc_info()[0] else nullcontext():
+                print(f"[trainer] Cleaned up {work_dir}")
     except Exception as e:
         if required:
             _fatal(e, 1)
@@ -280,7 +281,6 @@ def main(*, exit_on_error: bool = False) -> None:
         upload(metrics_path, "metrics", 5.0)
         print(f"[trainer] Done. Artifacts at gs://{gcs_bucket}/{gcs_prefix}/{run_id}/")
         print(f"[trainer] Total duration: {time.monotonic() - train_start:.0f}s")
-
     finally:
         _cleanup_work_dir(work_dir)
 
