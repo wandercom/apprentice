@@ -12,6 +12,7 @@ import yaml
 from apprentice import Apprentice, build_from_config
 from apprentice.cli.serve import ApprenticeServer, SecurityConfig
 from apprentice.confidence_engine import ConfidenceEngine
+from apprentice.config_loader import ConfigValidationError
 from apprentice.evaluators import StructuredMatchEvaluator
 from apprentice.package_runtime import PackageRuntimeState
 from apprentice.skill_package import SkillPackage
@@ -610,7 +611,7 @@ def _example_config():
     return cfg
 
 
-def _shape_config(strict):
+def _shape_config(strict, *, primary="structured_match", secondary=None):
     cfg = _example_config()
     if strict is None:
         del cfg["strict_structured_match"]
@@ -618,8 +619,10 @@ def _shape_config(strict):
         cfg["strict_structured_match"] = strict
     task = cfg["tasks"][0]
     task["task_name"] = "shape"
-    task["output_schema"] = [{"name": key, "type": "string", "required": True} for key in "abcde"]
-    task["evaluators"] = [{"type": "structured_match", "match_fields": [{"name": key} for key in "abcd"]}]
+    task["output_schema"] = [{"name": key, "type": "number", "required": key != "e"} for key in "abcde"]
+    task["evaluators"] = [{"type": primary, "match_fields": [{"name": key} for key in "abcd"]}]
+    if secondary:
+        task["evaluators"].append({"type": secondary, "match_fields": [{"name": "e"}]})
     return cfg
 
 
@@ -668,6 +671,14 @@ def test_labeled_example_structured_score(tmp_path, monkeypatch, strict, task):
         assert "local_fields" not in args and "remote_fields" not in args
 
 
+@pytest.mark.parametrize("fields", [{}, {"match_fields": []}])
+def test_strict_startup_names_task_without_fields(tmp_path, monkeypatch, fields):
+    cfg = _shape_config(True)
+    cfg["tasks"][0]["evaluators"] = [{"type": "structured_match", **fields}]
+    with pytest.raises(ConfigValidationError, match="shape.*match_fields"):
+        _build_example(tmp_path, monkeypatch, cfg)
+
+
 def test_strict_labeled_example_preserves_decimal_precision(tmp_path, monkeypatch):
     apprentice = _build_example(tmp_path, monkeypatch, _shape_config(True))
     # Send raw JSON so the client cannot round the two numbers before the POST.
@@ -683,10 +694,10 @@ def test_strict_labeled_example_preserves_decimal_precision(tmp_path, monkeypatc
 @pytest.mark.parametrize(
     ("strict", "groups", "expected"),
     [
-        (True, [["category"], ["priority"]], 0.5),
-        (True, [["priority"], ["category"]], 0.5),
+        (True, [["category"], ["priority"]], 1.0),
+        (True, [["priority"], ["category"]], 0.0),
         (True, [["category", "priority"]], 0.5),
-        (True, [["category"], ["category", "priority"]], 0.5),
+        (True, [["category"], ["category", "priority"]], 1.0),
         (False, [["category"], ["priority"]], 1.0),
     ],
 )
@@ -699,6 +710,38 @@ def test_labeled_structured_evaluators(tmp_path, monkeypatch, strict, groups, ex
     answer = {"category": "billing"}
     body = {"skill": "classify_ticket", "draft_output": answer, "final_output": answer}
     _check_score(_build_example(tmp_path, monkeypatch, cfg), body, expected)
+
+
+@pytest.mark.parametrize(
+    "primary, draft, final, expected",
+    [
+        ("structured_match", {}, {}, 1.0),
+        ("structured_match", {"e": 1}, {"e": 2}, 1.0),
+        ("structured_match", {"e": 1}, {"d": 5, "e": 1}, 0.75),
+        ("exact_match", {}, {}, 1.0),
+        ("exact_match", {"e": 1}, {"d": 5, "e": 1}, 0.0),
+    ],
+)
+def test_secondary_structured_evaluator(tmp_path, monkeypatch, primary, draft, final, expected):
+    cfg = _shape_config(True, primary=primary, secondary="structured_match")
+    answer = {"a": 1, "b": 2, "c": 3, "d": 4}
+    body = {"skill": "shape", "draft_output": answer | draft, "final_output": answer | final}
+    args = _check_score(_build_example(tmp_path, monkeypatch, cfg), body, expected)
+    if primary == "structured_match":
+        assert args["local_fields"] == {key: body["draft_output"][key] for key in "abcd"}
+        assert args["remote_fields"] == {key: body["final_output"][key] for key in "abcd"}
+    else:
+        assert "local_fields" not in args and "remote_fields" not in args
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_ordinary_comparisons_retain_secondary_fields(tmp_path, monkeypatch, strict):
+    cfg = _shape_config(strict, secondary="structured_match")
+    engine = _build_example(tmp_path, monkeypatch, cfg)._confidence_engine
+    draft = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+    final = {**draft, "e": 6}
+    result = engine.record_comparison("shape", "{}", json.dumps(draft), json.dumps(final), draft, final)
+    assert result.score == 0.8
 
 
 @pytest.mark.parametrize("category,priority,expected", [("billing", 1, 0.0), ("technical", 2, 1.0)])
@@ -717,7 +760,7 @@ def test_factory_scoring_example(tmp_path, monkeypatch, category, priority, expe
 
 @pytest.mark.parametrize("source", ["factory", "injected", "params"])
 @pytest.mark.parametrize("strict", [True, False])
-@pytest.mark.parametrize("case", ["wrong", "missing", "draft_missing", "final_missing", "exact", "feedback"])
+@pytest.mark.parametrize("case", ["wrong", "nested", "missing", "draft_missing", "final_missing", "exact", "feedback"])
 def test_injected_structured_scoring(tmp_path, monkeypatch, source, strict, case):
     apprentice = _build_example(tmp_path, monkeypatch, _shape_config(strict))
     engine = apprentice._confidence_engine
@@ -740,6 +783,8 @@ def test_injected_structured_scoring(tmp_path, monkeypatch, source, strict, case
 
     draft = {"a": 1, "b": 2, "c": 3, "d": 4}
     final = {**draft, "d": 5 if case == "wrong" else 4}
+    if case == "nested":
+        draft["d"], final["d"] = [{"value": True}], [{"value": 1}]
     if case in ("missing", "draft_missing"):
         del draft["d"]
     if case in ("missing", "final_missing"):
@@ -757,19 +802,19 @@ def test_injected_structured_scoring(tmp_path, monkeypatch, source, strict, case
         (True, "ignored", 0.75),
         (True, "unused_output", 0.75),
         (True, "unused_nonzero", 0.75),
+        (True, "secondary_decimal", 0.75),
         (True, "invalid_field", None),
         (True, "decimal", 0.75),
         (True, "tiny", 0.75),
         (True, "secondary", 1.0),
-        (True, "exact_first", 0.75),
+        (True, "exact_first", 0.0),
         (True, "semantic_similarity", 1.0),
     ],
 )
 def test_factory_scoring(tmp_path, monkeypatch, strict, case, expected):
-    cfg = _shape_config(strict)
+    secondary = {"secondary": "exact_match", "secondary_decimal": "structured_match"}.get(case)
+    cfg = _shape_config(strict, secondary=secondary)
     evaluators = cfg["tasks"][0]["evaluators"]
-    if case == "secondary":
-        evaluators.append({"type": "exact_match", "match_fields": [{"name": "e"}]})
     if case == "exact_first":
         evaluators.insert(0, {"type": "exact_match", "match_fields": [{"name": "e"}]})
     if case == "semantic_similarity":
@@ -778,6 +823,8 @@ def test_factory_scoring(tmp_path, monkeypatch, strict, case, expected):
     body = '{"skill":"shape","draft_output":{"a":1,"b":2,"c":3,"d":4},"final_output":{"a":1,"b":2,"c":3,"d":5}}'
     if case == "ignored":
         body = body[:-1] + ',"extra":0e99999999999999999999}'
+    elif case == "secondary_decimal":
+        body = body[:-2] + ',"e":1e99999999999999999999}}'
     elif case in ("unused_output", "unused_nonzero"):
         number = "0e99999999999999999999" if case == "unused_output" else "1e99999999999999999999"
         body = body[:-2] + ',"extra":' + number + "}}"

@@ -147,26 +147,24 @@ class ConfidenceEngine:
         if not config.task_evaluator_configs or len(config.task_evaluator_configs) == 0:
             raise ValueError("task_evaluator_configs must contain at least one task entry")
 
-        # Strict matching is a labeled-example override, even when supplied
-        # directly in a structured evaluator's ordinary parameters.
+        # Labeled parameters can narrow the fields of a structured evaluator.
+        # The task's registered evaluator always determines how to score.
         self._labeled_configs: dict[str, TaskEvaluatorConfig] = {}
         for task_id, task_config in config.task_evaluator_configs.items():
             eval_type = task_config.get("evaluator_type")
-            required = {eval_type}
-            direct = task_config.get("params") if eval_type == "structured_match" else None
-            labeled = task_config.get("labeled_params", direct)
+            if eval_type not in evaluator_registry:
+                raise ValueError(
+                    f"Task '{task_id}' references evaluator type '{eval_type}' not found in evaluator registry"
+                )
+            if eval_type != EvaluatorType.structured_match.value:
+                continue
+            labeled = task_config.get("labeled_params", task_config.get("params"))
             if labeled and labeled.get("strict_structured_match") is True:
                 if not labeled.get("match_fields"):
                     raise ValueError(f"Task '{task_id}' requires match_fields")
                 self._labeled_configs[task_id] = TaskEvaluatorConfig(
                     evaluator_type=EvaluatorType.structured_match, **labeled
                 )
-                required.add("structured_match")
-            for name in required:
-                if name not in evaluator_registry:
-                    raise ValueError(
-                        f"Task '{task_id}' references evaluator type '{name}' not found in evaluator registry"
-                    )
 
         # Validate phase thresholds
         # Map test naming to phase_manager naming
@@ -247,12 +245,12 @@ class ConfidenceEngine:
                 f"All task types must be declared in task_evaluator_configs at startup."
             )
 
+        eval_type = task_config["evaluator_type"]
         eval_config = self._labeled_configs.get(key) if labeled_example else None
         if eval_config is None:
             params = dict(task_config.get("params") or {})
             params.pop("strict_structured_match", None)
-            eval_config = TaskEvaluatorConfig(evaluator_type=EvaluatorType(task_config["evaluator_type"]), **params)
-        eval_type = eval_config.evaluator_type.value
+            eval_config = TaskEvaluatorConfig(evaluator_type=EvaluatorType(eval_type), **params)
 
         if eval_type not in self._evaluator_registry:
             raise ValueError(

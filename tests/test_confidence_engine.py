@@ -238,6 +238,7 @@ class TestConfidenceEngineInit:
         available = "semantic_similarity" if missing == "exact_match" else "exact_match"
         if missing == "structured_match":
             task = valid_config.task_evaluator_configs["task_a"]
+            task["evaluator_type"] = "structured_match"
             task["labeled_params"] = {"strict_structured_match": True, "match_fields": ["a"]}
         with pytest.raises(ValueError, match=f"task_a.*{missing}"):
             make_engine(config=valid_config, evaluator_registry={available: MagicMock()})
@@ -271,6 +272,23 @@ class TestConfidenceEngineInit:
 
 class TestRecordComparison:
     """Test record_comparison happy paths, error paths, and edge cases."""
+
+    @pytest.mark.parametrize("register_secondary", [False, True])
+    def test_labeled_params_cannot_replace_primary_evaluator(
+        self, make_engine, valid_config, mock_evaluator, register_secondary
+    ):
+        task = valid_config.task_evaluator_configs["task_a"]
+        task["labeled_params"] = {"strict_structured_match": True, "match_fields": ["e"]}
+        registry = {"exact_match": mock_evaluator(0.0)}
+        secondary = mock_evaluator(1.0)
+        if register_secondary:
+            registry["structured_match"] = secondary
+        engine = make_engine(config=valid_config, evaluator_registry=registry)
+        result = engine.record_comparison("task_a", "{}", "one", "two", labeled_example=True)
+        assert result.evaluator_type == "exact_match"
+        assert result.score == 0.0
+        assert engine.labeled_match_fields("task_a") is None
+        secondary.evaluate.assert_not_called()
 
     def test_happy_path_successful_evaluation(self, engine):
         """Successful evaluation returns correct EvaluationOutcome."""
