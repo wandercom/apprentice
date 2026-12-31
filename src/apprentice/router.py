@@ -230,10 +230,12 @@ class StandInGate(Protocol):
     """Protocol for the optional record of what a stand-in may answer."""
     def check_due(self) -> bool: ...
     def any_working(self, task: str) -> bool: ...
-    def kind_of(self, answer: str) -> Optional[str]: ...
+    def kind_of(self, task: str, answer: str, request: dict) -> Optional[str]: ...
     def works(self, task: str, kind: Optional[str], version: str) -> bool: ...
     def answered(self, request_id: str, task: str, kind: str, version: str) -> None: ...
-    def compare(self, request_id: str, task: str, version: str, stand_in: str, costly: str) -> bool: ...
+    def compare(self, request_id: str, request: str, stand_in: str, costly: str) -> bool: ...
+    def unchecked(self, request_id: str, request: str, stand_in: str) -> None: ...
+    def stands(self, request_id: str) -> bool: ...
 
 
 # ============================================================================
@@ -399,9 +401,12 @@ class RequestRouter:
                 error_detail = f"confidence_engine_unavailable: {str(e)}"
                 raise RoutingError(error_detail)
 
-            # Get sampling decision
+            # Get sampling decision. A stand-in is checked at its own fixed rate.
             try:
-                is_coaching_sample = await self.sampling_scheduler.should_coach()
+                if self.stand_in is not None:
+                    is_coaching_sample = self.stand_in.check_due()
+                else:
+                    is_coaching_sample = await self.sampling_scheduler.should_coach()
             except Exception as e:
                 error_detail = f"sampling_scheduler_unavailable: {str(e)}"
                 raise RoutingError(error_detail)
@@ -449,6 +454,23 @@ class RequestRouter:
             # Log audit entry on success
             if self.config.enable_audit_logging:
                 await self._log_audit_safe(build_audit_entry(request, decision, result, error_detail))
+
+            # Nothing may wait between this last look and the return, so a
+            # mistake settled before it always counts.
+            if (
+                self.stand_in is not None
+                and result.actual_action in (RoutingAction.LOCAL_ONLY, RoutingAction.BOTH_RETURN_LOCAL)
+                and not self.stand_in.stands(request.request_id)
+            ):
+                if result.remote_response is None:
+                    error_detail = "stand_in_withdrawn: it lost this kind of request while answering"
+                    raise RoutingError(error_detail)
+                result = result.model_copy(update={
+                    "response": result.remote_response,
+                    "actual_action": RoutingAction.BOTH_RETURN_REMOTE,
+                })
+                if self.config.enable_audit_logging:
+                    await self._log_audit_safe(build_audit_entry(request, decision, result, "stand_in_withdrawn"))
 
             return result
 
@@ -680,44 +702,50 @@ class RequestRouter:
         start_time = asyncio.get_event_loop().time()
         task = request.task_type
         can_pay = not decision.budget_snapshot.is_exhausted
-        check = gate.check_due() and can_pay
+        check = decision.is_coaching_sample
         local_response = remote_response = None
-        earned = False
+        kind = None
+        same = True
 
-        if check or gate.any_working(task):
+        if (check and can_pay) or gate.any_working(task):
             try:
                 local_response = await self.local_model_backend.call(request)
             except Exception:
                 pass  # The remote model is the way back.
         if local_response is not None:
-            kind = gate.kind_of(local_response.content)
-            earned = gate.works(task, kind, local_response.model_id)
-            if earned and kind is not None:
+            kind = gate.kind_of(task, local_response.content, request.metadata)
+            if kind is not None:
                 gate.answered(request.request_id, task, kind, local_response.model_id)
+        earned = gate.stands(request.request_id)
 
-        action = RoutingAction.LOCAL_ONLY
-        if check or not earned:
-            if not can_pay:
-                raise BudgetStop("budget_exhausted: no stand-in has earned this request")
+        if not can_pay and not earned:
+            raise BudgetStop("budget_exhausted: no stand-in has earned this request")
+        if can_pay and (check or not earned):
             try:
                 remote_response = await self.remote_model_backend.call(request)
             except Exception as e:
                 if not earned:
                     raise RoutingError(f"remote_unavailable: {e}")
-            else:
-                action = RoutingAction.REMOTE_ONLY
+        if check and local_response is not None and remote_response is None:
+            gate.unchecked(request.request_id, request.prompt, local_response.content)
         if local_response is not None and remote_response is not None:
             same = gate.compare(
-                request.request_id, task, local_response.model_id,
-                local_response.content, remote_response.content,
+                request.request_id, request.prompt, local_response.content, remote_response.content
             )
-            use_local = earned and same
-            action = RoutingAction.BOTH_RETURN_LOCAL if use_local else RoutingAction.BOTH_RETURN_REMOTE
 
-        local_answers = action in (RoutingAction.LOCAL_ONLY, RoutingAction.BOTH_RETURN_LOCAL)
+        # Ask again: a mistake may have been settled while a model was answering.
+        use_local = same and gate.stands(request.request_id)
+        if not use_local and remote_response is None:
+            raise RoutingError("stand_in_withdrawn: it lost this kind of request while answering")
+        action = RoutingAction.LOCAL_ONLY
+        if remote_response is not None:
+            action = RoutingAction.REMOTE_ONLY
+            if local_response is not None:
+                action = RoutingAction.BOTH_RETURN_LOCAL if use_local else RoutingAction.BOTH_RETURN_REMOTE
+
         return RoutingResult(
             request_id=request.request_id,
-            response=local_response if local_answers else remote_response,
+            response=local_response if use_local else remote_response,
             intended_action=action,
             actual_action=action,
             phase=decision.phase_context.phase,

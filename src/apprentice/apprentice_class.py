@@ -795,15 +795,19 @@ class Apprentice:
             )
         except BudgetStop as e:
             self._total_errors += 1
-            spend = self._budget_manager.get_report().total_all_time_spend
+            # Name the period that ran out, which may be the day and not the month.
+            report = self._budget_manager.get_report()
+            period = next(p for p in report.active_periods if p.period_type == report.tightest_period)
+            limit = next(
+                item.limit_amount for item in self._budget_manager.config.period_limits
+                if item.period_type == report.tightest_period
+            )
             raise BudgetExhaustedError(
                 error_kind=ErrorKind.budget_exhausted,
-                message=str(e),
+                message=f"{e} ({report.tightest_period.value} budget)",
                 task_name=task_name,
-                budget_limit_usd=next(
-                    task.budget_limit_usd for task in self._config.tasks if task.task_name == task_name
-                ),
-                budget_used_usd=float(spend),
+                budget_limit_usd=float(limit),
+                budget_used_usd=float(period.confirmed_spend + period.reserved_spend),
                 request_id=request_id,
             ) from e
         except Exception as e:

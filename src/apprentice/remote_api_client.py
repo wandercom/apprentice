@@ -279,6 +279,14 @@ class BaseRemoteClient(ABC):
     def __repr__(self) -> str:
         return str(self)
 
+    def _pricing_for(self, answered_by: str) -> Optional[TokenPricing]:
+        """Price the model that answered, or the one asked for if it goes by an alias."""
+        for model in (answered_by, self.config.model):
+            pricing = get_pricing(self.config.provider, model, self.config.pricing_overrides)
+            if pricing is not None:
+                return pricing
+        return None
+
     @abstractmethod
     async def _make_api_request(
         self,
@@ -450,7 +458,7 @@ class AnthropicClient(BaseRemoteClient):
                 else:
                     content = str(content_blocks)
 
-                pricing = get_pricing(self.config.provider, data["model"], self.config.pricing_overrides)
+                pricing = self._pricing_for(data["model"])
                 cost = compute_cost(usage, pricing) if pricing else 0.0
 
                 return TaskResponse(
@@ -571,7 +579,7 @@ class OpenAIClient(BaseRemoteClient):
                 if choices:
                     content = choices[0].get("message", {}).get("content", "")
 
-                pricing = get_pricing(self.config.provider, data.get("model", self.config.model), self.config.pricing_overrides)
+                pricing = self._pricing_for(data.get("model", self.config.model))
                 cost = compute_cost(usage, pricing) if pricing else 0.0
 
                 return TaskResponse(

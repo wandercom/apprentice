@@ -215,7 +215,7 @@ See [`examples/apprentice.yaml`](examples/apprentice.yaml) for more options.
 By default the local model is scored on how often it agrees with the remote one, and it answers when the budget runs out, whether or not it has earned that. Two settings change this:
 
 - **`budget.on_exhausted: stop`** refuses the request when the money runs out, instead of using a local model that hasn't earned it.
-- **`stand_in`** makes the local model earn each kind of request apart, for one exact version, by passing an exam on cases that a person or an outside record has settled. Neither model may settle a case. Everything it hasn't earned goes to the remote model.
+- **`stand_in`** makes the local model earn each kind of request apart, by passing an exam on cases that a person or an outside record has settled. Neither model may settle a case. Everything it hasn't earned goes to the remote model.
 
 ```yaml
 budget: {..., on_exhausted: stop}
@@ -234,14 +234,20 @@ from apprentice.stand_in import ExamCase
 
 app = await build_from_config("examples/stand_in.yaml")
 gate = app.stand_in
-gate.exam("classify_ticket", "llama3.1:8b", [ExamCase("t-1", "billing", True), ...], settled_by="support team")
+gate.exam("classify_ticket", "llama3.1:8b", [ExamCase("t-1", '{"category": "billing"}', right=True), ...], settled_by="support team")
 gate.report("classify_ticket", "llama3.1:8b")   # each kind, its mistakes and what waits to be settled
 gate.settle(request_id, stand_in_right=False, settled_by="support team")
 ```
 
-With `mark: 0.98`, a kind needs 183 settled cases with no mistake to pass on the first try, and more on each later try. One settled mistake takes the kind back at once. When both models answer and differ, the remote answer goes out and the case waits for somebody to settle it; so do some of the cases where they agree, since they can be wrong together. A kind with too many unsettled cases pauses, and a pass expires after 90 days. If a faster path starts answering ahead of the local model, name it in `in_front`: the easy requests are gone, so every kind must pass again on what's left.
+**Who names the kind.** With `kind_field`, the local model sorts its own requests, so the exam has to include the ones it misreads. Draw the cases at random from everything that arrives, strange requests too, and pass the local model's own answer to each. A strange request it takes for billing is then a mistake in billing. If your application already knows the kind of request, put it in the input and name that field in `request_field`; a request without it always goes to the remote model. An answer that misses a required output field goes to the remote model as well.
 
-Exams and settling are Python calls for now; the HTTP server has no route for them. The record is an append-only file, `.apprentice/stand_in.jsonl`. [`examples/stand_in.yaml`](examples/stand_in.yaml) is a complete configuration.
+**Earning it.** With `mark: 0.98`, a kind needs 183 settled cases with no mistake to pass on the first try, and more on each later try. A pass belongs to one model name, one wording of the task and one set of rules, and ends when any of them changes, or after 90 days. Apprentice goes by the model's name, so give new weights a new name. If a faster path starts answering ahead of the local model, name it in `in_front`: the easy requests are gone, so every kind must pass again on what's left.
+
+**Losing it.** One settled mistake takes the kind back at once, even for an answer that's about to go out. When both models answer and differ, the remote answer goes out and the case waits for somebody to settle it; so do some of the cases where they agree, since they can be wrong together, and every check that couldn't be made because the money was spent or the remote model was down. `report` shows each waiting case with the request and both answers. Five of them pause the kind. A new exam doesn't clear them.
+
+**The record.** `.apprentice/stand_in.jsonl` is only ever added to, and several processes on one machine can share it. It holds the text of waiting cases, so protect it like the training data. If it's damaged, or a result can't be saved, nothing counts as earned and everything goes to the remote model. A record that missed a result is renamed to end in `.stopped`, so a restart can't bring a pass back. The log holds what wasn't saved. To go on, start a new record and hold the exams again.
+
+Exams and settling are Python calls for now; the HTTP server has no route for them. [`examples/stand_in.yaml`](examples/stand_in.yaml) is a complete configuration.
 
 ### External Skill Packages
 

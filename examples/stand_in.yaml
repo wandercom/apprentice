@@ -27,7 +27,7 @@ budget:
   on_exhausted: stop
 
 stand_in:
-  kind_field: category
+  kind_field: category  # the model sorts its own requests, so exam it on a fair draw of all of them
   match_fields: [category]
   mark: 0.98
   risk: 0.05

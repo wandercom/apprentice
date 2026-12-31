@@ -1,3 +1,4 @@
+import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -52,6 +53,30 @@ async def test_router_budget_adapter_releases_reservation_for_local_only():
 
     assert manager.released == [Decimal("0.25")]
     assert manager.recorded == []
+
+
+async def test_a_refused_request_never_releases_what_another_one_holds():
+    manager = FakeBudgetManager()
+    adapter = RouterBudgetAdapter(manager, Decimal("0.25"))
+    held, refused = asyncio.Event(), asyncio.Event()
+
+    async def paying():
+        await adapter.check_budget()
+        held.set()
+        await refused.wait()
+        assert manager.released == []
+        await adapter.record_spend(0.10)
+
+    async def turned_away():
+        await held.wait()
+        manager.allowed = False
+        await adapter.check_budget()
+        await adapter.release_reservation()
+        refused.set()
+
+    await asyncio.gather(paying(), turned_away())
+    assert manager.released == []
+    assert manager.recorded[0][:2] == (Decimal("0.1"), Decimal("0.25"))
 
 
 async def test_router_remote_adapter_fails_closed_without_pii_guard():

@@ -23,7 +23,7 @@ from pydantic import (
     model_validator,
 )
 
-from apprentice.stand_in import StandInRules
+from apprentice.stand_in_rules import StandInRules
 
 
 # ============================================================================
@@ -506,14 +506,19 @@ class ApprenticeConfig(BaseModel):
                             f"Config validation failed: match field '{match_field.name}' not found in output_schema of task '{task.task_name}'"
                         )
 
-        # Validate the stand-in's kind is something every task answers with
-        if self.stand_in is not None and self.stand_in.kind_field is not None:
+        # Validate the stand-in's kind is something every task is given or answers with
+        if self.stand_in is not None:
             for task in self.tasks:
-                if self.stand_in.kind_field not in {field.name for field in task.output_schema}:
-                    errors.append(
-                        f"Config validation failed: stand_in kind_field '{self.stand_in.kind_field}' "
-                        f"not found in output_schema of task '{task.task_name}'"
-                    )
+                for setting, name, schema in (
+                    ("request_field", self.stand_in.request_field, "input_schema"),
+                    ("kind_field", self.stand_in.kind_field, "output_schema"),
+                    *(("match_fields", field, "output_schema") for field in self.stand_in.match_fields),
+                ):
+                    if name is not None and name not in {field.name for field in getattr(task, schema)}:
+                        errors.append(
+                            f"Config validation failed: stand_in {setting} '{name}' "
+                            f"not found in {schema} of task '{task.task_name}'"
+                        )
 
         # Validate evaluator-specific required fields
         for task in self.tasks:
