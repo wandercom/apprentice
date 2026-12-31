@@ -10,7 +10,7 @@ from math import isfinite
 from typing import Annotated, Any, ClassVar, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo, ValidatorFunctionWrapHandler
-from pydantic import ValidationError as PydanticValidationError, create_model, field_validator, model_serializer
+from pydantic import ValidationError as PydanticValidationError, create_model, field_serializer, field_validator
 
 def _enum(name, doc, members):
     return Enum(name, {"__doc__": doc, **{key: key for key in members.split()}}, type=str, module=__name__)
@@ -127,12 +127,10 @@ class ConfidenceSnapshot(BaseModel):
             raise ValueError("last_updated must be timezone-aware")
         return v
 
-    @model_serializer(mode="wrap")  # serialize_as_any bypasses field serializers.
-    def _serialize_snapshot(self, handler, info):
-        data = handler(self)
-        if info.mode == "json" and "last_updated" in data:
-            data["last_updated"] = self.serialize_last_updated(self.last_updated)
-        return data
+    # serialize_as_any=True skips a static field serializer but calls an instance method.
+    @field_serializer("last_updated", when_used="json")
+    def _serialize_timestamp(self, value: datetime):
+        return self.serialize_last_updated(value)
 
     @staticmethod  # Pydantic drops offset seconds. Try UTC, then ±23:59.
     def serialize_last_updated(value: datetime) -> datetime | str:

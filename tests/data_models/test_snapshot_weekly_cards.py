@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from random import Random
 
 import pytest
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from src.data_models import (
     ConfidenceSnapshot,
@@ -56,6 +56,18 @@ def test_offset_seconds_preserve_noon_utc(round_trip):
     _check_card(round_trip(original), original)
 
 
+@pytest.mark.parametrize("round_trip", [_direct, _wrapped])
+@pytest.mark.parametrize("offset_us", [-1, 1])
+def test_repeated_round_trips_at_midnight(round_trip, offset_us):
+    midnight = datetime(2025, 1, 6, tzinfo=UTC)
+    zone = timezone(timedelta(microseconds=offset_us))
+    original = create_confidence_snapshot("seed", 0.75, 1, 0.5, 0.75, last_updated=midnight.astimezone(zone))
+    restored = original
+    for _ in range(2):
+        restored = round_trip(restored)
+        _check_card(restored, original)
+
+
 @pytest.mark.parametrize("serialize_as_any", [False, True])
 def test_timestamp_serialization_respects_mode_and_selected_fields(serialize_as_any):
     timestamp = datetime.fromisoformat("2025-01-06T11:59:30-00:00:30")
@@ -67,6 +79,28 @@ def test_timestamp_serialization_respects_mode_and_selected_fields(serialize_as_
     assert json.loads(selected) == {"task_id": "seed"}
     decoded = card.model_dump(mode="json", serialize_as_any=serialize_as_any)
     _check_card(ConfidenceSnapshot.model_validate(decoded, strict=False), card)
+
+
+@pytest.mark.parametrize("serialize_as_any", [False, True])
+@pytest.mark.parametrize("timestamp", ["2025-01-06T12:00:30+00:00:30", "0001-01-01T00:00:00+23:59:59"])
+def test_aliased_timestamp_preserves_instant(timestamp, serialize_as_any):
+    class AliasedSnapshot(ConfidenceSnapshot):
+        last_updated: datetime = Field(alias="lastUpdated")
+
+    card = AliasedSnapshot(
+        task_id="seed",
+        score=0.0,
+        phase=Phase.PHASE_1_REMOTE_ONLY,
+        sample_count=0,
+        threshold_phase2=0.5,
+        threshold_phase3=0.75,
+        lastUpdated=datetime.fromisoformat(timestamp),
+    )
+    payload = card.model_dump_json(by_alias=True, serialize_as_any=serialize_as_any)
+    restored = AliasedSnapshot.model_validate_json(payload)
+    assert restored.last_updated == card.last_updated
+    assert restored == card
+    assert card.model_dump(mode="json", by_alias=True, serialize_as_any=serialize_as_any) == json.loads(payload)
 
 
 def test_aware_datetime_validator_accepts_factory_timestamp():
