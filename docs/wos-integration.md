@@ -68,10 +68,11 @@ Use synthetic data only. The client checks both bodies for finite numbers and
 valid Unicode before sending either request. The packaged event handler stores
 mapped fields directly, so the client tokenizes the event data and recommendation
 context before sending them. It adds `pii.sensitive_fields` from the
-`apprentice.yaml` beside the script to Apprentice's default protections. For
-example, it replaces a phone number in `payload.input.metadata.phone` with a
-token whether you supply a formatted string or a JSON number. The event type,
-skill, request ID and original JSON file stay unchanged.
+`apprentice.yaml` beside the script to Apprentice's default protections.
+For example, the client tokenizes both strings and JSON numbers under the
+metadata keys `phone` and `contact.phone`. It also recognizes callback numbers
+such as `+1 (202) 555-0142` in ticket text and recommendation context. The
+event type, skill, request ID and original JSON file stay unchanged.
 
 ```json
 {

@@ -102,15 +102,16 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     from apprentice.middleware import MiddlewareContext
     from apprentice.pii_tokenizer import PIITokenizer, PIITokenizerConfig
 
-    def prepare(value: Any, key: str = "") -> Any:
-        # PIITokenizer only replaces strings. JSON metadata can also contain
-        # sensitive values such as a phone number supplied as an integer.
-        if key in fields and value is not None and not isinstance(value, str):
+    def prepare(value: Any, path: str = "") -> Any:
+        # Match the tokenizer's full path or leaf name, including literal dots
+        # in JSON keys. It only replaces strings, even for sensitive fields.
+        sensitive = path in fields or path.rsplit(".", 1)[-1] in fields
+        if sensitive and value is not None and not isinstance(value, str):
             return json.dumps(value, sort_keys=True)
         if isinstance(value, dict):
-            return {name: prepare(item, name) for name, item in value.items()}
+            return {name: prepare(item, f"{path}.{name}" if path else name) for name, item in value.items()}
         if isinstance(value, list):
-            return [prepare(item) for item in value]
+            return [prepare(item, path) for item in value]
         return value
 
     # Packages can map fields anywhere in the event. Keep routing names and
@@ -121,8 +122,11 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
         task_name=request["skill"],
         input_data=prepare({"event": event_data, "context": request["context"]}),
     )
-    tokenizer = PIITokenizer(PIITokenizerConfig(sensitive_fields=sorted(fields)))
-    inputs = tokenizer.pre_process(context).input_data
+    # Extend the built-in phone pattern to cover spaces and parenthesized
+    # area codes in free text, including an optional country calling code.
+    phone_pattern = r"(?<!\w)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}\b"
+    policy = PIITokenizerConfig(sensitive_fields=sorted(fields), custom_patterns={"phone": phone_pattern})
+    inputs = PIITokenizer(policy).pre_process(context).input_data
     return (
         {"event_type": event["event_type"], **inputs["event"]},
         {**request, "context": inputs["context"]},

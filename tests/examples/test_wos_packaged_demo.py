@@ -158,18 +158,13 @@ def run_script(httpx, *args):
 
 class TestClientConfig(unittest.TestCase):
     def run_cli(self, *args):
-        httpx = MagicMock()
-        httpx.AsyncBaseTransport = object
-        client = httpx.AsyncClient.return_value.__aenter__.return_value
-        client.post.side_effect = [
-            Mock(status_code=200, json=lambda: {}),
-            Mock(status_code=200, json=lambda: {"recommendation_id": "choice-5"}),
-            Mock(status_code=200, json=lambda: {}),
-        ]
-        client.get.return_value = Mock(status_code=200, json=lambda: [])
-
-        run_script(httpx, *args)
-        transport = httpx.AsyncClient.call_args.kwargs.get("transport")
+        module = MagicMock(AsyncBaseTransport=object)
+        client = module.AsyncClient.return_value.__aenter__.return_value
+        ok = httpx.Response(200, json={})
+        client.post.side_effect = [ok, httpx.Response(200, json={"recommendation_id": "choice-5"}), ok]
+        client.get.return_value = httpx.Response(200, json=[])
+        run_script(module, *args)
+        transport = module.AsyncClient.call_args.kwargs.get("transport")
         self.assertEqual(transport is not None, bool(args))
         paths = [call.args[0] for call in client.post.await_args_list]
         self.assertEqual(paths, ["/v1/events", "/v1/recommendations", "/v1/feedback"])
@@ -207,8 +202,7 @@ class TestClientConfig(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path, demo = documented_config(Path(directory))
             address = "contact@example.invalid"
-            demo["event"]["payload"]["input"]["text"] = address
-            demo["recommendation"]["context"]["text"] = address
+            demo["event"]["payload"]["input"]["text"] = demo["recommendation"]["context"]["text"] = address
             path.write_text(json.dumps(demo), encoding="utf-8")
             event, request, _ = self.run_cli("--config", str(path))
             self.assertEqual(path.read_text(encoding="utf-8"), json.dumps(demo))
@@ -280,20 +274,26 @@ class TestClientConfig(unittest.TestCase):
 
 
 @pytest.mark.parametrize("phone", ["+1 (202) 555-0142", 2025550142])
-def test_synthetic_contact_storage(tmp_path, offline_app, phone):
+@pytest.mark.parametrize("callback", [None, "+1 (202) 555-0142", "(202) 555-0142", "202 555 0142", "202-555-0142"])
+def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback):
     path, demo = documented_config(tmp_path)
     address = "demo@example.invalid"
     metadata = {name: f"synthetic-{name}" for name in offline_app._real_config.pii.sensitive_fields}
-    metadata.update(phone=phone, secret="synthetic-secret")
-    ticket = demo["event"]["payload"]["input"]
-    ticket["text"] = f"How do I change the sign-in address {address}?"
-    ticket["metadata"] = demo["recommendation"]["context"]["metadata"] = metadata
+    metadata.update({"phone": phone, "contact.phone": phone, "secret": "synthetic-secret"})
+    ticket = {"metadata": metadata, "text": f"How do I change the sign-in address {address}?"}
+    if callback:
+        ticket["text"] += f" Please call {callback}."
+    demo["event"]["payload"]["input"] = demo["recommendation"]["context"] = ticket
     path.write_text(json.dumps(demo), encoding="utf-8")
     server = ApprenticeServer(offline_app)
     assert run_demo(path, lambda request: handle_request(server, request)) == 0
     (example,) = offline_app._training_data_store.iter_training_examples(demo["recommendation"]["skill"])
     assert address not in example.input and str(phone) not in example.input
-    stored = json.loads(example.input)["metadata"]
-    assert stored.keys() == metadata.keys()
-    assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", value) for value in stored.values())
-    assert offline_app.run.await_args.args[1]["metadata"] == stored
+    stored = json.loads(example.input)
+    assert stored["metadata"].keys() == metadata.keys()
+    assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", value) for value in stored["metadata"].values())
+    if callback == phone:
+        assert stored["text"].endswith(f' Please call {stored["metadata"]["phone"]}.')
+    elif callback:
+        assert re.search(r" Please call <PII:phone:[0-9a-f]+>\.$", stored["text"])
+    assert offline_app.run.await_args.args[1] == stored
