@@ -25,6 +25,15 @@ def _wrapped(card):
     return deserialize_model(serialize_model(card), "ConfidenceSnapshot")
 
 
+def _as_any(card):
+    return ConfidenceSnapshot.model_validate_json(card.model_dump_json(serialize_as_any=True))
+
+
+def _as_any_round_trip(card):
+    payload = card.model_dump_json(serialize_as_any=True, round_trip=True)
+    return ConfidenceSnapshot.model_validate_json(payload)
+
+
 def _check_card(card, expected):
     assert isinstance(card, ConfidenceSnapshot)
     assert card.last_updated.utcoffset() is not None
@@ -32,7 +41,7 @@ def _check_card(card, expected):
     assert card == expected
 
 
-@pytest.mark.parametrize("round_trip", [_direct, _wrapped])
+@pytest.mark.parametrize("round_trip", [_direct, _wrapped, _as_any, _as_any_round_trip])
 def test_offset_seconds_preserve_noon_utc(round_trip):
     original = ConfidenceSnapshot(
         task_id="seed",
@@ -45,6 +54,19 @@ def test_offset_seconds_preserve_noon_utc(round_trip):
     )
     assert original.last_updated.astimezone(UTC) == datetime(2025, 1, 6, 12, tzinfo=UTC)
     _check_card(round_trip(original), original)
+
+
+@pytest.mark.parametrize("serialize_as_any", [False, True])
+def test_timestamp_serialization_respects_mode_and_selected_fields(serialize_as_any):
+    timestamp = datetime.fromisoformat("2025-01-06T11:59:30-00:00:30")
+    card = create_confidence_snapshot("seed", 0.0, 0, 0.5, 0.75, last_updated=timestamp)
+
+    native = card.model_dump(include={"last_updated"}, serialize_as_any=serialize_as_any)
+    assert native == {"last_updated": timestamp}
+    selected = card.model_dump_json(include={"task_id"}, serialize_as_any=serialize_as_any)
+    assert json.loads(selected) == {"task_id": "seed"}
+    decoded = card.model_dump(mode="json", serialize_as_any=serialize_as_any)
+    _check_card(ConfidenceSnapshot.model_validate(decoded, strict=False), card)
 
 
 def test_aware_datetime_validator_accepts_factory_timestamp():
@@ -131,7 +153,7 @@ def boundary_snapshot(request):
     )
 
 
-@pytest.mark.parametrize("round_trip", [_direct, _wrapped])
+@pytest.mark.parametrize("round_trip", [_direct, _wrapped, _as_any, _as_any_round_trip])
 def test_offset_seconds_at_datetime_limits(boundary_snapshot, round_trip):
     # Aware equality compares instants even when astimezone(UTC) would overflow.
     assert round_trip(boundary_snapshot) == boundary_snapshot

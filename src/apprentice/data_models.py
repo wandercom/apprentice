@@ -1,5 +1,4 @@
 """Shared, frozen Pydantic contracts and their factories (PACT:data_models)."""
-
 import json
 import uuid
 from bisect import bisect_right
@@ -11,7 +10,7 @@ from math import isfinite
 from typing import Annotated, Any, ClassVar, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo, ValidatorFunctionWrapHandler
-from pydantic import ValidationError as PydanticValidationError, create_model, field_serializer, field_validator
+from pydantic import ValidationError as PydanticValidationError, create_model, field_validator, model_serializer
 
 def _enum(name, doc, members):
     return Enum(name, {"__doc__": doc, **{key: key for key in members.split()}}, type=str, module=__name__)
@@ -58,7 +57,6 @@ EvaluatorType = _enum("EvaluatorType", "StrEnum representing the type of evaluat
 BudgetPeriodUnit = _enum("BudgetPeriodUnit", "StrEnum for budget period granularity.", "HOURLY DAILY WEEKLY MONTHLY")
 EvaluationResultType = _enum("EvaluationResultType", "StrEnum discriminator for the EvaluationResult discriminated "
     "union.", "EXACT_MATCH_RESULT FUZZY_MATCH_RESULT SEMANTIC_SIMILARITY_RESULT LLM_JUDGE_RESULT CUSTOM_RESULT")
-
 TaskId = Annotated[str, Field(min_length=1, max_length=128, pattern=r'^[a-z][a-z0-9_-]*$')]
 ModelId = Annotated[str, Field(min_length=1, max_length=256)]
 ConfidenceScore = Annotated[float, Field(ge=0.0, le=1.0)]
@@ -129,8 +127,14 @@ class ConfidenceSnapshot(BaseModel):
             raise ValueError("last_updated must be timezone-aware")
         return v
 
-    @field_serializer("last_updated", when_used="json")  # Pydantic drops offset seconds. Try UTC, then ±23:59.
-    @staticmethod
+    @model_serializer(mode="wrap")  # serialize_as_any bypasses field serializers.
+    def _serialize_snapshot(self, handler, info):
+        data = handler(self)
+        if info.mode == "json" and "last_updated" in data:
+            data["last_updated"] = self.serialize_last_updated(self.last_updated)
+        return data
+
+    @staticmethod  # Pydantic drops offset seconds. Try UTC, then ±23:59.
     def serialize_last_updated(value: datetime) -> datetime | str:
         if (offset := value.utcoffset()) is None or not offset % timedelta(minutes=1):
             return value
@@ -153,7 +157,6 @@ TrainingExample = _model("TrainingExample", "Frozen Pydantic model representing 
     _date(), _nonempty("source_request_id"), _dicts("input_data", "output_data"),
     example_id=str, task_id=TaskId, input_data=dict, output_data=dict, model_id=ModelId, created_at=datetime,
     quality_score=(Optional[ConfidenceScore], None), source_request_id=str)
-
 ExactMatchResult = _model("ExactMatchResult", "Evaluation result for exact match comparison.",
     result_type=EvaluationResultType, is_match=bool, matched_fields=_EmptyList, mismatched_fields=_EmptyList)
 FuzzyMatchResult = _model("FuzzyMatchResult", "Evaluation result for fuzzy/approximate match comparison.",
@@ -167,7 +170,6 @@ LlmJudgeResult = _model("LlmJudgeResult", "Evaluation result from an LLM-as-judg
 CustomEvalResult = _model("CustomEvalResult", "Evaluation result from a custom/plugin evaluator.", _dicts("details"),
     result_type=EvaluationResultType, score=ConfidenceScore, is_pass=bool, evaluator_name=str, details=_EmptyDict)
 EvaluationResult = Union[ExactMatchResult, FuzzyMatchResult, SemanticSimilarityResult, LlmJudgeResult, CustomEvalResult]
-
 ComparisonPair = _model("ComparisonPair", "Frozen Pydantic model representing a side-by-side comparison of remote vs. "
     "local model outputs.", _date(), _dicts("input_data", "remote_output", "local_output"), pair_id=str, task_id=TaskId,
     input_data=dict, remote_output=dict, local_output=dict, remote_model_id=ModelId, local_model_id=ModelId,
@@ -177,7 +179,6 @@ ModelVersion = _model("ModelVersion", "Frozen Pydantic model representing a vers
     extra="ignore", version_id=str, model_id=ModelId, path=str, validation_score=ConfidenceScore,
     promoted_at=(Optional[datetime], None), created_at=datetime, training_example_count=_Count,
     parent_version_id=(Optional[str], None), is_active=bool)
-
 StoryStep = _model("StoryStep", "A single chronological step in a learning story. Immutable (frozen=True).\n"
     "Represents one task execution with its inputs, outputs, model used, and\noptional confidence score.",
     _dicts("metadata", named=True), step_id=_Text, task_type=_Text, input_data=Any, output_data=(Any, None),
@@ -187,7 +188,6 @@ Story = _model("Story", "An ordered collection of StorySteps representing a comp
     "closed_at is None for open stories.", _date("created_at", utc=True), _date("closed_at", optional=True, utc=True),
     _dicts("context", named=True), story_id=_Text, story_type=_Text, steps=list[StoryStep], created_at=datetime,
     closed_at=(Optional[datetime], None), context=_EmptyDict)
-
 ValidationError = ValidationErrorDetail = create_model("ValidationErrorDetail", __module__=__name__,
     __config__=ConfigDict(strict=True), __doc__="Structured detail about a single Pydantic validation error.",
     field=(str, ...), message=(str, ...), value=(Optional[str], None), error_type=(str, ...))
