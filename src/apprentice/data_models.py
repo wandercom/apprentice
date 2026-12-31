@@ -1,99 +1,82 @@
-"""Shared Data Models (PACT:data_models) v1
-
-Pydantic v2 immutable data models forming the inter-component contract for the entire Apprentice system.
-All models use frozen=True and strict=True as baseline.
-Contract models use extra='forbid'; persisted models use extra='ignore' for forward compatibility.
-"""
+"""Shared, frozen Pydantic contracts and their factories (PACT:data_models)."""
 
 import json
-import math
 import uuid
+from bisect import bisect_right
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
+from math import isfinite
 from typing import Annotated, Any, ClassVar, Optional, Union
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    TypeAdapter,
-    ValidationInfo,
-    field_serializer,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo, create_model
+from pydantic import field_serializer, field_validator
 
+def _enum(name, doc, members):
+    return Enum(name, {"__doc__": doc, **{key: key for key in members.split()}}, type=str, module=__name__)
 
-# ===========================================================================
-# Enums
-# ===========================================================================
+def _model(name, doc, *checks, extra=None, **fields):  # Required types or (type, default) pairs.
+    config = ConfigDict(frozen=True, strict=True, **({"extra": extra} if extra else {}))
+    definitions = {key: value if isinstance(value, tuple) else (value, ...) for key, value in fields.items()}
+    return create_model(name, __module__=__name__, __doc__=doc, __config__=config,
+                        __validators__={check.__name__: check for check in checks}, **definitions)
 
-class Phase(str, Enum):
-    """StrEnum representing the current operational phase."""
-    PHASE_1_REMOTE_ONLY = "PHASE_1_REMOTE_ONLY"
-    PHASE_2_SAMPLING = "PHASE_2_SAMPLING"
-    PHASE_3_LOCAL_PRIMARY = "PHASE_3_LOCAL_PRIMARY"
+def _date(field="created_at", *others, optional=False, utc=False):
+    kind = Optional[datetime] if optional else datetime
+    def validate(cls, v: kind) -> kind:
+        if (v is not None or not optional) and v.tzinfo is None:
+            raise ValueError(f"{'period datetime' if others else field} must be timezone-aware")
+        if utc and v is not None and v.utcoffset().total_seconds() != 0:
+            raise ValueError(f"{field} must be {'None or ' if optional else ''}a UTC-aware datetime")
+        return v
+    validate.__name__ = "validate_" + (f"{field}_utc" if utc else field if optional else "aware_datetime")
+    return field_validator(field, *others)(validate)
 
+def _check(name, predicate, message, source, result, *fields):
+    def validate(cls, v: source) -> result:
+        if not predicate(v):
+            raise ValueError(message)
+        return v
+    validate.__name__ = "validate_" + name
+    return field_validator(*fields)(validate)
 
-class RoutingDecision(str, Enum):
-    """StrEnum representing where a request is routed."""
-    REMOTE = "REMOTE"
-    LOCAL = "LOCAL"
-    LOCAL_WITH_REMOTE_COMPARISON = "LOCAL_WITH_REMOTE_COMPARISON"
-    LOCAL_FALLBACK_TO_REMOTE = "LOCAL_FALLBACK_TO_REMOTE"
+def _nonempty(field):
+    return _check(field, bool, f"{field} cannot be empty", str, str, field)
 
+def _dicts(*fields, named=False):
+    method = f"{fields[0]}_dict" if named else "dict"
+    message = f"{fields[0]} must be a dict" if named else "Must be a dict"
+    return _check(method, lambda v: isinstance(v, dict), message, Any, dict, *fields)
 
-class EvaluatorType(str, Enum):
-    """StrEnum representing the type of evaluator used for comparing responses."""
-    EXACT_MATCH = "EXACT_MATCH"
-    FUZZY_MATCH = "FUZZY_MATCH"
-    SEMANTIC_SIMILARITY = "SEMANTIC_SIMILARITY"
-    LLM_JUDGE = "LLM_JUDGE"
-    CUSTOM = "CUSTOM"
-
-
-class BudgetPeriodUnit(str, Enum):
-    """StrEnum for budget period granularity."""
-    HOURLY = "HOURLY"
-    DAILY = "DAILY"
-    WEEKLY = "WEEKLY"
-    MONTHLY = "MONTHLY"
-
-
-class EvaluationResultType(str, Enum):
-    """StrEnum discriminator for the EvaluationResult discriminated union."""
-    EXACT_MATCH_RESULT = "EXACT_MATCH_RESULT"
-    FUZZY_MATCH_RESULT = "FUZZY_MATCH_RESULT"
-    SEMANTIC_SIMILARITY_RESULT = "SEMANTIC_SIMILARITY_RESULT"
-    LLM_JUDGE_RESULT = "LLM_JUDGE_RESULT"
-    CUSTOM_RESULT = "CUSTOM_RESULT"
-
-
-# ===========================================================================
-# Type Aliases for Domain Primitives
-# ===========================================================================
+Phase = _enum("Phase", "StrEnum representing the current operational phase.",
+              "PHASE_1_REMOTE_ONLY PHASE_2_SAMPLING PHASE_3_LOCAL_PRIMARY")
+RoutingDecision = _enum("RoutingDecision", "StrEnum representing where a request is routed.",
+                        "REMOTE LOCAL LOCAL_WITH_REMOTE_COMPARISON LOCAL_FALLBACK_TO_REMOTE")
+EvaluatorType = _enum("EvaluatorType", "StrEnum representing the type of evaluator used for comparing responses.",
+                      "EXACT_MATCH FUZZY_MATCH SEMANTIC_SIMILARITY LLM_JUDGE CUSTOM")
+BudgetPeriodUnit = _enum("BudgetPeriodUnit", "StrEnum for budget period granularity.", "HOURLY DAILY WEEKLY MONTHLY")
+EvaluationResultType = _enum("EvaluationResultType", "StrEnum discriminator for the EvaluationResult discriminated "
+    "union.", "EXACT_MATCH_RESULT FUZZY_MATCH_RESULT SEMANTIC_SIMILARITY_RESULT LLM_JUDGE_RESULT CUSTOM_RESULT")
 
 TaskId = Annotated[str, Field(min_length=1, max_length=128, pattern=r'^[a-z][a-z0-9_-]*$')]
 ModelId = Annotated[str, Field(min_length=1, max_length=256)]
 ConfidenceScore = Annotated[float, Field(ge=0.0, le=1.0)]
 CostAmount = Annotated[Decimal, Field(ge=0)]
-AwareDatetime = datetime  # We'll validate timezone-awareness separately
+AwareDatetime = datetime
+_Count = Annotated[int, Field(ge=0)]
+_Text = Annotated[str, Field(min_length=1)]
+_EmptyDict = (dict, Field(default_factory=dict))
+_EmptyList = (list, Field(default_factory=list))
 
-
-# ===========================================================================
-# Data Models
-# ===========================================================================
-
-class TaskRequest(BaseModel):
+class TaskRequest(BaseModel, frozen=True, strict=True, extra="forbid"):
     """Frozen Pydantic model representing an incoming task request."""
-    model_config = ConfigDict(frozen=True, extra='forbid', strict=True)
-
     request_id: str
     task_id: TaskId
     input_data: dict
     created_at: AwareDatetime
     metadata: dict = Field(default_factory=dict)
+    validate_dict = _dicts("input_data", "metadata")
 
     @field_validator('created_at')
     @classmethod
@@ -102,898 +85,215 @@ class TaskRequest(BaseModel):
             raise ValueError("created_at must be timezone-aware")
         return v
 
-    @field_validator('input_data', 'metadata')
-    @classmethod
-    def validate_dict(cls, v: Any) -> dict:
-        if not isinstance(v, dict):
-            raise ValueError("Must be a dict")
-        return v
-
-
-class TaskResponse(BaseModel):
-    """Frozen Pydantic model representing the response to a task request."""
-    model_config = ConfigDict(frozen=True, extra='forbid', strict=True)
-
-    request_id: str
-    task_id: TaskId
-    output_data: dict
-    model_used: ModelId
-    routing_decision: RoutingDecision
-    phase: Phase
-    confidence_at_decision: ConfidenceScore
-    created_at: AwareDatetime
-    latency_ms: Annotated[float, Field(ge=0.0)]
-    cost_incurred: CostAmount
-    metadata: dict = Field(default_factory=dict)
-
-    @field_validator('created_at')
-    @classmethod
-    def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError("created_at must be timezone-aware")
-        return v
-
-    @field_validator('output_data', 'metadata')
-    @classmethod
-    def validate_dict(cls, v: Any) -> dict:
-        if not isinstance(v, dict):
-            raise ValueError("Must be a dict")
-        return v
-
-
-class BudgetPeriod(BaseModel):
-    """Frozen Pydantic model tracking a single budget period window."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    unit: BudgetPeriodUnit
-    period_start: AwareDatetime
-    period_end: AwareDatetime
-
-    @field_validator('period_start', 'period_end')
-    @classmethod
-    def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError("period datetime must be timezone-aware")
-        return v
-
-
-class BudgetState(BaseModel):
-    """Frozen Pydantic model representing current budget state (extra='ignore' for persistence)."""
-    model_config = ConfigDict(frozen=True, extra='ignore', strict=True)
-
-    task_id: TaskId
-    total_budget: CostAmount
-    spent: CostAmount
-    remaining: Decimal  # Can be negative when overspent
-    period: BudgetPeriod
-    is_exhausted: bool
-    last_updated: AwareDatetime
-    request_count: Annotated[int, Field(ge=0)]
-
-    @field_validator('last_updated')
-    @classmethod
-    def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError("last_updated must be timezone-aware")
-        return v
-
+TaskResponse = _model("TaskResponse", "Frozen Pydantic model representing the response to a task request.",
+    _date(), _dicts("output_data", "metadata"), extra="forbid", request_id=str, task_id=TaskId, output_data=dict,
+    model_used=ModelId, routing_decision=RoutingDecision, phase=Phase, confidence_at_decision=ConfidenceScore,
+    created_at=datetime, latency_ms=Annotated[float, Field(ge=0.0)], cost_incurred=CostAmount, metadata=_EmptyDict)
+BudgetPeriod = _model("BudgetPeriod", "Frozen Pydantic model tracking a single budget period window.",
+    _date("period_start", "period_end"), unit=BudgetPeriodUnit, period_start=datetime, period_end=datetime)
+BudgetState = _model("BudgetState", "Frozen Pydantic model representing current budget state (extra='ignore' for "
+    "persistence).", _date("last_updated"), extra="ignore", task_id=TaskId, total_budget=CostAmount, spent=CostAmount,
+    remaining=Decimal, period=BudgetPeriod, is_exhausted=bool, last_updated=datetime, request_count=_Count)
 
 class ConfidenceSnapshot(BaseModel):
     """Frozen Pydantic model capturing the confidence state for a task at a point in time."""
     model_config = ConfigDict(frozen=True, strict=True)
     _timestamp_adapter: ClassVar[TypeAdapter[datetime]] = TypeAdapter(datetime)
-
     task_id: TaskId
     score: ConfidenceScore
     phase: Phase
-    sample_count: Annotated[int, Field(ge=0)]
+    sample_count: _Count
     last_updated: AwareDatetime
     threshold_phase2: ConfidenceScore
     threshold_phase3: ConfidenceScore
     trend: float = 0.0
+    validate_score_not_nan = _check("score_not_nan", isfinite, "score cannot be NaN or infinite", float, float, "score")
 
-    @field_validator('last_updated')
-    @classmethod
+    @field_validator("last_updated")
     def validate_aware_datetime(cls, v: datetime) -> datetime:
         if v.tzinfo is None:
             raise ValueError("last_updated must be timezone-aware")
         return v
 
-    @field_validator('last_updated', mode='before')
-    @classmethod
-    def parse_json_timestamp(cls, value: Any, info: ValidationInfo) -> Any:
-        if not isinstance(value, str) or (info.mode != 'json' and info.context != 'decoded_json'):
-            return value
-        # Accept offset seconds only when this is the serializer's exact overflow fallback.
-        if '+23:59:' in value or '-23:59:' in value:
-            parsed = datetime.fromisoformat(value)
-            if cls.serialize_last_updated(parsed) == value:
-                return parsed
-        if info.mode == 'json':
-            # A before validator receives decoded strings. Keep strict JSON datetime rules.
-            return cls._timestamp_adapter.validate_json(json.dumps(value), strict=True)
-        return value
-
-    @field_serializer('last_updated', when_used='json')
+    @field_serializer("last_updated", when_used="json")
     @staticmethod
     def serialize_last_updated(value: datetime) -> datetime | str:
-        # Pydantic's JSON encoder drops offset seconds without adjusting local time.
         offset = value.utcoffset()
         if offset is None or not offset % timedelta(minutes=1):
             return value
-        try:
-            return value.astimezone(timezone.utc)
-        except OverflowError:
-            # UTC is out of range. Use the legal minute offset that gives the most room.
-            limit = timedelta(hours=23, minutes=59)
-            target = limit if offset > timedelta(0) else -limit
-            try:
+        # Pydantic drops offset seconds. Shift the clock to UTC, or to ±23:59 if UTC overflows.
+        limit = timedelta(hours=23, minutes=59)
+        for target in (timedelta(0), limit if offset > timedelta(0) else -limit):
+            with suppress(OverflowError):
                 return (value + (target - offset)).replace(tzinfo=timezone(target))
-            except OverflowError:
-                # No whole-minute offset can represent this instant in years 1–9999.
-                return value.isoformat()
+        return value.isoformat()  # No whole-minute offset can keep this instant in years 1–9999.
 
-    @field_validator('score')
-    @classmethod
-    def validate_score_not_nan(cls, v: float) -> float:
-        if math.isnan(v) or math.isinf(v):
-            raise ValueError("score cannot be NaN or infinite")
-        return v
+    @field_validator("last_updated", mode="before")
+    def parse_json_timestamp(cls, value: Any, info: ValidationInfo) -> Any:
+        if not isinstance(value, str) or (info.mode != "json" and info.context != "decoded_json"):
+            return value
+        # Only the exact overflow fallback needs offset seconds. Keep all other strict JSON rules.
+        if "+23:59:" in value or "-23:59:" in value:
+            parsed = datetime.fromisoformat(value)
+            if cls.serialize_last_updated(parsed) == value:
+                return parsed
+        return cls._timestamp_adapter.validate_json(json.dumps(value), strict=True) if info.mode == "json" else value
 
+AuditEntry = _model("AuditEntry", "Frozen Pydantic model representing a single auditable decision.", _date("timestamp"),
+    _nonempty("request_id"), _dicts("metadata"), extra="forbid", timestamp=datetime, request_id=str, task_id=TaskId,
+    routing_decision=RoutingDecision, model_used=ModelId, confidence_at_decision=ConfidenceScore, phase=Phase,
+    cost=CostAmount, latency_ms=Annotated[float, Field(ge=0.0)], sampling_probability=(Optional[float], None),
+    fallback_triggered=bool, error=(Optional[str], None), metadata=_EmptyDict)
+SamplingDecision = _model("SamplingDecision",
+    "Frozen Pydantic model representing a routing/sampling decision made by the Router.",
+    _date("decided_at"), _nonempty("rationale"), request_id=str, task_id=TaskId, decision=RoutingDecision,
+    sampling_probability=ConfidenceScore, phase=Phase, confidence_at_decision=ConfidenceScore,
+    budget_remaining=CostAmount, rationale=str, decided_at=datetime)
+TrainingExample = _model("TrainingExample", "Frozen Pydantic model representing a single training example.",
+    _date(), _nonempty("source_request_id"), _dicts("input_data", "output_data"),
+    example_id=str, task_id=TaskId, input_data=dict, output_data=dict, model_id=ModelId, created_at=datetime,
+    quality_score=(Optional[ConfidenceScore], None), source_request_id=str)
 
-class AuditEntry(BaseModel):
-    """Frozen Pydantic model representing a single auditable decision."""
-    model_config = ConfigDict(frozen=True, extra='forbid', strict=True)
+ExactMatchResult = _model("ExactMatchResult", "Evaluation result for exact match comparison.",
+    result_type=EvaluationResultType, is_match=bool, matched_fields=_EmptyList, mismatched_fields=_EmptyList)
+FuzzyMatchResult = _model("FuzzyMatchResult", "Evaluation result for fuzzy/approximate match comparison.",
+    result_type=EvaluationResultType, similarity_score=ConfidenceScore, threshold=ConfidenceScore, is_pass=bool)
+SemanticSimilarityResult = _model("SemanticSimilarityResult", "Evaluation result for semantic similarity comparison.",
+    result_type=EvaluationResultType, similarity_score=ConfidenceScore, threshold=ConfidenceScore,
+    is_pass=bool, embedding_model=str)
+LlmJudgeResult = _model("LlmJudgeResult", "Evaluation result from an LLM-as-judge comparison.",
+    result_type=EvaluationResultType, score=ConfidenceScore, threshold=ConfidenceScore, is_pass=bool,
+    judge_model_id=ModelId, reasoning=str, cost=CostAmount)
+CustomEvalResult = _model("CustomEvalResult", "Evaluation result from a custom/plugin evaluator.", _dicts("details"),
+    result_type=EvaluationResultType, score=ConfidenceScore, is_pass=bool, evaluator_name=str, details=_EmptyDict)
+EvaluationResult = Union[ExactMatchResult, FuzzyMatchResult, SemanticSimilarityResult, LlmJudgeResult, CustomEvalResult]
 
-    timestamp: AwareDatetime
-    request_id: str
-    task_id: TaskId
-    routing_decision: RoutingDecision
-    model_used: ModelId
-    confidence_at_decision: ConfidenceScore
-    phase: Phase
-    cost: CostAmount
-    latency_ms: Annotated[float, Field(ge=0.0)]
-    sampling_probability: Optional[float] = None
-    fallback_triggered: bool
-    error: Optional[str] = None
-    metadata: dict = Field(default_factory=dict)
+ComparisonPair = _model("ComparisonPair", "Frozen Pydantic model representing a side-by-side comparison of remote vs. "
+    "local model outputs.", _date(), _dicts("input_data", "remote_output", "local_output"), pair_id=str, task_id=TaskId,
+    input_data=dict, remote_output=dict, local_output=dict, remote_model_id=ModelId, local_model_id=ModelId,
+    evaluation_result=(Optional[EvaluationResult], None), created_at=datetime, source_request_id=str)
+ModelVersion = _model("ModelVersion", "Frozen Pydantic model representing a versioned local model "
+    "(extra='ignore' for persistence).", _date(), _date("promoted_at", optional=True), _nonempty("path"),
+    extra="ignore", version_id=str, model_id=ModelId, path=str, validation_score=ConfidenceScore,
+    promoted_at=(Optional[datetime], None), created_at=datetime, training_example_count=_Count,
+    parent_version_id=(Optional[str], None), is_active=bool)
 
-    @field_validator('timestamp')
-    @classmethod
-    def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError("timestamp must be timezone-aware")
-        return v
+StoryStep = _model("StoryStep", "A single chronological step in a learning story. Immutable (frozen=True).\n"
+    "Represents one task execution with its inputs, outputs, model used, and\noptional confidence score.",
+    _dicts("metadata", named=True), step_id=_Text, task_type=_Text, input_data=Any, output_data=(Any, None),
+    model_used=_Text, confidence_at_step=(Optional[ConfidenceScore], None), metadata=_EmptyDict)
+Story = _model("Story", "An ordered collection of StorySteps representing a complete learning story.\n"
+    "Immutable (frozen=True). List index of steps encodes chronological order.\ncreated_at must be UTC; "
+    "closed_at is None for open stories.", _date("created_at", utc=True), _date("closed_at", optional=True, utc=True),
+    _dicts("context", named=True), story_id=_Text, story_type=_Text, steps=list[StoryStep], created_at=datetime,
+    closed_at=(Optional[datetime], None), context=_EmptyDict)
 
-    @field_validator('request_id')
-    @classmethod
-    def validate_request_id(cls, v: str) -> str:
-        if not v:
-            raise ValueError("request_id cannot be empty")
-        return v
+ValidationError = ValidationErrorDetail = create_model("ValidationErrorDetail", __module__=__name__,
+    __config__=ConfigDict(strict=True), __doc__="Structured detail about a single Pydantic validation error.",
+    field=(str, ...), message=(str, ...), value=(Optional[str], None), error_type=(str, ...))
 
-    @field_validator('metadata')
-    @classmethod
-    def validate_dict(cls, v: Any) -> dict:
-        if not isinstance(v, dict):
-            raise ValueError("Must be a dict")
-        return v
+def _create(model, arguments, *, timestamp="created_at", identifier=None):  # Bind only declared model fields.
+    defaults = {identifier: lambda: str(uuid.uuid4()), timestamp: lambda: datetime.now(timezone.utc), "metadata": dict}
+    return model(**{key: defaults[key]() if key in defaults and arguments[key] is None else arguments[key]
+                    for key in model.model_fields})
 
+def create_task_request(task_id: str, input_data: dict, metadata: dict = None, request_id: str = None,
+                        created_at: datetime = None) -> TaskRequest:
+    return _create(TaskRequest, locals(), identifier="request_id")
 
-class SamplingDecision(BaseModel):
-    """Frozen Pydantic model representing a routing/sampling decision made by the Router."""
-    model_config = ConfigDict(frozen=True, strict=True)
+def create_task_response(request_id: str, task_id: str, output_data: dict, model_used: str,
+        routing_decision: RoutingDecision, phase: Phase, confidence_at_decision: float, latency_ms: float,
+        cost_incurred: Decimal, created_at: datetime = None, metadata: dict = None) -> TaskResponse:
+    return _create(TaskResponse, locals())
 
-    request_id: str
-    task_id: TaskId
-    decision: RoutingDecision
-    sampling_probability: Annotated[float, Field(ge=0.0, le=1.0)]
-    phase: Phase
-    confidence_at_decision: ConfidenceScore
-    budget_remaining: CostAmount
-    rationale: str
-    decided_at: AwareDatetime
-
-    @field_validator('decided_at')
-    @classmethod
-    def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError("decided_at must be timezone-aware")
-        return v
-
-    @field_validator('rationale')
-    @classmethod
-    def validate_rationale(cls, v: str) -> str:
-        if not v:
-            raise ValueError("rationale cannot be empty")
-        return v
-
-
-class TrainingExample(BaseModel):
-    """Frozen Pydantic model representing a single training example."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    example_id: str
-    task_id: TaskId
-    input_data: dict
-    output_data: dict
-    model_id: ModelId
-    created_at: AwareDatetime
-    quality_score: Optional[ConfidenceScore] = None
-    source_request_id: str
-
-    @field_validator('created_at')
-    @classmethod
-    def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError("created_at must be timezone-aware")
-        return v
-
-    @field_validator('source_request_id')
-    @classmethod
-    def validate_source_request_id(cls, v: str) -> str:
-        if not v:
-            raise ValueError("source_request_id cannot be empty")
-        return v
-
-    @field_validator('input_data', 'output_data')
-    @classmethod
-    def validate_dict(cls, v: Any) -> dict:
-        if not isinstance(v, dict):
-            raise ValueError("Must be a dict")
-        return v
-
-
-class ExactMatchResult(BaseModel):
-    """Evaluation result for exact match comparison."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    result_type: EvaluationResultType
-    is_match: bool
-    matched_fields: list = Field(default_factory=list)
-    mismatched_fields: list = Field(default_factory=list)
-
-
-class FuzzyMatchResult(BaseModel):
-    """Evaluation result for fuzzy/approximate match comparison."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    result_type: EvaluationResultType
-    similarity_score: ConfidenceScore
-    threshold: ConfidenceScore
-    is_pass: bool
-
-
-class SemanticSimilarityResult(BaseModel):
-    """Evaluation result for semantic similarity comparison."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    result_type: EvaluationResultType
-    similarity_score: ConfidenceScore
-    threshold: ConfidenceScore
-    is_pass: bool
-    embedding_model: str
-
-
-class LlmJudgeResult(BaseModel):
-    """Evaluation result from an LLM-as-judge comparison."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    result_type: EvaluationResultType
-    score: ConfidenceScore
-    threshold: ConfidenceScore
-    is_pass: bool
-    judge_model_id: ModelId
-    reasoning: str
-    cost: CostAmount
-
-
-class CustomEvalResult(BaseModel):
-    """Evaluation result from a custom/plugin evaluator."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    result_type: EvaluationResultType
-    score: ConfidenceScore
-    is_pass: bool
-    evaluator_name: str
-    details: dict = Field(default_factory=dict)
-
-    @field_validator('details')
-    @classmethod
-    def validate_dict(cls, v: Any) -> dict:
-        if not isinstance(v, dict):
-            raise ValueError("Must be a dict")
-        return v
-
-
-# Discriminated union type
-EvaluationResult = Union[
-    ExactMatchResult,
-    FuzzyMatchResult,
-    SemanticSimilarityResult,
-    LlmJudgeResult,
-    CustomEvalResult
-]
-
-
-class ComparisonPair(BaseModel):
-    """Frozen Pydantic model representing a side-by-side comparison of remote vs. local model outputs."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    pair_id: str
-    task_id: TaskId
-    input_data: dict
-    remote_output: dict
-    local_output: dict
-    remote_model_id: ModelId
-    local_model_id: ModelId
-    evaluation_result: Optional[EvaluationResult] = None
-    created_at: AwareDatetime
-    source_request_id: str
-
-    @field_validator('created_at')
-    @classmethod
-    def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError("created_at must be timezone-aware")
-        return v
-
-    @field_validator('input_data', 'remote_output', 'local_output')
-    @classmethod
-    def validate_dict(cls, v: Any) -> dict:
-        if not isinstance(v, dict):
-            raise ValueError("Must be a dict")
-        return v
-
-
-class ModelVersion(BaseModel):
-    """Frozen Pydantic model representing a versioned local model (extra='ignore' for persistence)."""
-    model_config = ConfigDict(frozen=True, extra='ignore', strict=True)
-
-    version_id: str
-    model_id: ModelId
-    path: str
-    validation_score: ConfidenceScore
-    promoted_at: Optional[AwareDatetime] = None
-    created_at: AwareDatetime
-    training_example_count: Annotated[int, Field(ge=0)]
-    parent_version_id: Optional[str] = None
-    is_active: bool
-
-    @field_validator('created_at')
-    @classmethod
-    def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError("created_at must be timezone-aware")
-        return v
-
-    @field_validator('promoted_at')
-    @classmethod
-    def validate_promoted_at(cls, v: Optional[datetime]) -> Optional[datetime]:
-        if v is not None and v.tzinfo is None:
-            raise ValueError("promoted_at must be timezone-aware")
-        return v
-
-    @field_validator('path')
-    @classmethod
-    def validate_path(cls, v: str) -> str:
-        if not v:
-            raise ValueError("path cannot be empty")
-        return v
-
-
-class ValidationErrorDetail(BaseModel):
-    """Structured detail about a single Pydantic validation error."""
-    model_config = ConfigDict(strict=True)
-
-    field: str
-    message: str
-    value: Optional[str] = None
-    error_type: str
-
-
-# ===========================================================================
-# Factory Functions
-# ===========================================================================
-
-def create_task_request(
-    task_id: str,
-    input_data: dict,
-    metadata: dict = None,
-    request_id: str = None,
-    created_at: datetime = None,
-) -> TaskRequest:
-    """Factory function to construct and validate a TaskRequest."""
-    if metadata is None:
-        metadata = {}
-    if request_id is None:
-        request_id = str(uuid.uuid4())
-    if created_at is None:
-        created_at = datetime.now(timezone.utc)
-
-    return TaskRequest(
-        request_id=request_id,
-        task_id=task_id,
-        input_data=input_data,
-        created_at=created_at,
-        metadata=metadata,
-    )
-
-
-def create_task_response(
-    request_id: str,
-    task_id: str,
-    output_data: dict,
-    model_used: str,
-    routing_decision: RoutingDecision,
-    phase: Phase,
-    confidence_at_decision: float,
-    latency_ms: float,
-    cost_incurred: Decimal,
-    created_at: datetime = None,
-    metadata: dict = None,
-) -> TaskResponse:
-    """Factory function to construct and validate a TaskResponse."""
-    if metadata is None:
-        metadata = {}
-    if created_at is None:
-        created_at = datetime.now(timezone.utc)
-
-    return TaskResponse(
-        request_id=request_id,
-        task_id=task_id,
-        output_data=output_data,
-        model_used=model_used,
-        routing_decision=routing_decision,
-        phase=phase,
-        confidence_at_decision=confidence_at_decision,
-        created_at=created_at,
-        latency_ms=latency_ms,
-        cost_incurred=cost_incurred,
-        metadata=metadata,
-    )
-
-
-def create_confidence_snapshot(
-    task_id: str,
-    score: float,
-    sample_count: int,
-    threshold_phase2: float,
-    threshold_phase3: float,
-    last_updated: datetime = None,
-    trend: float = 0.0,
-) -> ConfidenceSnapshot:
-    """
-    Constructs a ConfidenceSnapshot.
-    Derives the phase from the score and the two thresholds.
-    """
-    if last_updated is None:
-        last_updated = datetime.now(timezone.utc)
-
-    # Validate thresholds
-    if not (0.0 <= threshold_phase2 <= 1.0 and 0.0 <= threshold_phase3 <= 1.0):
+def create_confidence_snapshot(task_id: str, score: float, sample_count: int, threshold_phase2: float,
+        threshold_phase3: float, last_updated: datetime = None, trend: float = 0.0) -> ConfidenceSnapshot:
+    if not 0.0 <= threshold_phase2 <= threshold_phase3 <= 1.0:
         raise ValueError("threshold_phase2 must be <= threshold_phase3 and both in [0.0, 1.0]")
-    if threshold_phase2 > threshold_phase3:
-        raise ValueError("threshold_phase2 must be <= threshold_phase3 and both in [0.0, 1.0]")
+    phase = tuple(Phase)[bisect_right((threshold_phase2, threshold_phase3), score)]
+    return _create(ConfidenceSnapshot, locals(), timestamp="last_updated")
 
-    # Derive phase from score and thresholds
-    if score < threshold_phase2:
-        phase = Phase.PHASE_1_REMOTE_ONLY
-    elif score < threshold_phase3:
-        phase = Phase.PHASE_2_SAMPLING
-    else:
-        phase = Phase.PHASE_3_LOCAL_PRIMARY
-
-    return ConfidenceSnapshot(
-        task_id=task_id,
-        score=score,
-        phase=phase,
-        sample_count=sample_count,
-        last_updated=last_updated,
-        threshold_phase2=threshold_phase2,
-        threshold_phase3=threshold_phase3,
-        trend=trend,
-    )
-
-
-def create_budget_state(
-    task_id: str,
-    total_budget: Decimal,
-    spent: Decimal,
-    period: BudgetPeriod,
-    request_count: int,
-    last_updated: datetime = None,
-) -> BudgetState:
-    """
-    Constructs a BudgetState.
-    Computes remaining = total_budget - spent and is_exhausted = remaining <= 0.
-    """
-    if last_updated is None:
-        last_updated = datetime.now(timezone.utc)
-
-    # Validate period
+def create_budget_state(task_id: str, total_budget: Decimal, spent: Decimal, period: BudgetPeriod, request_count: int,
+                        last_updated: datetime = None) -> BudgetState:
     if period.period_start >= period.period_end:
         raise ValueError("period_start must be before period_end")
-
-    # Compute derived fields
     remaining = total_budget - spent
     is_exhausted = remaining <= 0
+    return _create(BudgetState, locals(), timestamp="last_updated")
 
-    return BudgetState(
-        task_id=task_id,
-        total_budget=total_budget,
-        spent=spent,
-        remaining=remaining,
-        period=period,
-        is_exhausted=is_exhausted,
-        last_updated=last_updated,
-        request_count=request_count,
-    )
-
-
-def record_cost(
-    budget_state: BudgetState,
-    cost: Decimal,
-    timestamp: datetime = None,
-) -> BudgetState:
-    """
-    Returns a new BudgetState with cost added to spent.
-    Uses model_copy for immutable update.
-    """
+def record_cost(budget_state: BudgetState, cost: Decimal, timestamp: datetime = None) -> BudgetState:
     if cost < 0:
         raise ValueError("Cost to record must be non-negative")
+    spent = budget_state.spent + cost
+    remaining = budget_state.total_budget - spent
+    return budget_state.model_copy(update=dict(
+        spent=spent, remaining=remaining, is_exhausted=remaining <= 0, request_count=budget_state.request_count + 1,
+        last_updated=datetime.now(timezone.utc) if timestamp is None else timestamp))
 
-    if timestamp is None:
-        timestamp = datetime.now(timezone.utc)
+def create_audit_entry(request_id: str, task_id: str, routing_decision: RoutingDecision, model_used: str,
+                       confidence_at_decision: float, phase: Phase, cost: Decimal, latency_ms: float,
+                       fallback_triggered: bool, timestamp: datetime = None, sampling_probability: float = None,
+                       error: str = None, metadata: dict = None) -> AuditEntry:
+    return _create(AuditEntry, locals(), timestamp="timestamp")
 
-    new_spent = budget_state.spent + cost
-    new_remaining = budget_state.total_budget - new_spent
-    new_is_exhausted = new_remaining <= 0
-    new_request_count = budget_state.request_count + 1
+def create_sampling_decision(request_id: str, task_id: str, decision: RoutingDecision, sampling_probability: float,
+                             phase: Phase, confidence_at_decision: float, budget_remaining: Decimal, rationale: str,
+                             decided_at: datetime = None) -> SamplingDecision:
+    return _create(SamplingDecision, locals(), timestamp="decided_at")
 
-    return budget_state.model_copy(
-        update={
-            'spent': new_spent,
-            'remaining': new_remaining,
-            'is_exhausted': new_is_exhausted,
-            'last_updated': timestamp,
-            'request_count': new_request_count,
-        }
-    )
+def create_training_example(task_id: str, input_data: dict, output_data: dict, model_id: str, source_request_id: str,
+        example_id: str = None, created_at: datetime = None, quality_score: float = None) -> TrainingExample:
+    return _create(TrainingExample, locals(), identifier="example_id")
 
-
-def create_audit_entry(
-    request_id: str,
-    task_id: str,
-    routing_decision: RoutingDecision,
-    model_used: str,
-    confidence_at_decision: float,
-    phase: Phase,
-    cost: Decimal,
-    latency_ms: float,
-    fallback_triggered: bool,
-    timestamp: datetime = None,
-    sampling_probability: float = None,
-    error: str = None,
-    metadata: dict = None,
-) -> AuditEntry:
-    """Factory function to construct and validate an AuditEntry."""
-    if metadata is None:
-        metadata = {}
-    if timestamp is None:
-        timestamp = datetime.now(timezone.utc)
-
-    return AuditEntry(
-        timestamp=timestamp,
-        request_id=request_id,
-        task_id=task_id,
-        routing_decision=routing_decision,
-        model_used=model_used,
-        confidence_at_decision=confidence_at_decision,
-        phase=phase,
-        cost=cost,
-        latency_ms=latency_ms,
-        sampling_probability=sampling_probability,
-        fallback_triggered=fallback_triggered,
-        error=error,
-        metadata=metadata,
-    )
-
-
-def create_sampling_decision(
-    request_id: str,
-    task_id: str,
-    decision: RoutingDecision,
-    sampling_probability: float,
-    phase: Phase,
-    confidence_at_decision: float,
-    budget_remaining: Decimal,
-    rationale: str,
-    decided_at: datetime = None,
-) -> SamplingDecision:
-    """Factory function to construct and validate a SamplingDecision."""
-    if decided_at is None:
-        decided_at = datetime.now(timezone.utc)
-
-    return SamplingDecision(
-        request_id=request_id,
-        task_id=task_id,
-        decision=decision,
-        sampling_probability=sampling_probability,
-        phase=phase,
-        confidence_at_decision=confidence_at_decision,
-        budget_remaining=budget_remaining,
-        rationale=rationale,
-        decided_at=decided_at,
-    )
-
-
-def create_training_example(
-    task_id: str,
-    input_data: dict,
-    output_data: dict,
-    model_id: str,
-    source_request_id: str,
-    example_id: str = None,
-    created_at: datetime = None,
-    quality_score: float = None,
-) -> TrainingExample:
-    """Factory function to construct and validate a TrainingExample."""
-    if example_id is None:
-        example_id = str(uuid.uuid4())
-    if created_at is None:
-        created_at = datetime.now(timezone.utc)
-
-    return TrainingExample(
-        example_id=example_id,
-        task_id=task_id,
-        input_data=input_data,
-        output_data=output_data,
-        model_id=model_id,
-        created_at=created_at,
-        quality_score=quality_score,
-        source_request_id=source_request_id,
-    )
-
-
-def create_comparison_pair(
-    task_id: str,
-    input_data: dict,
-    remote_output: dict,
-    local_output: dict,
-    remote_model_id: str,
-    local_model_id: str,
-    source_request_id: str,
-    pair_id: str = None,
-    created_at: datetime = None,
-    evaluation_result: EvaluationResult = None,
-) -> ComparisonPair:
-    """Factory function to construct and validate a ComparisonPair."""
+def create_comparison_pair(task_id: str, input_data: dict, remote_output: dict, local_output: dict,
+                           remote_model_id: str, local_model_id: str, source_request_id: str, pair_id: str = None,
+                           created_at: datetime = None, evaluation_result: EvaluationResult = None) -> ComparisonPair:
     if remote_model_id == local_model_id:
         raise ValueError("Remote and local model IDs must be different for a valid comparison")
+    return _create(ComparisonPair, locals(), identifier="pair_id")
 
-    if pair_id is None:
-        pair_id = str(uuid.uuid4())
-    if created_at is None:
-        created_at = datetime.now(timezone.utc)
+def create_model_version(model_id: str, path: str, validation_score: float, training_example_count: int,
+                         is_active: bool, version_id: str = None, created_at: datetime = None,
+                         promoted_at: datetime = None, parent_version_id: str = None) -> ModelVersion:
+    created_at = datetime.now(timezone.utc) if created_at is None else created_at
+    promoted_at = created_at if is_active and promoted_at is None else promoted_at
+    return _create(ModelVersion, locals(), identifier="version_id")
 
-    return ComparisonPair(
-        pair_id=pair_id,
-        task_id=task_id,
-        input_data=input_data,
-        remote_output=remote_output,
-        local_output=local_output,
-        remote_model_id=remote_model_id,
-        local_model_id=local_model_id,
-        evaluation_result=evaluation_result,
-        created_at=created_at,
-        source_request_id=source_request_id,
-    )
-
-
-def create_model_version(
-    model_id: str,
-    path: str,
-    validation_score: float,
-    training_example_count: int,
-    is_active: bool,
-    version_id: str = None,
-    created_at: datetime = None,
-    promoted_at: datetime = None,
-    parent_version_id: str = None,
-) -> ModelVersion:
-    """Factory function to construct and validate a ModelVersion record."""
-    if version_id is None:
-        version_id = str(uuid.uuid4())
-    if created_at is None:
-        created_at = datetime.now(timezone.utc)
-
-    # If is_active is True and promoted_at was not provided, set it to created_at
-    if is_active and promoted_at is None:
-        promoted_at = created_at
-
-    return ModelVersion(
-        version_id=version_id,
-        model_id=model_id,
-        path=path,
-        validation_score=validation_score,
-        promoted_at=promoted_at,
-        created_at=created_at,
-        training_example_count=training_example_count,
-        parent_version_id=parent_version_id,
-        is_active=is_active,
-    )
-
-
-# ===========================================================================
-# Serialization Functions
-# ===========================================================================
+def _get_model_class(model_type: str) -> type[BaseModel]:
+    models = {model.__name__: model for model in (TaskRequest, TaskResponse, TrainingExample, ComparisonPair,
+        ConfidenceSnapshot, BudgetPeriod, BudgetState, AuditEntry, SamplingDecision, ExactMatchResult, FuzzyMatchResult,
+        SemanticSimilarityResult, LlmJudgeResult, CustomEvalResult, ModelVersion, StoryStep, Story)}
+    if model_type not in models:
+        raise ValueError(f"Unknown model type: {model_type}")
+    return models[model_type]
 
 def serialize_model(model_instance: Any) -> str:
-    """
-    Serializes any data model to a JSON string using Pydantic's model_dump_json().
-    """
     if not isinstance(model_instance, BaseModel):
         raise TypeError("model_instance must be a Pydantic BaseModel")
-
     try:
         return model_instance.model_dump_json()
     except Exception as e:
         raise RuntimeError(f"Serialization error: {e}") from e
 
-
-def _get_model_class(model_type: str) -> type[BaseModel]:
-    models = {
-        'TaskRequest': TaskRequest,
-        'TaskResponse': TaskResponse,
-        'TrainingExample': TrainingExample,
-        'ComparisonPair': ComparisonPair,
-        'ConfidenceSnapshot': ConfidenceSnapshot,
-        'BudgetPeriod': BudgetPeriod,
-        'BudgetState': BudgetState,
-        'AuditEntry': AuditEntry,
-        'SamplingDecision': SamplingDecision,
-        'ExactMatchResult': ExactMatchResult,
-        'FuzzyMatchResult': FuzzyMatchResult,
-        'SemanticSimilarityResult': SemanticSimilarityResult,
-        'LlmJudgeResult': LlmJudgeResult,
-        'CustomEvalResult': CustomEvalResult,
-        'ModelVersion': ModelVersion,
-        'StoryStep': StoryStep,
-        'Story': Story,
-    }
-
-    if model_type not in models:
-        raise ValueError(f"Unknown model type: {model_type}")
-
-    return models[model_type]
-
-
 def deserialize_model(json_data: str, model_type: str) -> Any:
-    """
-    Deserializes a JSON string back into a typed Pydantic model instance.
-    """
-    model_class = _get_model_class(model_type)
-
+    model = _get_model_class(model_type)
     try:
-        json.loads(json_data)  # Validate JSON
+        json.loads(json_data)
     except json.JSONDecodeError as e:
         raise ValueError("Input is not valid JSON") from e
-
-    return model_class.model_validate_json(json_data)
-
+    return model.model_validate_json(json_data)
 
 def validate_model(data: dict, model_type: str) -> list:
-    """
-    Validates raw data (dict) against a model type without constructing the full model.
-    Returns a list of validation errors or an empty list if valid.
-    """
-    model_class = _get_model_class(model_type)
-
+    model = _get_model_class(model_type)
     try:
-        # Permit serialized snapshot timestamps without relaxing the strict constructor.
-        context = 'decoded_json' if model_class is ConfidenceSnapshot else None
-        model_class.model_validate(data, strict=False, context=context)
+        model.model_validate(data, strict=False, context="decoded_json" if model is ConfidenceSnapshot else None)
         return []
     except Exception as e:
-        # Convert Pydantic validation errors to structured list
-        error_list = []
-        if hasattr(e, 'errors'):
-            for err in e.errors():
-                field_path = '.'.join(str(loc) for loc in err.get('loc', []))
-                error_detail = ValidationErrorDetail(
-                    field=field_path,
-                    message=err.get('msg', 'Validation error'),
-                    value=str(err.get('input', '')) if 'input' in err else None,
-                    error_type=err.get('type', 'unknown'),
-                )
-                error_list.append(error_detail)
-        else:
-            # Generic error
-            error_detail = ValidationErrorDetail(
-                field='unknown',
-                message=str(e),
-                value=None,
-                error_type='validation_error',
-            )
-            error_list.append(error_detail)
-        return error_list
-
+        if not hasattr(e, "errors"):
+            return [ValidationErrorDetail(field="unknown", message=str(e), value=None, error_type="validation_error")]
+        return [ValidationErrorDetail(field=".".join(map(str, err.get("loc", ()))),
+            message=err.get("msg", "Validation error"), value=str(err["input"]) if "input" in err else None,
+            error_type=err.get("type", "unknown")) for err in e.errors()]
 
 def get_model_json_schema(model_type: str) -> dict:
-    """
-    Returns the JSON Schema for a model type.
-    """
-    model_class = _get_model_class(model_type)
-    return model_class.model_json_schema()
-
-
-# ===========================================================================
-# Story-Level Learning Models
-# ===========================================================================
-
-class StoryStep(BaseModel):
-    """A single chronological step in a learning story. Immutable (frozen=True).
-    Represents one task execution with its inputs, outputs, model used, and
-    optional confidence score."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    step_id: Annotated[str, Field(min_length=1)]
-    task_type: Annotated[str, Field(min_length=1)]
-    input_data: Any
-    output_data: Any = None
-    model_used: Annotated[str, Field(min_length=1)]
-    confidence_at_step: Optional[Annotated[float, Field(ge=0.0, le=1.0)]] = None
-    metadata: dict = Field(default_factory=dict)
-
-    @field_validator('metadata')
-    @classmethod
-    def validate_metadata_dict(cls, v: Any) -> dict:
-        if not isinstance(v, dict):
-            raise ValueError("metadata must be a dict")
-        return v
-
-
-class Story(BaseModel):
-    """An ordered collection of StorySteps representing a complete learning story.
-    Immutable (frozen=True). List index of steps encodes chronological order.
-    created_at must be UTC; closed_at is None for open stories."""
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    story_id: Annotated[str, Field(min_length=1)]
-    story_type: Annotated[str, Field(min_length=1)]
-    steps: list[StoryStep]
-    created_at: AwareDatetime
-    closed_at: Optional[AwareDatetime] = None
-    context: dict = Field(default_factory=dict)
-
-    @field_validator('created_at')
-    @classmethod
-    def validate_created_at_utc(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError("created_at must be timezone-aware")
-        if v.utcoffset().total_seconds() != 0:
-            raise ValueError("created_at must be a UTC-aware datetime")
-        return v
-
-    @field_validator('closed_at')
-    @classmethod
-    def validate_closed_at_utc(cls, v: Optional[datetime]) -> Optional[datetime]:
-        if v is not None:
-            if v.tzinfo is None:
-                raise ValueError("closed_at must be timezone-aware")
-            if v.utcoffset().total_seconds() != 0:
-                raise ValueError("closed_at must be None or a UTC-aware datetime")
-        return v
-
-    @field_validator('context')
-    @classmethod
-    def validate_context_dict(cls, v: Any) -> dict:
-        if not isinstance(v, dict):
-            raise ValueError("context must be a dict")
-        return v
-
-
-# ── Auto-injected export aliases (Pact export gate) ──
-ValidationError = ValidationErrorDetail
+    return _get_model_class(model_type).model_json_schema()
