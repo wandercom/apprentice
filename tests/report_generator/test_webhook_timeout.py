@@ -106,6 +106,18 @@ async def test_connection_failure_preserves_detail(error_type, message, task_cou
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_type", [httpcore.ConnectTimeout, httpcore.PoolTimeout])
+async def test_httpcore_timeout_without_message(timeout_type):
+    def handler(request):
+        raise timeout_type()
+
+    result = await deliver(handler, task_count=1, timeout_seconds=2)
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == "Request timeout: Exceeded the 2s limit"
+
+
+@pytest.mark.asyncio
 async def test_read_timeout_without_message():
     def handler(request):
         raise httpx.ReadTimeout("")
@@ -116,6 +128,20 @@ async def test_read_timeout_without_message():
     assert result.error_message
     assert "timeout" in result.error_message.lower()
     assert "2s" in result.error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpcore.ConnectError])
+async def test_dns_failure_with_timeout_in_hostname(error_type):
+    message = "DNS lookup failed for timeout.invalid"
+
+    def handler(request):
+        raise error_type(message)
+
+    result = await deliver(handler)
+    assert result.status == DeliveryStatus.failure
+    assert result.http_status_code == 0
+    assert result.error_message == message
 
 
 @pytest.mark.asyncio
