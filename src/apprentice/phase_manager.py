@@ -1,7 +1,7 @@
 import logging
 import math
 from enum import Enum
-from threading import Lock
+from threading import RLock
 from typing import Protocol
 from pydantic import BaseModel, Field, model_validator, ConfigDict
 
@@ -178,7 +178,8 @@ class PhaseManager:
 
     def __init__(self, clock: Clock):
         self._clock = clock
-        self._lock = Lock()
+        # A str subclass can call back into this manager while hashing a task ID.
+        self._lock = RLock()
         self._task_states: dict[str, TaskPhaseState] = {}
 
     def evaluate(self, metrics: PhaseMetrics, thresholds: PhaseThresholds) -> EvaluateResult:
