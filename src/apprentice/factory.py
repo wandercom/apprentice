@@ -122,6 +122,9 @@ class RouterConfidenceAdapter:
             "REMOTE_ONLY": Phase.PHASE_1,
             "COACHING": Phase.PHASE_2,
             "COACHING_FULL": Phase.PHASE_2,
+            # A high average score alone doesn't hand work to the local model, because
+            # nothing on this path would take it back. stand_in is how it earns requests.
+            "AUTONOMOUS": Phase.PHASE_1,
             "LOCAL_PRIMARY": Phase.PHASE_3,
             "LOCAL_ONLY": Phase.PHASE_3,
         }
@@ -280,6 +283,8 @@ class RouterAuditAdapter:
                 "is_degraded": entry.is_degraded,
                 "is_fallback": entry.is_fallback,
                 "error_detail": entry.error_detail,
+                "check_due": entry.is_coaching_sample,
+                "both_answered": entry.local_model_id is not None and entry.remote_model_id is not None,
             },
         )
         self._logger.log(audit_entry)

@@ -358,7 +358,7 @@ class TaskRegistry(BaseModel):
           1. Exact match against the registry — used by single-tenant
              callers and by callers that don't decorate task names.
           2. If the name contains ":", strip the prefix up to and
-             including the first ":" and try the suffix. This is the
+             including the last ":" and try the suffix. This is the
              multi-tenant convention: callers prefix per-instance task
              names with a tenant/org identifier (e.g.
              ``tnt_abc:send_email_reply``) so the confidence engine
@@ -382,7 +382,7 @@ class TaskRegistry(BaseModel):
         # registered ``${task}``. Single ":" tolerated; chained
         # prefixes like ``a:b:task`` likewise resolve to ``task``.
         if ":" in name:
-            suffix = name.split(":", 1)[1]
+            suffix = name.rsplit(":", 1)[1]
             if suffix in self.tasks:
                 return self.tasks[suffix]
         raise TaskNotFoundError(
@@ -407,7 +407,7 @@ class TaskRegistry(BaseModel):
         if name in self.tasks:
             return True
         if ":" in name:
-            return name.split(":", 1)[1] in self.tasks
+            return name.rsplit(":", 1)[1] in self.tasks
         return False
 
     @property

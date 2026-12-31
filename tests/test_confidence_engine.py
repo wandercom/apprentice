@@ -8,6 +8,8 @@ persistence, and invariants.
 All dependencies (evaluators, phase_manager, rolling_window) are mocked.
 """
 
+import random
+import sys
 import json
 import os
 import pytest
@@ -108,6 +110,8 @@ def mock_phase_manager():
     phase_result.phase = "REMOTE_ONLY"
     phase_result.transition = None
     pm.evaluate = MagicMock(return_value=phase_result)
+    # A look works on a copy, which answers the same way here.
+    pm.scratch.return_value = pm
     return pm
 
 
@@ -1518,3 +1522,108 @@ def test_strict_config_names_task_before_nested_validation():
             "strict_structured_match": True,
             "tasks": [{"task_name": "shape", "evaluators": [{"type": "structured_match"}]}],
         })
+
+
+@pytest.fixture
+def ready_engine(tmp_path, monkeypatch):
+    """An engine whose task goes to the top phase after three good comparisons in a row, unless told otherwise."""
+    from apprentice.evaluators import ExactMatchEvaluator
+
+    def build(cooldown, window=10, sustained=3):
+        # The engine's phases live in one manager for the whole process.
+        phase_manager = sys.modules[ConfidenceEngine.__module__].phase_manager
+        monkeypatch.setattr(phase_manager, "_global_manager", None)
+        config = ConfidenceEngineConfig(
+            window_size=window, max_window_age_seconds=3600.0, trend_sensitivity=0.1, trend_window_size=3,
+            task_evaluator_configs={"task_a": {"evaluator_type": "exact_match"}},
+            phase_thresholds={
+                "phase1_to_phase2_example_count": 1, "phase2_to_phase3_correlation": 0.9, "coaching_trigger": 0.7,
+                "emergency_threshold": 0.3, "sustained_windows": sustained, "cooldown_windows": cooldown,
+            },
+            persistence_dir=str(tmp_path / "windows"),
+        )
+        return ConfidenceEngine(config, {"exact_match": ExactMatchEvaluator()})
+
+    return build
+
+
+def _compare(engine, same=True):
+    engine.record_comparison("task_a", "in", "same", "same" if same else "other")
+
+
+@pytest.mark.parametrize("cooldown", [0, 2, 5])
+@pytest.mark.parametrize("look_only", [True, False])
+def test_asking_again_adds_no_evidence(ready_engine, cooldown, look_only):
+    engine = ready_engine(cooldown)
+
+    def ask(**kwargs):
+        return engine.get_snapshot("task_a", example_count=5, local_model_available=True, **kwargs)
+
+    _compare(engine)
+    assert ask().phase == "COACHING"
+    for _ in range(2):
+        _compare(engine)
+        before = ask()
+    assert before.consecutive_windows_above_threshold == 3
+    assert before.phase == ("AUTONOMOUS" if cooldown == 0 else "COACHING")
+    assert {ask(look_only=look_only).phase for _ in range(20)} == {before.phase}
+
+
+@pytest.mark.parametrize("cooldown", [0, 2, 5])
+@pytest.mark.parametrize("stream", ["11111111", "11101111111", "1110000000", "0001111111111111"])
+def test_the_phase_is_the_same_however_often_anyone_asks(ready_engine, cooldown, stream):
+    def run(router_every, looks):
+        engine = ready_engine(cooldown)
+        for i, same in enumerate(stream, start=1):
+            _compare(engine, same == "1")
+            for _ in range(looks):
+                engine.get_snapshot("task_a", 0, False, look_only=True)
+            if i % router_every == 0:
+                engine.get_snapshot("task_a", 5, True)
+        last = engine.get_snapshot("task_a", 5, True, look_only=True)
+        return last.phase, last.consecutive_windows_above_threshold
+
+    every_time = run(router_every=1, looks=0)
+    assert run(router_every=1, looks=3) == every_time
+    assert run(router_every=4, looks=1) == every_time
+    assert run(router_every=100, looks=0) == every_time
+
+
+@pytest.mark.parametrize("cooldown", [0, 2, 5])
+@pytest.mark.parametrize("ready", [True, False])
+@pytest.mark.parametrize("window, sustained", [(1, 4), (2, 5), (3, 2)])
+def test_no_comparison_is_lost_when_nobody_asks_for_a_while(ready_engine, cooldown, ready, window, sustained):
+    streams = ["1111" + "0" + "111", "1" * 20, "1" * 6 + "0" * 6 + "1" * 7, "10" * 9 + "1" * 5]
+    streams += ["".join(random.Random(seed).choices("011111", k=30)) for seed in range(12)]
+
+    def run(stream, asks):
+        engine = ready_engine(cooldown, window, sustained)
+        for i, same in enumerate(stream, start=1):
+            _compare(engine, same == "1")
+            if i in asks:
+                engine.get_snapshot("task_a", 5, ready)
+        engine.get_all_snapshots({"task_a": 5}, {"task_a": ready})
+        found = []
+        # The next few comparisons show whether the cooldown got as far, too.
+        for _ in range(8):
+            last = engine.get_snapshot("task_a", 5, ready)
+            found.append((last.phase, last.consecutive_windows_above_threshold))
+            _compare(engine)
+        return found
+
+    for stream in streams:
+        every_time = run(stream, range(1, len(stream) + 1))
+        assert run(stream, ()) == every_time, stream
+        assert run(stream, (4,)) == every_time, stream
+
+
+def test_losing_the_model_lowers_the_phase_at_once_even_in_cooldown(ready_engine):
+    engine = ready_engine(5)
+    _compare(engine)
+    assert engine.get_snapshot("task_a", 5, True).phase == "COACHING"
+
+    # A look says so and changes nothing. The router's own call does.
+    assert engine.get_snapshot("task_a", 5, False, look_only=True).phase == "REMOTE_ONLY"
+    assert engine.get_snapshot("task_a", 5, True, look_only=True).phase == "COACHING"
+    assert engine.get_snapshot("task_a", 5, False).phase == "REMOTE_ONLY"
+    assert engine.get_snapshot("task_a", 5, True, look_only=True).phase == "REMOTE_ONLY"

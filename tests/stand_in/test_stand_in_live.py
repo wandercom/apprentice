@@ -201,6 +201,20 @@ def test_live_a_full_disk_never_blocks_the_costly_answer(tmp_path, monkeypatch):
     assert not app.stand_in.any_working(TASK)
 
 
+@pytest.mark.parametrize("costly", [None, answer("billing")], ids=["paid model fails", "both answer"])
+def test_live_the_audit_tells_a_check_that_was_due_from_one_that_was_made(tmp_path, monkeypatch, costly):
+    app = asyncio.run(build(
+        tmp_path, monkeypatch, World(answer("billing"), costly), check_share=1.0, stand_in={}))
+    app.stand_in.exam(TASK, LOCAL, cases("billing", 60), "people")
+    logged = []
+    monkeypatch.setattr(app._router.audit_logger._logger, "log", logged.append)
+
+    ask(app)
+
+    assert logged[0].details["check_due"] is True
+    assert logged[0].details["both_answered"] is (costly is not None)
+
+
 def test_live_a_check_lost_with_its_mark_shows_until_the_others_know(tmp_path, monkeypatch):
     world = World(answer("billing"), answer("technical"))
     app = asyncio.run(build(tmp_path, monkeypatch, world, check_share=1.0, stand_in={}))
