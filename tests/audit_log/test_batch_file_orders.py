@@ -3,6 +3,7 @@
 import json
 import logging
 import random
+import runpy
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from itertools import zip_longest
@@ -10,6 +11,7 @@ from threading import Barrier, Event
 
 import pytest
 
+from src import audit_log
 from src.audit_log import AuditConfig, AuditEntry, EventType, JsonLinesAuditLogger
 
 
@@ -63,6 +65,8 @@ def test_opening_b_preserves_a_destination(tmp_path):
 def test_batch_preserves_shared_propagation(tmp_path, caplog):
     shared = logging.getLogger("apprentice.audit")
     shared.propagate = True
+    runpy.run_path(audit_log.__file__)  # Load after the host has configured logging.
+    assert shared.propagate is True
     batch = JsonLinesAuditLogger(AuditConfig(log_path=str(tmp_path / "private.jsonl")))
     assert shared.propagate is True
     with caplog.at_level(logging.INFO):
@@ -70,16 +74,18 @@ def test_batch_preserves_shared_propagation(tmp_path, caplog):
     assert "trail-0" not in caplog.text
 
 
-def test_notset_batch_follows_parent_level(tmp_path, caplog):
+@pytest.mark.parametrize("stdout", [False, True])
+def test_notset_batch_follows_parent_level(tmp_path, caplog, capsys, stdout):
     path = tmp_path / "inherited.jsonl"
     expected = classification(1, "trail-1", "gravel")
     with caplog.at_level(logging.WARNING, logger="apprentice"):
-        batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path), log_level="NOTSET"))
+        batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path), log_level="NOTSET", log_to_stdout=stdout))
         batch.log(AuditEntry(**classification(0, "trail-0", "paved")))
         assert read_rows(path) == []
     with caplog.at_level(logging.INFO, logger="apprentice"):
         batch.log(AuditEntry(**deepcopy(expected)))
         assert read_rows(path) == [expected]
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == ([expected] if stdout else [])
 
 
 def test_batch_resumes_after_info_logging_is_restored(tmp_path):
@@ -101,16 +107,11 @@ def test_earlier_writer_follows_same_path_rotation(tmp_path):
     path = tmp_path / "audit.jsonl"
     config = AuditConfig(log_path=str(path), max_file_size_mb=1)
 
-    def entry(name, size):
-        return AuditEntry(
-            task_name=name, event_type="request_routed", details={"text": "x" * size}
-        )
-
     first = JsonLinesAuditLogger(config)
-    first.log(entry("first", 550_000))
+    first.log(large_entry("first", 550_000))
     second = JsonLinesAuditLogger(config)
-    second.log(entry("second", 550_000))
-    first.log(entry("third", 1))
+    second.log(large_entry("second", 550_000))
+    first.log(large_entry("third", 1))
 
     assert [row["task_name"] for row in read_rows(tmp_path / "audit.jsonl.1")] == ["first"]
     assert [row["task_name"] for row in read_rows(path)] == ["second", "third"]
@@ -180,9 +181,7 @@ def test_batch_file_orders(tmp_path, seed):
             if expected:
                 stamp = expected[-1]["timestamp"]
                 tied = logger.entries_in_range(stamp, stamp)
-                expected_range = [
-                    record for record in expected if record["timestamp"] == stamp
-                ]
+                expected_range = [record for record in expected if record["timestamp"] == stamp]
                 actual_range = [entry.model_dump(mode="json") for entry in tied]
                 if actual_range != expected_range:
                     failures.append(
@@ -202,6 +201,26 @@ def test_batch_file_orders(tmp_path, seed):
 
 def large_entry(name, size):
     return AuditEntry(task_name=name, event_type="request_routed", details={"text": "x" * size})
+
+
+@pytest.mark.parametrize("name, slot", [("trail.jsonl", 1), ("trail.01", 2)])
+def test_rotation_backup_cannot_be_another_batch(tmp_path, name, slot):
+    path = tmp_path / name
+    backup = tmp_path / f"{name}.{slot}"
+    batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path), max_file_size_mb=1, backup_count=slot))
+    with pytest.raises(ValueError, match="backup"):
+        JsonLinesAuditLogger(AuditConfig(log_path=str(backup)))
+    assert not backup.exists()
+
+    for i in range(slot + 1):
+        batch.log(large_entry(f"trail-{i}", 550_000))
+    assert [row["task_name"] for row in read_rows(path)] == [f"trail-{slot}"]
+    alias = tmp_path / "alias.jsonl"
+    alias.symlink_to(backup)
+    for destination in (backup, alias):
+        with pytest.raises(ValueError, match="backup"):
+            JsonLinesAuditLogger(AuditConfig(log_path=str(destination)))
+    assert [row["task_name"] for row in read_rows(backup)] == ["trail-0"]
 
 
 def test_rotation_counts_appends_by_other_open_writer(tmp_path):

@@ -4,6 +4,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from enum import Enum
@@ -14,7 +15,12 @@ from typing import Any, Optional, Protocol
 from pydantic import BaseModel, Field, field_validator, ConfigDict
 
 _PACT_KEY = "PACT:04bd77:audit_log"
+_AUDIT_CHANNEL = "apprentice.audit"
 logger = logging.getLogger(__name__)
+
+# Only supply the contract default for a new channel. Leave application loggers alone.
+if not any(child.name == _AUDIT_CHANNEL for child in logging.getLogger("apprentice").getChildren()):
+    logging.getLogger(_AUDIT_CHANNEL).propagate = False
 
 
 class PactFormatter(logging.Formatter):
@@ -158,7 +164,7 @@ class _AuditFileHandler(RotatingFileHandler):
 
 
 class JsonLinesAuditLogger:
-    """Append-only JSONL audit log with private handlers for each configured batch."""
+    """Append-only JSONL log with private batch handlers. Reserve .1, .2, … for backups."""
 
     def __init__(self, config: AuditConfig, event_dispatcher: Optional[Any] = None) -> None:
         """Construct a JsonLinesAuditLogger from an AuditConfig."""
@@ -168,6 +174,10 @@ class JsonLinesAuditLogger:
         self.config = config
         self._event_dispatcher = event_dispatcher
         log_path = Path(config.log_path)
+        # RotatingFileHandler replaces <path>.1 through <path>.N. Reserve these
+        # names before opening a file, regardless of which batch starts first.
+        if any(re.fullmatch(r"\.[1-9][0-9]*", p.suffix) for p in (log_path, log_path.resolve())):
+            raise ValueError(f"Audit log path is reserved for rotation backups: {log_path}")
         parent = log_path.parent
         if not parent.exists():
             raise FileNotFoundError(f"Parent directory does not exist: {parent}")
@@ -179,8 +189,7 @@ class JsonLinesAuditLogger:
             pass
 
         log_level = getattr(logging, config.log_level.upper(), logging.INFO)
-
-        self._logger = _BatchLogger("apprentice.audit", level=log_level)
+        self._logger = _BatchLogger(_AUDIT_CHANNEL, level=log_level)
         self._logger.parent = logging.getLogger("apprentice")
         self._logger.propagate = False
 
@@ -189,16 +198,13 @@ class JsonLinesAuditLogger:
             config.log_path, maxBytes=max_bytes, backupCount=config.backup_count,
             encoding='utf-8', delay=True,
         )
-        file_handler.setLevel(log_level)
-        json_formatter = JsonFormatter()
-        file_handler.setFormatter(json_formatter)
         self._logger.addHandler(file_handler)
-
         if config.log_to_stdout:
-            stdout_handler = logging.StreamHandler(sys.stdout)
-            stdout_handler.setLevel(log_level)
-            stdout_handler.setFormatter(json_formatter)
-            self._logger.addHandler(stdout_handler)
+            self._logger.addHandler(logging.StreamHandler(sys.stdout))
+        json_formatter = JsonFormatter()
+        for handler in self._logger.handlers:
+            handler.setLevel(log_level)
+            handler.setFormatter(json_formatter)
 
         _log('info', f"Initialized audit logger with log_path={config.log_path}")
 
@@ -249,8 +255,7 @@ class JsonLinesAuditLogger:
         if not task_name or len(task_name.strip()) == 0:
             raise ValueError("task_name must be non-empty")
 
-        all_entries = self._read_entries()
-        return [e for e in all_entries if e.task_name == task_name]
+        return [e for e in self._read_entries() if e.task_name == task_name]
 
     def entries_by_type(self, event_type: EventType) -> AuditEntryList:
         """Query the audit log for all entries matching the given event_type."""
@@ -260,8 +265,7 @@ class JsonLinesAuditLogger:
                 f"Must be one of the 9 defined EventType variants."
             )
 
-        all_entries = self._read_entries()
-        return [e for e in all_entries if e.event_type == event_type]
+        return [e for e in self._read_entries() if e.event_type == event_type]
 
     def entries_in_range(self, start: str, end: str) -> AuditEntryList:
         """Query the audit log for all entries with timestamps in [start, end]."""
@@ -280,10 +284,8 @@ class JsonLinesAuditLogger:
         if start_dt > end_dt:
             raise ValueError(f"start must be <= end; got start={start}, end={end}")
 
-        all_entries = self._read_entries()
         result = []
-
-        for entry in all_entries:
+        for entry in self._read_entries():
             try:
                 entry_dt = datetime.fromisoformat(entry.timestamp)
                 if start_dt <= entry_dt <= end_dt:
