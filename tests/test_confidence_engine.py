@@ -1480,3 +1480,23 @@ class TestInvariants:
             task_id="task_a", example_count=0, local_model_available=False
         )
         assert snapshot.phase == "REMOTE_ONLY"
+
+
+@pytest.mark.parametrize("fields", [{}, {"match_fields": []}])
+def test_strict_structured_task_requires_fields(valid_config, fields):
+    params = {"strict_structured_match": True, **fields}
+    config = valid_config.model_copy(update={"task_evaluator_configs": {
+        "shape": {"evaluator_type": "structured_match", "params": params},
+    }})
+    with pytest.raises(ValueError, match="shape.*match_fields"):
+        ConfidenceEngine(config, {"structured_match": MagicMock()})
+
+
+def test_strict_config_names_task_before_nested_validation():
+    from apprentice.config_loader import ApprenticeConfig
+
+    with pytest.raises(ValueError, match="shape.*match_fields"):
+        ApprenticeConfig.model_validate({
+            "strict_structured_match": True,
+            "tasks": [{"task_name": "shape", "evaluators": [{"type": "structured_match"}]}],
+        })

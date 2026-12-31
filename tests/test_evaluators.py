@@ -830,3 +830,27 @@ class TestInvariants:
         result2 = evaluator.evaluate(local, remote, config)
         assert result1.score == result2.score
         assert result1.evaluator_type == result2.evaluator_type
+
+
+@pytest.mark.parametrize("left,right,strict_score,legacy_score", [
+    ({}, {}, 0.75, 1.0),
+    ({"d": None}, {}, 0.75, 1.0),
+    ({}, {"d": 4}, 0.75, 0.75),
+    ({"d": None}, {"d": None}, 1.0, 1.0),
+    ({"d": 4}, {"d": 4}, 1.0, 1.0),
+    ({"d": 4}, {"d": 5}, 0.75, 0.75),
+    ({"d": True}, {"d": 1}, 0.75, 1.0),
+    ({"d": 0.0}, {"d": False}, 0.75, 1.0),
+    ({"d": [{"x": False}]}, {"d": [{"x": 0}]}, 0.75, 1.0),
+    ({"d": True}, {"d": True}, 1.0, 1.0),
+    ({"d": 1}, {"d": 1.0}, 1.0, 1.0),
+])
+def test_structured_field_presence(left, right, strict_score, legacy_score):
+    common = {"a": 1, "b": 2, "c": 3}
+    local = make_task_response(fields={**common, **left})
+    remote = make_task_response(fields={**common, **right})
+    config = make_task_config(evaluator_type="structured_match", match_fields=list("abcd"))
+    evaluator = StructuredMatchEvaluator()
+    assert evaluator.evaluate(local, remote, config).score == legacy_score
+    strict = config.model_copy(update={"strict_structured_match": True})
+    assert evaluator.evaluate(local, remote, strict).score == strict_score

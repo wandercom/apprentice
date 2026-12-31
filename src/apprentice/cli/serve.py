@@ -494,11 +494,19 @@ class ApprenticeServer:
             self._record_package_feedback(task_name, match_score)
             if ce is not None and hasattr(ce, "record_comparison"):
                 try:
+                    comparison_fields = {}
+                    cfg = getattr(self._apprentice, "_real_config", None)
+                    if getattr(cfg, "strict_structured_match", False) is True:
+                        comparison_fields = {
+                            "local_fields": draft_output if isinstance(draft_output, dict) else {},
+                            "remote_fields": final_output if isinstance(final_output, dict) else {},
+                        }
                     ce.record_comparison(
                         task_id=task_name,
                         input_data=json.dumps(input_data, sort_keys=True),
                         local_output=json.dumps(draft_output, sort_keys=True),
                         remote_output=json.dumps(final_output, sort_keys=True),
+                        **comparison_fields,
                     )
                 except Exception as e:
                     print(f"[labeled-examples] confidence update failed: {e}", file=sys.stderr)
@@ -940,11 +948,17 @@ class ApprenticeServer:
                     print(f"[pipeline] {task_name}: Fine-tune succeeded: {result.version_id}")
 
                     # Validate and promote
-                    if hasattr(apprentice, '_model_validator'):
+                    if cfg.finetuning.enable_validation_and_promotion and hasattr(apprentice, '_model_validator'):
                         try:
-                            candidate_id = result.ollama_model_name or result.version_id
-                            record = apprentice._model_validator.validate_and_promote(candidate_id)
-                            if record.final_decision.value == "promoted":
+                            candidate_id = getattr(result, "ollama_model_name", None) or result.version_id
+                            from apprentice.model_validator import PromotionDecision
+
+                            record = await apprentice._model_validator.validate_task(
+                                candidate_id, task_cfg, cfg.training_data.storage_dir, cfg.strict_structured_match
+                            )
+                            print(f"[pipeline] {task_name}: prior candidates on this set: "
+                                  f"{record.validation_result.prior_candidate_count}")
+                            if record.final_decision == PromotionDecision.PROMOTED:
                                 print(f"[pipeline] {task_name}: Model promoted: {candidate_id}")
                             else:
                                 print(f"[pipeline] {task_name}: Model not promoted: {record.final_decision.value}")

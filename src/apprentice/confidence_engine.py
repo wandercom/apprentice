@@ -150,6 +150,10 @@ class ConfidenceEngine:
         # Validate that all task configs reference evaluators in the registry
         for task_id, task_config in config.task_evaluator_configs.items():
             eval_type = task_config.get("evaluator_type")
+            params = task_config.get("params") or {}
+            if (eval_type == "structured_match" and params.get("strict_structured_match")
+                    and not params.get("match_fields")):
+                raise ValueError(f"Task '{task_id}' requires match_fields")
             if eval_type not in evaluator_registry:
                 raise ValueError(
                     f"Task '{task_id}' references evaluator type '{eval_type}' "

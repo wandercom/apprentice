@@ -61,6 +61,7 @@ class TaskEvaluatorConfig(BaseModel):
     
     evaluator_type: EvaluatorType
     match_fields: list[str] = Field(default_factory=list)
+    strict_structured_match: bool = False
     model_name: str = "all-MiniLM-L6-v2"
     custom_evaluator: Optional[Any] = None
     
@@ -245,6 +246,21 @@ class ExactMatchEvaluator:
             )
 
 
+def _strict_field_equal(left: object, right: object) -> bool:
+    """Compare JSON values without treating booleans as numbers."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _strict_field_equal(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _strict_field_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
 class StructuredMatchEvaluator:
     """Evaluates local vs remote TaskResponse by per-field exact equality."""
     
@@ -281,8 +297,14 @@ class StructuredMatchEvaluator:
                     local_value = local.fields.get(field_name)
                     remote_value = remote.fields.get(field_name)
                     
-                    # Check for exact match
-                    matched = local_value == remote_value
+                    if task_config.strict_structured_match:
+                        matched = (
+                            field_name in local.fields
+                            and field_name in remote.fields
+                            and _strict_field_equal(local_value, remote_value)
+                        )
+                    else:
+                        matched = local_value == remote_value
                     
                     if matched:
                         match_count += 1
