@@ -7,7 +7,6 @@ import re
 import runpy
 import sys
 import unittest
-from contextlib import redirect_stderr
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,7 +24,7 @@ from apprentice.training_data_store import TrainingDataStore, TrainingDataStoreC
 from examples.wos_client import _LocalConnection, create_client, main
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
-CONTACT = "contact@example.invalid"
+CONTACT, COPY, DEMO = "contact@example.invalid", "copy@example.invalid", "demo@example.invalid"
 PHONES = ("+1 (202) 555-0142", 2025550142, "12025550142", "+44 20 7946 0142", 5550142)
 CALLBACKS = (
     None, "+1 (202) 555-0142", "(202) 555-0142", "202 555 0142", "202-555-0142", "202‑555‑0142", "+44 (0)20 7946 0142",
@@ -82,8 +81,7 @@ async def handle_request(server, request):
 
 @pytest.fixture
 def offline_app(tmp_path):
-    # The loader replaces this list and the CLI reads it after loading.
-    with patch.object(config_loader, "_UNRESOLVED_VARS", []):
+    with patch.object(config_loader, "_UNRESOLVED_VARS", []):  # Keep unresolved sample variables local to this load.
         config = config_loader.load_config(EXAMPLES / "apprentice.yaml", env={})
     store = TrainingDataStore()
     store.initialize(TrainingDataStoreConfig(base_dir=str(tmp_path), holdout_percentage=0))
@@ -100,19 +98,13 @@ def offline_app(tmp_path):
 
 def test_packaged_demo(tmp_path, offline_app, monkeypatch):
     config_path, demo = documented_config(tmp_path)
-    config, package = offline_app._real_config, offline_app._skill_package
+    provider, package = offline_app._real_config.provider, offline_app._skill_package
     skill, recommendation_id = demo["recommendation"]["skill"], "offline-recommendation-7"
     server, calls = ApprenticeServer(offline_app), []
 
     async def respond(request):
         path, body = request.url.path, json.loads(request.content) if request.content else None
         calls.append((request.method, path, body))
-        if path == "/v1/recommendations":
-            assert body["skill"] in {task.task_name for task in config.tasks}
-            assert isinstance(body["context"]["text"], str) and body["context"]["text"].strip()
-            attempts = config.provider.max_retries + 1
-            assert request.extensions["timeout"]["read"] > config.provider.timeout_seconds * attempts
-            assert body.get("request_id") != recommendation_id
         response = await handle_request(server, request)
         assert response.status_code == 200, response.text
         result = response.json()
@@ -127,6 +119,10 @@ def test_packaged_demo(tmp_path, offline_app, monkeypatch):
             assert result["mapped"] is True and example.task_type == mapping.skill
             assert (json.loads(example.input), json.loads(example.output)) == (ticket, label)
         elif path == "/v1/recommendations":
+            assert body["skill"] in {task.task_name for task in offline_app._real_config.tasks}
+            assert isinstance(body["context"]["text"], str) and body["context"]["text"].strip()
+            assert request.extensions["timeout"]["read"] > provider.timeout_seconds * (provider.max_retries + 1)
+            assert body.get("request_id") != recommendation_id
             assert (result["recommendation_id"], result["skill_name"]) == (recommendation_id, skill)
         elif path == "/v1/feedback":
             assert result == {"status": "recorded", "match_score": 1.0}
@@ -167,33 +163,32 @@ class TestClientConfig(unittest.TestCase):
         self.assertEqual([call.args[0] for call in posts], ["/v1/events", "/v1/recommendations", "/v1/feedback"])
         self.assertEqual(posts[1].kwargs.get("timeout", "default"), (5, 180, 5, 5) if args else "default")
         client.get.assert_awaited_once_with("/v1/skills")
-        return [call.kwargs["json"] for call in posts]
+        event, request, feedback = (call.kwargs["json"] for call in posts)
+        self.assertEqual(feedback, {"skill": request["skill"], "request_id": "choice-5", "feedback_type": "accept"})
+        return event, request
 
     def test_no_options_keep_the_chat_demo(self):
-        event, request, feedback = self.run_cli()
+        event, request = self.run_cli()
         self.assertEqual((event["event_type"], request["skill"]), ("message_received", "guest_response"))
         self.assertEqual(request["context"]["recent_messages"][-1]["text"], event["payload"]["text"])
-        self.assertEqual(feedback["skill"], request["skill"])
 
     def test_cli_uses_the_documented_config(self):
         path, demo = documented_config(Path(self.enterContext(TemporaryDirectory())))
-        feedback = {"skill": demo["recommendation"]["skill"], "request_id": "choice-5", "feedback_type": "accept"}
-        self.assertEqual(self.run_cli("--config", str(path)), [demo["event"], demo["recommendation"], feedback])
+        self.assertEqual(self.run_cli("--config", str(path)), (demo["event"], demo["recommendation"]))
 
     def test_cli_forwards_other_request_bodies(self):
         event = {"event_type": "color.selected", "payload": {"color": "blue"}}
         request = {"skill": "name_color", "context": {"rgb": [0, 0, 255]}, "request_id": "input-3"}
         path = Path(self.enterContext(TemporaryDirectory())) / "requests.json"
         path.write_text(json.dumps({"event": event, "recommendation": request}), encoding="utf-8")
-        feedback = {"request_id": "choice-5", "skill": "name_color", "feedback_type": "accept"}
-        self.assertEqual(self.run_cli("--config", str(path)), [event, request, feedback])
+        self.assertEqual(self.run_cli("--config", str(path)), (event, request))
 
     def test_cli_tokenizes_event_and_context_before_sending(self):
         path, demo = documented_config(Path(self.enterContext(TemporaryDirectory())))
         ticket = {"text": CONTACT, "metadata": {"recipients": {CONTACT: "cc"}}}
         demo["event"]["payload"]["input"] = demo["recommendation"]["context"] = ticket
         path.write_text(json.dumps(demo), encoding="utf-8")
-        event, request, _ = self.run_cli("--config", str(path))
+        event, request = self.run_cli("--config", str(path))
         self.assertEqual(path.read_text(encoding="utf-8"), json.dumps(demo))
         token = event["payload"]["input"]["text"]
         self.assertRegex(token, r"^<PII:email:[0-9a-f]+>$")
@@ -204,7 +199,7 @@ class TestClientConfig(unittest.TestCase):
         for args in (["--confg", "requests.json"], ["--conf", "requests.json"], ["unexpected"]):
             with self.subTest(args=args):
                 module = MagicMock()
-                with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+                with patch("sys.stderr", new_callable=io.StringIO) as errors, self.assertRaises(SystemExit) as raised:
                     self.run_cli(*args, module=module)
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn(args[0], errors.getvalue())
@@ -266,29 +261,34 @@ def submit_ticket(tmp_path, app, ticket):
     return example.input, stored
 
 
-@pytest.mark.parametrize("separator", [",", "，", "、", "/", "،", "；"])
-def test_ticket_email_boundaries(tmp_path, offline_app, separator):
-    first, second = "copy@example.invalid", "demo@example.invalid"
-    text = f"导出失败{separator}{second} CC: {first}{separator}{second}"
-    _, stored = submit_ticket(tmp_path, offline_app, {"text": text})
+@pytest.mark.parametrize("ticket", [
+    *({"text": f"导出失败{s}{DEMO} CC: {COPY}{s}{DEMO}"} for s in (",", "，", "、", "/", "،", "；", "|")),
+    {"text": f"mailto:{DEMO}?cc={COPY}"}, {"text": f"mailto:{DEMO}?cc={COPY}&bcc={DEMO}"},
+    *({"text": f"Invoice #7654321{end}2026 renewal failed."} for end in ("\n", "\r", "\r\n", "\u2028", "\u2029")),
+    *({"metadata": {key: 5550142}, "text": text} for key, text in product(
+        ("phone\u2010number", "phone\u2011number"), ("Call 555-0142.", "Call 555-0142\n#7654321"))),
+], ids=str)
+def test_ticket_text_boundaries(tmp_path, offline_app, ticket):
+    _, stored = submit_ticket(tmp_path, offline_app, ticket)
     token = TokenRegistry().tokenize
-    assert stored["text"] == text.replace(first, token(first, "email")).replace(second, token(second, "email"))
+    text = ticket["text"].replace(COPY, token(COPY, "email")).replace(DEMO, token(DEMO, "email"))
+    assert stored["text"] == text.replace("555-0142", token("555-0142", "phone"))
+    assert stored.get("metadata", {}) == dict.fromkeys(ticket.get("metadata", {}), token("5550142", "sensitive_field"))
 
 
 @pytest.mark.parametrize("phone,callback", [*product(PHONES, CALLBACKS), *REPEATED_PHONES, *LOCAL_PAIRS])
 @pytest.mark.parametrize("message", [" Please call {}.", "请回电{}。", "{}可以吗？", "请回电{}谢谢。"])
 def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback, message):
-    recipients = ("copy@example.invalid", "回信@demo.invalid", "copy@demo.email", "copy@demo.name",
-                  "回信+tag@demo.name", "नमूना+tag@demo.name")
+    recipients = (COPY, "回信@demo.invalid", "copy@demo.email", "copy@demo.name", "回信+tag@demo.name", "नमूना+tag@demo.name")
     fields = {name: f"synthetic-{name}" for name in offline_app._real_config.pii.sensitive_fields}
     phone_keys = ("phone", "contact.phone", "Phone", "contact.PHONE", "phone_number", "mobile", "telephone")
     fields.update(dict.fromkeys((*phone_keys, "phone-number", "Phone Number"), phone), secret="synthetic-secret")
     contact = {"PhOnE": phone, "phoneNumber": phone, "attempts": 2, "reference": "7654321"}
     metadata = {**fields, "recipients": dict.fromkeys(recipients, "cc"), "contact": contact}
-    address, suffix = "demo@example.invalid", message.format(callback) if callback else ""
-    ticket = {"metadata": metadata, "text": f"How do I change the sign-in address {address}?{suffix}"}
+    suffix = message.format(callback) if callback else ""
+    ticket = {"metadata": metadata, "text": f"How do I change the sign-in address {DEMO}?{suffix}"}
     raw, stored = submit_ticket(tmp_path, offline_app, ticket)
-    assert all(str(value) not in raw for value in (address, phone, callback) if value is not None)
+    assert all(str(value) not in raw for value in (DEMO, phone, callback) if value is not None)
     meta = stored["metadata"]
     assert meta.keys() == metadata.keys()
     assert meta["contact"] == {**contact, "PhOnE": meta["phone"], "phoneNumber": meta["phone"]}

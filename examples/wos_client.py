@@ -86,7 +86,7 @@ def create_client(*, local_demo: bool = False) -> httpx.AsyncClient:
 
 def _field_key(path: str) -> str:
     """Match phoneNumber and phone_number alike without losing path boundaries."""
-    return re.sub(r"[\s_-]+", "", path).casefold()
+    return "".join(c for c in path.casefold() if not c.isspace() and c not in "_\u2212" and category(c) != "Pd")
 
 
 def _sensitive_fields(sample: Path) -> set[str]:
@@ -107,12 +107,12 @@ def _sensitive_fields(sample: Path) -> set[str]:
 
 
 def _phone_pattern(callbacks: set[str]) -> str:
-    """Recognize common formats and known callbacks from either request."""
-    sep = r"[\s.\u2010-\u2015\u2212-]"
+    """Match numbers within one line, including known callbacks from either request."""
+    horizontal = r" \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000"
+    sep = rf"[{horizontal}.\u2010-\u2015\u2212-]"
     international = rf"\+(?:\d{{1,3}}{sep}?\(0\){sep}?)?\d(?:{sep}?\d){{7,14}}"
     grouped = rf"(?:(?:\+\d{{1,3}}|1){sep}?)?(?:\(\d{{2,4}}\)|\d{{3}}){sep}?\d{{3,4}}{sep}?\d{{4}}"
-    extension = r"\s*(?i:x|ext(?:ension)?\.?|#)\s*\d+"
-    # Only allow shorter numbers when the digits match a supplied callback.
+    extension = rf"[{horizontal}]*(?i:x|ext(?:ension)?\.?|#)[{horizontal}]*\d+"
     numbers = [international, grouped]
     for callback in sorted(callbacks, key=len, reverse=True):
         if len(re.findall(r"\d", callback)) >= 7:
@@ -134,9 +134,9 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     # Reject non-finite numbers and lone surrogates in either body before posting.
     bodies = json.dumps((event, request), allow_nan=False, ensure_ascii=False)
     bodies.encode("utf-8")
-    # Treat Unicode punctuation as delimiters without splitting combining marks in mailboxes.
+    # Keep mailto query parameters and list separators outside each mailbox.
     punctuation = "".join(c for c in set(bodies) if not c.isascii() and category(c).startswith("P"))
-    local_char = rf'[^\s@()<>\[\]:;,"\\/{punctuation}]'
+    local_char = rf'[^\s@()<>\[\]:;,"\\/|?&={punctuation}]'
     email = rf"(?<!{local_char}){local_char}+@[\w.-]+\.[^\W\d_]{{2,}}"
 
     def prepare(value: Any, parent: str = "", key: str = "") -> Any:

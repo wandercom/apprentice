@@ -60,43 +60,10 @@ Its [skill package](../examples/skill-package.yaml) maps `ticket.classified`
 to a labeled example using `payload.input` and `payload.output`. The recommendation
 asks about a second ticket using `context.text`.
 
-The client's UTF-8 JSON file contains two complete request bodies. Supply an
-`event` with an `event_type` and a `recommendation` with a `skill` and a `context`
-object. Omit `request_id` to let the server assign the recommendation ID.
-
-Use synthetic data only. The client checks both bodies for finite numbers and
-valid Unicode before sending either request. The packaged event handler stores
-mapped fields directly, so the client tokenizes the event data and recommendation
-context before sending them. It combines Apprentice's default sensitive field
-names with `pii.sensitive_fields` from the `apprentice.yaml` beside the script.
-
-When matching sensitive field names, the client ignores case, underscores,
-hyphens and whitespace. It masks strings and JSON numbers under `phone`,
-`phone_number`, `phoneNumber`, `mobile` and `telephone`. It preserves the spelling
-and structure of both a dotted key like `contact.PHONE` and a nested object like
-`{"contact": {"phoneNumber": 2025550142}}`.
-
-In text, the client replaces callbacks such as `202‑555‑0142` (nonbreaking
-hyphens), `+44 (0)20 7946 0142` and `+1 (202) 555-0142x17` with one token each.
-It keeps the surrounding text and punctuation, even in `请回电12025550142。`.
-For local callbacks, the client compares the digits in phone fields from
-either request with those in the ticket text and recommendation context.
-For example, the client treats `5550142`, `5550142.0`, `5.550142e6` and
-`"555-0142"` in `metadata.phone` as the same callback. It masks `5550142`,
-`555-0142` and `555.0142` in text and preserves unrelated seven-digit references.
-It matches the main number separately from the extension, so `5550142x17` and
-`555-0142 ext. 17` each become a single token. These patterns cover common
-formats and can miss others.
-
-The client replaces each email address separately, including addresses
-separated by `，`, `、` or `/`. In `导出失败，demo@example.invalid`, it keeps
-`导出失败，` so the model can still classify the issue.
-
-The client also scans JSON keys. A recipient address such as `回信@demo.invalid`
-becomes a token. Its role (such as `cc`) stays intact even when the domain ends
-in `.email` or `.name`. If two keys in one object would become identical, the
-client rejects the file before sending anything. The event type, skill,
-request ID and original JSON file stay unchanged.
+Use **synthetic data only**. The client's UTF-8 JSON file contains two complete
+request bodies. Supply an `event` with an `event_type` and a `recommendation` with
+a `skill` and a `context` object. Omit `request_id` to let the server assign the
+recommendation ID.
 
 ```json
 {
@@ -149,11 +116,54 @@ request, including headers. With `--config` the client sends each local HTTP
 request in one write. TCP can still split a request, in which case the server
 can return HTTP 400 for incomplete JSON.
 
+### How the client handles configured data
+
+The client checks both bodies for finite numbers and valid Unicode before
+sending either request. The packaged event handler stores mapped fields
+directly, so the client tokenizes the event data and recommendation context
+first. It combines Apprentice's default sensitive field names with
+`pii.sensitive_fields` from the `apprentice.yaml` beside the script.
+
+When matching **sensitive field names**, the client ignores case, underscores,
+whitespace and hyphens, including the Unicode hyphen (U+2010) and nonbreaking
+hyphen (U+2011). It masks strings and JSON numbers under `phone`, `phone_number`,
+`phoneNumber`, `mobile` and `telephone`. It preserves the spelling and structure
+of dotted keys like `contact.PHONE` and nested objects like
+`{"contact": {"phoneNumber": 2025550142}}`.
+
+The client replaces **callback numbers** such as `202‑555‑0142`,
+`+44 (0)20 7946 0142` and `+1 (202) 555-0142x17` with one token each. It keeps
+the surrounding text and punctuation, even in `请回电12025550142。`. It matches
+digits on the same line so an invoice reference like `#7654321` and a year
+like `2026` on the next line stay intact.
+
+For local callbacks, the client compares the digits in phone fields from
+either request with those in the ticket text and recommendation context.
+For example, `5550142`, `5550142.0`, `5.550142e6` and `"555-0142"` in
+`metadata.phone` identify the same callback. The client masks `5550142`,
+`555-0142` and `555.0142` in text while preserving unrelated seven-digit
+references. It matches the main number separately from the extension, so
+`5550142x17` and `555-0142 ext. 17` each become a single token.
+
+The client replaces each **email address** separately, including
+addresses separated by `，`, `、`, `/` or `|`. In
+`mailto:demo@example.invalid?cc=copy@example.invalid`, it keeps `mailto:`
+and `?cc=` and replaces both addresses. In `导出失败，demo@example.invalid`,
+it keeps `导出失败，` so the model can still classify the issue.
+
+The client also scans **JSON keys**. A recipient address such as
+`回信@demo.invalid` becomes a token.
+Its role (such as `cc`) stays intact even when the domain ends in `.email` or
+`.name`. If two keys in one object would become identical, the client rejects
+the file before sending anything. The event type, skill, request ID and
+original JSON file stay unchanged. These patterns can miss uncommon formats,
+so keep all example data synthetic.
+
+## Event Types
+
 Without `--config`, the client sends the original `message_received` event and
 requests `guest_response`. The following mappings and requests describe that
 chat integration.
-
-## Event Types
 
 | Event Type | Task Mapping | Source |
 |------------|-------------|--------|
