@@ -102,6 +102,8 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     from apprentice.middleware import MiddlewareContext
     from apprentice.pii_tokenizer import PIITokenizer, PIITokenizerConfig
 
+    keys: list[str] = []
+
     def prepare(value: Any, path: str = "") -> Any:
         # Match the tokenizer's full path or leaf name, including literal dots
         # in JSON keys. It only replaces strings, even for sensitive fields.
@@ -109,6 +111,7 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
         if sensitive and value is not None and not isinstance(value, str):
             return json.dumps(value, sort_keys=True)
         if isinstance(value, dict):
+            keys.extend(value)
             return {name: prepare(item, f"{path}.{name}" if path else name) for name, item in value.items()}
         if isinstance(value, list):
             return [prepare(item, path) for item in value]
@@ -117,16 +120,40 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     # Packages can map fields anywhere in the event. Keep routing names and
     # the optional request ID separate from the data to be tokenized.
     event_data = {key: value for key, value in event.items() if key != "event_type"}
+    data = prepare({"event": event_data, "context": request["context"]})
+    # The tokenizer only scans values. Scan keys as free text in the same
+    # registry, keeping original paths intact for sensitive-field matching.
+    data[""] = keys
     context = MiddlewareContext(
         request_id=request.get("request_id") or "",
         task_name=request["skill"],
-        input_data=prepare({"event": event_data, "context": request["context"]}),
+        input_data=data,
     )
-    # Extend the built-in phone pattern to cover spaces and parenthesized
-    # area codes in free text, including an optional country calling code.
-    phone_pattern = r"(?<!\w)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}\b"
-    policy = PIITokenizerConfig(sensitive_fields=sorted(fields), custom_patterns={"phone": phone_pattern})
-    inputs = PIITokenizer(policy).pre_process(context).input_data
+    # Replace the built-in phone matcher so it can't consume the base number
+    # before the extended pattern can include its country code and extension.
+    phone_pattern = (
+        r"(?<!\w)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}"
+        r"(?:\s*(?i:x|ext(?:ension)?\.?|#)\s*\d+)?\b"
+    )
+    policy = PIITokenizerConfig(
+        enabled_entity_types=[kind for kind in PIITokenizerConfig().enabled_entity_types if kind != "phone"],
+        sensitive_fields=sorted(fields),
+        custom_patterns={"phone": phone_pattern},
+    )
+    scanned = PIITokenizer(policy).pre_process(context).input_data
+    names = dict(zip(keys, scanned.pop(""), strict=True))
+
+    def replace_keys(value: Any) -> Any:
+        if isinstance(value, dict):
+            result = {names[key]: replace_keys(item) for key, item in value.items()}
+            if len(result) != len(value):
+                raise ValueError("duplicate JSON key after PII tokenization")
+            return result
+        if isinstance(value, list):
+            return [replace_keys(item) for item in value]
+        return value
+
+    inputs = replace_keys(scanned)
     return (
         {"event_type": event["event_type"], **inputs["event"]},
         {**request, "context": inputs["context"]},

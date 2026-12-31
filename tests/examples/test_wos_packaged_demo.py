@@ -20,7 +20,7 @@ from apprentice import config_loader
 from apprentice.cli.serve import ApprenticeServer
 from apprentice.middleware import MiddlewarePipeline
 from apprentice.package_runtime import PackageRuntimeState
-from apprentice.pii_tokenizer import PIITokenizer
+from apprentice.pii_tokenizer import PIITokenizer, TokenRegistry
 from apprentice.skill_package import load_skill_package, read_path
 from apprentice.training_data_store import TrainingDataStore, TrainingDataStoreConfig
 from examples.wos_client import _LocalConnection, create_client, main
@@ -82,8 +82,7 @@ def offline_app(tmp_path):
 
 def test_packaged_demo(tmp_path, offline_app):
     config_path, demo = documented_config(tmp_path)
-    config = offline_app._real_config
-    package = offline_app._skill_package
+    config, package = offline_app._real_config, offline_app._skill_package
     skill = demo["recommendation"]["skill"]
     server = ApprenticeServer(offline_app)
     recommendation_id = "offline-recommendation-7"
@@ -164,8 +163,7 @@ class TestClientConfig(unittest.TestCase):
         client.post.side_effect = [ok, httpx.Response(200, json={"recommendation_id": "choice-5"}), ok]
         client.get.return_value = httpx.Response(200, json=[])
         run_script(module, *args)
-        transport = module.AsyncClient.call_args.kwargs.get("transport")
-        self.assertEqual(transport is not None, bool(args))
+        self.assertEqual(module.AsyncClient.call_args.kwargs.get("transport") is not None, bool(args))
         paths = [call.args[0] for call in client.post.await_args_list]
         self.assertEqual(paths, ["/v1/events", "/v1/recommendations", "/v1/feedback"])
         self.assertEqual(client.post.await_args_list[1].kwargs["timeout"][1], 180.0)
@@ -180,9 +178,8 @@ class TestClientConfig(unittest.TestCase):
         self.assertEqual(feedback["skill"], request["skill"])
 
     def test_cli_uses_the_documented_config(self):
-        with TemporaryDirectory() as directory:
-            path, demo = documented_config(Path(directory))
-            event, request, feedback = self.run_cli("--config", str(path))
+        path, demo = documented_config(Path(self.enterContext(TemporaryDirectory())))
+        event, request, feedback = self.run_cli("--config", str(path))
         self.assertEqual(event, demo["event"])
         self.assertEqual(request, demo["recommendation"])
         self.assertEqual(feedback, {"skill": request["skill"], "request_id": "choice-5", "feedback_type": "accept"})
@@ -190,32 +187,30 @@ class TestClientConfig(unittest.TestCase):
     def test_cli_forwards_other_request_bodies(self):
         event = {"event_type": "color.selected", "payload": {"color": "blue"}}
         request = {"skill": "name_color", "context": {"rgb": [0, 0, 255]}, "request_id": "input-3"}
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "requests.json"
-            path.write_text(json.dumps({"event": event, "recommendation": request}), encoding="utf-8")
-            bodies = self.run_cli("--config", str(path))
-
+        path = Path(self.enterContext(TemporaryDirectory())) / "requests.json"
+        path.write_text(json.dumps({"event": event, "recommendation": request}), encoding="utf-8")
+        bodies = self.run_cli("--config", str(path))
         feedback = {"request_id": "choice-5", "skill": "name_color", "feedback_type": "accept"}
         self.assertEqual(bodies, [event, request, feedback])
 
     def test_cli_tokenizes_event_and_context_before_sending(self):
-        with TemporaryDirectory() as directory:
-            path, demo = documented_config(Path(directory))
-            address = "contact@example.invalid"
-            demo["event"]["payload"]["input"]["text"] = demo["recommendation"]["context"]["text"] = address
-            path.write_text(json.dumps(demo), encoding="utf-8")
-            event, request, _ = self.run_cli("--config", str(path))
-            self.assertEqual(path.read_text(encoding="utf-8"), json.dumps(demo))
+        path, demo = documented_config(Path(self.enterContext(TemporaryDirectory())))
+        address = "contact@example.invalid"
+        ticket = {"text": address, "metadata": {"recipients": {address: "cc"}}}
+        demo["event"]["payload"]["input"] = demo["recommendation"]["context"] = ticket
+        path.write_text(json.dumps(demo), encoding="utf-8")
+        event, request, _ = self.run_cli("--config", str(path))
+        self.assertEqual(path.read_text(encoding="utf-8"), json.dumps(demo))
         token = event["payload"]["input"]["text"]
         self.assertRegex(token, r"^<PII:email:[0-9a-f]+>$")
-        self.assertEqual(request["context"]["text"], token)
+        self.assertEqual(event["payload"]["input"]["metadata"]["recipients"], {token: "cc"})
+        self.assertEqual(request["context"], event["payload"]["input"])
 
     def test_unknown_arguments_send_no_requests(self):
         for args in (["--confg", "requests.json"], ["--conf", "requests.json"], ["unexpected"]):
             with self.subTest(args=args):
                 httpx = MagicMock()
-                errors = io.StringIO()
-                with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
                     run_script(httpx, *args)
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn(args[0], errors.getvalue())
@@ -251,35 +246,39 @@ class TestClientConfig(unittest.TestCase):
 
     def test_invalid_config_sends_no_requests(self):
         factory = Mock()
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "invalid.json"
-            for contents in (
-                "{",
-                "[]",
-                "{}",
-                '{"event":{"event_type":"sample"},"recommendation":{"context":{}}}',
-                '{"event":{"event_type":"sample"},"recommendation":{"skill":"color","context":[]}}',
-                '{"event":{"event_type":"sample"},"recommendation":{"skill":"color","context":{"x":1e400}}}',
-                r'{"event":{"event_type":"sample"},"recommendation":{"skill":"color","context":{"x":"\ud800"}}}',
-                '{"event":{"event_type":"sample","payload":[NaN]},"recommendation":{"skill":"color","context":{}}}',
-                r'{"event":{"event_type":"sample","payload":"\udfff"},"recommendation":{"skill":"color","context":{}}}',
-            ):
-                with self.subTest(contents=contents):
-                    messages = []
-                    path.write_text(contents, encoding="utf-8")
-                    result = asyncio.run(main(messages.append, factory, config_path=path))
-                    self.assertEqual(result, 1)
-                    self.assertIn("Invalid config", messages[-1])
+        path, demo = documented_config(Path(self.enterContext(TemporaryDirectory())))
+        address = "contact@example.invalid"
+        recipients = {address: "cc", TokenRegistry().tokenize(address, "email"): "to"}
+        demo["event"]["payload"]["input"]["metadata"] = {"recipients": recipients}
+        for contents in (
+            "{", "[]", "{}", json.dumps(demo),
+            '{"event":{"event_type":"sample"},"recommendation":{"context":{}}}',
+            '{"event":{"event_type":"sample"},"recommendation":{"skill":"color","context":[]}}',
+            '{"event":{"event_type":"sample"},"recommendation":{"skill":"color","context":{"x":1e400}}}',
+            r'{"event":{"event_type":"sample"},"recommendation":{"skill":"color","context":{"x":"\ud800"}}}',
+            '{"event":{"event_type":"sample","payload":[NaN]},"recommendation":{"skill":"color","context":{}}}',
+            r'{"event":{"event_type":"sample","payload":"\udfff"},"recommendation":{"skill":"color","context":{}}}',
+        ):
+            with self.subTest(contents=contents):
+                messages = []
+                path.write_text(contents, encoding="utf-8")
+                result = asyncio.run(main(messages.append, factory, config_path=path))
+                self.assertEqual(result, 1)
+                self.assertIn("Invalid config", messages[-1])
         factory.assert_not_called()
 
 
 @pytest.mark.parametrize("phone", ["+1 (202) 555-0142", 2025550142])
-@pytest.mark.parametrize("callback", [None, "+1 (202) 555-0142", "(202) 555-0142", "202 555 0142", "202-555-0142"])
+@pytest.mark.parametrize("callback", [
+    None, "+1 (202) 555-0142", "(202) 555-0142", "202 555 0142", "202-555-0142",
+    "+1 (202) 555-0142x17", "2025550142X17", "202-555-0142 ext. 17",
+])
 def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback):
     path, demo = documented_config(tmp_path)
-    address = "demo@example.invalid"
-    metadata = {name: f"synthetic-{name}" for name in offline_app._real_config.pii.sensitive_fields}
-    metadata.update({"phone": phone, "contact.phone": phone, "secret": "synthetic-secret"})
+    address, recipient = "demo@example.invalid", "copy@example.invalid"
+    fields = {name: f"synthetic-{name}" for name in offline_app._real_config.pii.sensitive_fields}
+    fields.update({"phone": phone, "contact.phone": phone, "secret": "synthetic-secret"})
+    metadata = {**fields, "recipients": {recipient: "cc"}}
     ticket = {"metadata": metadata, "text": f"How do I change the sign-in address {address}?"}
     if callback:
         ticket["text"] += f" Please call {callback}."
@@ -291,7 +290,8 @@ def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback):
     assert address not in example.input and str(phone) not in example.input
     stored = json.loads(example.input)
     assert stored["metadata"].keys() == metadata.keys()
-    assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", value) for value in stored["metadata"].values())
+    assert stored["metadata"]["recipients"] == {TokenRegistry().tokenize(recipient, "email"): "cc"}
+    assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", stored["metadata"][name]) for name in fields)
     if callback == phone:
         assert stored["text"].endswith(f' Please call {stored["metadata"]["phone"]}.')
     elif callback:
