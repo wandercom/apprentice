@@ -705,7 +705,7 @@ class Apprentice:
 
     async def _run_via_router(self, task_name: str, input_data: Dict[str, Any]) -> TaskResponse:
         """Delegate to the real Router when factory-wired components are present."""
-        from apprentice.router import TaskRequest as RouterTaskRequest
+        from apprentice.router import BudgetStop, TaskRequest as RouterTaskRequest
 
         request_id = str(uuid.uuid4())
         start_time = time.time()
@@ -793,6 +793,23 @@ class Apprentice:
                     timestamp_utc=datetime.now(timezone.utc).isoformat(),
                 ),
             )
+        except BudgetStop as e:
+            self._total_errors += 1
+            # Name the period that ran out, which may be the day and not the month.
+            report = self._budget_manager.get_report()
+            period = next(p for p in report.active_periods if p.period_type == report.tightest_period)
+            limit = next(
+                item.limit_amount for item in self._budget_manager.config.period_limits
+                if item.period_type == report.tightest_period
+            )
+            raise BudgetExhaustedError(
+                error_kind=ErrorKind.budget_exhausted,
+                message=f"{e} ({report.tightest_period.value} budget)",
+                task_name=task_name,
+                budget_limit_usd=float(limit),
+                budget_used_usd=float(period.confirmed_spend + period.reserved_spend),
+                request_id=request_id,
+            ) from e
         except Exception as e:
             self._total_errors += 1
             raise

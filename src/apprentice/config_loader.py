@@ -23,6 +23,8 @@ from pydantic import (
     model_validator,
 )
 
+from apprentice.stand_in_rules import StandInRules
+
 
 # ============================================================================
 # Enums
@@ -272,6 +274,9 @@ class BudgetConfig(BaseModel):
     cost_per_input_token: float = Field(gt=0.0, le=1.0)
     cost_per_output_token: float = Field(gt=0.0, le=1.0)
     budget_state_path: str = ".apprentice/budget_state.json"
+    # "stop" refuses a request when the money is spent and the local model
+    # hasn't earned it. "local" lets the unproven local model answer.
+    on_exhausted: str = Field(default="local", pattern=r"^(local|stop)$")
 
 
 class FinetuningConfig(BaseModel):
@@ -425,6 +430,12 @@ class SkillPackageRefConfig(BaseModel):
     required: bool = True
 
 
+class StandInConfig(StandInRules):
+    """Opt in to letting the local model earn requests one kind at a time."""
+
+    record_path: str = ".apprentice/stand_in.jsonl"
+
+
 class ApprenticeConfig(BaseModel):
     """Root configuration model. Frozen and immutable after construction."""
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
@@ -445,6 +456,7 @@ class ApprenticeConfig(BaseModel):
     feedback: Optional[FeedbackConfig] = None
     observer: Optional[ObserverConfig] = None
     pii: Optional[PIIConfig] = None
+    stand_in: Optional[StandInConfig] = None
     skill_package: Optional[SkillPackageRefConfig] = None
     skill_packages: Optional[List[SkillPackageRefConfig]] = None
 
@@ -492,6 +504,20 @@ class ApprenticeConfig(BaseModel):
                     if match_field.name not in output_field_names:
                         errors.append(
                             f"Config validation failed: match field '{match_field.name}' not found in output_schema of task '{task.task_name}'"
+                        )
+
+        # Validate the stand-in's kind is something every task is given or answers with
+        if self.stand_in is not None:
+            for task in self.tasks:
+                for setting, name, schema in (
+                    ("request_field", self.stand_in.request_field, "input_schema"),
+                    ("kind_field", self.stand_in.kind_field, "output_schema"),
+                    *(("match_fields", field, "output_schema") for field in self.stand_in.match_fields),
+                ):
+                    if name is not None and name not in {field.name for field in getattr(task, schema)}:
+                        errors.append(
+                            f"Config validation failed: stand_in {setting} '{name}' "
+                            f"not found in {schema} of task '{task.task_name}'"
                         )
 
         # Validate evaluator-specific required fields

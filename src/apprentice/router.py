@@ -163,6 +163,9 @@ class RouterConfig(BaseModel):
     local_call_timeout_ms: int = Field(default=10000, ge=500)
     enable_training_collection: bool = True
     enable_audit_logging: bool = True
+    # True: with no money left, refuse in phases 1 and 2 instead of letting the
+    # unproven local model answer.
+    stop_when_exhausted: bool = False
 
 
 # ============================================================================
@@ -172,6 +175,10 @@ class RouterConfig(BaseModel):
 class RoutingError(Exception):
     """Base error for routing failures."""
     pass
+
+
+class BudgetStop(RoutingError):
+    """The money is spent and nothing that has proved itself can answer."""
 
 
 class ValidationError(Exception):
@@ -217,6 +224,19 @@ class TrainingDataCollector(Protocol):
 class AuditLogger(Protocol):
     """Protocol for audit logger dependency."""
     async def log(self, entry: RoutingAuditEntry) -> None: ...
+
+
+class StandInGate(Protocol):
+    """Protocol for the optional record of what a stand-in may answer."""
+    unavailable: bool  # A check may have been lost, so no answer is routine.
+    def check_due(self) -> bool: ...
+    def any_working(self, task: str) -> bool: ...
+    def kind_of(self, task: str, answer: str, request: dict) -> Optional[str]: ...
+    def works(self, task: str, kind: Optional[str], version: str) -> bool: ...
+    def answered(self, request_id: str, task: str, kind: str, version: str) -> None: ...
+    def compare(self, request_id: str, request: str, stand_in: str, costly: str) -> bool: ...
+    def unchecked(self, request_id: str, request: str, stand_in: str) -> None: ...
+    def stands(self, request_id: str) -> bool: ...
 
 
 # ============================================================================
@@ -322,8 +342,10 @@ class RequestRouter:
         remote_model_backend: RemoteModelBackend,
         training_data_collector: TrainingDataCollector,
         audit_logger: AuditLogger,
+        stand_in: Optional[StandInGate] = None,
     ):
         self.config = config
+        self.stand_in = stand_in
         self.budget_manager = budget_manager
         self.confidence_engine = confidence_engine
         self.sampling_scheduler = sampling_scheduler
@@ -380,9 +402,12 @@ class RequestRouter:
                 error_detail = f"confidence_engine_unavailable: {str(e)}"
                 raise RoutingError(error_detail)
 
-            # Get sampling decision
+            # Get sampling decision. A stand-in is checked at its own fixed rate.
             try:
-                is_coaching_sample = await self.sampling_scheduler.should_coach()
+                if self.stand_in is not None:
+                    is_coaching_sample = self.stand_in.check_due()
+                else:
+                    is_coaching_sample = await self.sampling_scheduler.should_coach()
             except Exception as e:
                 error_detail = f"sampling_scheduler_unavailable: {str(e)}"
                 raise RoutingError(error_detail)
@@ -393,6 +418,14 @@ class RequestRouter:
                 is_coaching_sample,
                 not budget_snapshot.is_exhausted,
             )
+            if (
+                self.stand_in is None
+                and self.config.stop_when_exhausted
+                and budget_snapshot.is_exhausted
+                and phase_context.phase in (Phase.PHASE_1, Phase.PHASE_2)
+            ):
+                error_detail = "budget_exhausted: the local model hasn't earned this work"
+                raise BudgetStop(error_detail)
 
             # Create decision object
             decision = RoutingDecision(
@@ -403,7 +436,17 @@ class RequestRouter:
             )
 
             # Execute the routing action
-            result = await self._execute_routing(request, decision)
+            if self.stand_in is not None:
+                try:
+                    result = await self._execute_with_stand_in(request, decision, self.stand_in)
+                except RoutingError as e:
+                    error_detail = str(e)
+                    raise
+            else:
+                result = await self._execute_routing(request, decision)
+
+            if result.is_degraded and self.stand_in is not None:
+                error_detail = "stand_in_record_unavailable: checks aren't being kept"
 
             # Record spend
             await self.budget_manager.record_spend(result.total_cost_usd)
@@ -415,6 +458,24 @@ class RequestRouter:
             # Log audit entry on success
             if self.config.enable_audit_logging:
                 await self._log_audit_safe(build_audit_entry(request, decision, result, error_detail))
+
+            # Nothing may wait between this last look and the return, so a
+            # mistake settled before it always counts.
+            if (
+                self.stand_in is not None
+                and result.actual_action in (RoutingAction.LOCAL_ONLY, RoutingAction.BOTH_RETURN_LOCAL)
+                and not self.stand_in.stands(request.request_id)
+            ):
+                if result.remote_response is None:
+                    error_detail = "stand_in_withdrawn: it lost this kind of request while answering"
+                    raise RoutingError(error_detail)
+                result = result.model_copy(update={
+                    "response": result.remote_response,
+                    "actual_action": RoutingAction.BOTH_RETURN_REMOTE,
+                    "is_degraded": self.stand_in.unavailable,
+                })
+                if self.config.enable_audit_logging:
+                    await self._log_audit_safe(build_audit_entry(request, decision, result, "stand_in_withdrawn"))
 
             return result
 
@@ -630,6 +691,78 @@ class RequestRouter:
             raise
         except Exception as e:
             raise RoutingError(f"Routing execution failed: {str(e)}")
+
+    async def _execute_with_stand_in(
+        self,
+        request: TaskRequest,
+        decision: RoutingDecision,
+        gate: StandInGate,
+    ) -> RoutingResult:
+        """
+        Let the local model answer only the kinds of request it has earned.
+        Everything else goes to the remote model, or is refused when the money
+        is spent. On a random share both answer, and the remote answer goes out
+        when they differ.
+        """
+        start_time = asyncio.get_event_loop().time()
+        task = request.task_type
+        can_pay = not decision.budget_snapshot.is_exhausted
+        check = decision.is_coaching_sample
+        local_response = remote_response = None
+        kind = None
+        same = True
+
+        if (check and can_pay) or gate.any_working(task):
+            try:
+                local_response = await self.local_model_backend.call(request)
+            except Exception:
+                pass  # The remote model is the way back.
+        if local_response is not None:
+            kind = gate.kind_of(task, local_response.content, request.metadata)
+            if kind is not None:
+                gate.answered(request.request_id, task, kind, local_response.model_id)
+        earned = gate.stands(request.request_id)
+
+        if not can_pay and not earned:
+            raise BudgetStop("budget_exhausted: no stand-in has earned this request")
+        if can_pay and (check or not earned):
+            try:
+                remote_response = await self.remote_model_backend.call(request)
+            except Exception as e:
+                if not earned:
+                    raise RoutingError(f"remote_unavailable: {e}")
+        if check and local_response is not None and remote_response is None:
+            gate.unchecked(request.request_id, request.prompt, local_response.content)
+        if local_response is not None and remote_response is not None:
+            same = gate.compare(
+                request.request_id, request.prompt, local_response.content, remote_response.content
+            )
+
+        # Ask again: a mistake may have been settled while a model was answering.
+        use_local = same and gate.stands(request.request_id)
+        if not use_local and remote_response is None:
+            raise RoutingError("stand_in_withdrawn: it lost this kind of request while answering")
+        action = RoutingAction.LOCAL_ONLY
+        if remote_response is not None:
+            action = RoutingAction.REMOTE_ONLY
+            if local_response is not None:
+                action = RoutingAction.BOTH_RETURN_LOCAL if use_local else RoutingAction.BOTH_RETURN_REMOTE
+
+        return RoutingResult(
+            request_id=request.request_id,
+            response=local_response if use_local else remote_response,
+            intended_action=action,
+            actual_action=action,
+            phase=decision.phase_context.phase,
+            confidence=decision.phase_context.confidence,
+            is_coaching_sample=decision.is_coaching_sample,
+            total_cost_usd=sum(r.cost for r in (local_response, remote_response) if r is not None),
+            total_latency_ms=(asyncio.get_event_loop().time() - start_time) * 1000,
+            is_degraded=gate.unavailable,
+            is_fallback=False,
+            local_response=local_response,
+            remote_response=remote_response,
+        )
 
     async def execute_dual_send(self, request: TaskRequest) -> DualSendResult:
         """
