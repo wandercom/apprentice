@@ -110,11 +110,11 @@ class ConfidenceSnapshot(BaseModel):
     validate_score_not_nan = _check("score_not_nan", isfinite, "score cannot be NaN or infinite", float, float, "score")
 
     @field_validator("last_updated", mode="wrap")
-    def validate_aware_datetime(cls, value: Any, parse: ValidatorFunctionWrapHandler, info: ValidationInfo) -> datetime:
+    def _parse_last_updated(cls, value: Any, parse: ValidatorFunctionWrapHandler, info: ValidationInfo) -> datetime:
         try:
             if isinstance(value, str) and info.mode != "python":
                 value = cls._timestamp_adapter.validate_json(json.dumps(value), strict=True)
-            timestamp = parse(value)
+            return parse(value)
         except PydanticValidationError as exc:  # Never retry a strict Python type error.
             if isinstance(value, str) and exc.errors()[0]["type"] in {"datetime_parsing", "datetime_from_date_parsing"}:
                 with suppress(ValueError):
@@ -122,21 +122,21 @@ class ConfidenceSnapshot(BaseModel):
                     if cls.serialize_last_updated(parsed) == value:  # Only the exact overflow fallback.
                         return parsed
             raise
-        if timestamp.tzinfo is None:
-            raise ValueError("last_updated must be timezone-aware")
-        return timestamp
 
-    @field_serializer("last_updated", when_used="json")
+    @field_validator("last_updated")
+    def validate_aware_datetime(cls, v: datetime) -> datetime:
+        if v.tzinfo is None:
+            raise ValueError("last_updated must be timezone-aware")
+        return v
+
+    @field_serializer("last_updated", when_used="json")  # Pydantic drops offset seconds. Try UTC, then ±23:59.
     @staticmethod
     def serialize_last_updated(value: datetime) -> datetime | str:
-        offset = value.utcoffset()
-        if offset is None or not offset % timedelta(minutes=1):
+        if (offset := value.utcoffset()) is None or not offset % timedelta(minutes=1):
             return value
-        # Pydantic drops offset seconds. Shift the clock to UTC, or to ±23:59 if UTC overflows.
-        limit = timedelta(hours=23, minutes=59)
-        for target in (timedelta(0), limit if offset > timedelta(0) else -limit):
+        for zone in (timezone.utc, timezone.max if offset > timedelta(0) else timezone.min):
             with suppress(OverflowError):
-                return (value + (target - offset)).replace(tzinfo=timezone(target))
+                return (value + (zone.utcoffset(None) - offset)).replace(tzinfo=zone)
         return value.isoformat()  # No whole-minute offset can keep this instant in years 1–9999.
 
 AuditEntry = _model("AuditEntry", "Frozen Pydantic model representing a single auditable decision.", _date("timestamp"),

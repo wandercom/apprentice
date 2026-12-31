@@ -47,6 +47,14 @@ def test_offset_seconds_preserve_noon_utc(round_trip):
     _check_card(round_trip(original), original)
 
 
+def test_aware_datetime_validator_accepts_factory_timestamp():
+    timestamp = datetime.fromisoformat("2025-01-06T12:00:30+00:00:30")
+    snapshot = create_confidence_snapshot("seed", 0.0, 0, 0.5, 0.75, last_updated=timestamp)
+
+    assert ConfidenceSnapshot.validate_aware_datetime(snapshot.last_updated) is snapshot.last_updated
+    assert ConfidenceSnapshot.validate_aware_datetime(v=snapshot.last_updated) is snapshot.last_updated
+
+
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("round_trip", [_direct, _wrapped])
 def test_weekly_cards(seed, round_trip):
