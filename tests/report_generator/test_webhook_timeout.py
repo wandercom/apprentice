@@ -51,15 +51,26 @@ async def deliver(handler, *, task_count=0, timeout_seconds=2):
         )
 
 
+def raising(error):
+    def handler(request):
+        raise error
+
+    return handler
+
+
+def assert_timeout(result, limit):
+    assert result.status == DeliveryStatus.timeout
+    assert result.http_status_code == 0
+    assert result.error_message == f"Request timeout: Exceeded the {limit}s limit"
+
+
 @pytest.mark.asyncio
 async def test_large_report_write_timeout_without_message():
     async def handler(request):
         raise httpcore.WriteTimeout()
 
     result = await deliver(handler, task_count=10_000, timeout_seconds=1)
-    assert result.status == DeliveryStatus.timeout
-    assert result.http_status_code == 0
-    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+    assert_timeout(result, 1)
 
 
 @pytest.mark.asyncio
@@ -75,9 +86,7 @@ async def test_large_report_write_timeout_without_message():
     ],
 )
 async def test_httpcore_timeouts(error, message):
-    def handler(request):
-        raise error
-
+    handler = raising(error)
     if isinstance(error, httpcore.WriteTimeout):
         handler = AsyncMock(side_effect=error)
     result = await deliver(handler, timeout_seconds=2)
@@ -91,57 +100,32 @@ async def test_httpcore_timeouts(error, message):
     ("error_type", "message", "task_count"),
     [
         (httpcore.ConnectError, "connection refused", 0),
+        (httpcore.ConnectError, "DNS lookup failed for timeout.invalid", 0),
+        (httpx.ConnectError, "DNS lookup failed for timeout.invalid", 1),
         (httpx.ConnectError, "DNS lookup failed for timeout.invalid", 0),
         (httpx.ConnectError, "  connection reset by peer  ", 1),
     ],
 )
 async def test_connection_failure_preserves_detail(error_type, message, task_count):
-    def handler(request):
-        raise error_type(message)
-
-    result = await deliver(handler, task_count=task_count)
+    result = await deliver(raising(error_type(message)), task_count=task_count)
     assert result.status == DeliveryStatus.failure
     assert result.http_status_code == 0
     assert result.error_message == message
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("timeout_type", [httpcore.ConnectTimeout, httpcore.PoolTimeout])
-async def test_httpcore_timeout_without_message(timeout_type):
-    def handler(request):
-        raise timeout_type()
-
-    result = await deliver(handler, task_count=1, timeout_seconds=2)
-    assert result.status == DeliveryStatus.timeout
-    assert result.http_status_code == 0
-    assert result.error_message == "Request timeout: Exceeded the 2s limit"
-
-
-@pytest.mark.asyncio
-async def test_read_timeout_without_message():
-    def handler(request):
-        raise httpx.ReadTimeout("")
-
-    result = await deliver(handler)
-    assert result.status == DeliveryStatus.timeout
-    assert result.http_status_code == 0
-    assert result.error_message
-    assert "timeout" in result.error_message.lower()
-    assert "2s" in result.error_message
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpcore.ConnectError])
-async def test_dns_failure_with_timeout_in_hostname(error_type):
-    message = "DNS lookup failed for timeout.invalid"
-
-    def handler(request):
-        raise error_type(message)
-
-    result = await deliver(handler)
-    assert result.status == DeliveryStatus.failure
-    assert result.http_status_code == 0
-    assert result.error_message == message
+@pytest.mark.parametrize(
+    ("error", "task_count", "limit"),
+    [
+        (httpcore.ConnectTimeout(), 1, 2),
+        (httpcore.PoolTimeout(), 1, 2),
+        (httpcore.PoolTimeout(), 1, 7),
+        (httpx.ReadTimeout(""), 0, 2),
+    ],
+)
+async def test_timeout_without_message(error, task_count, limit):
+    result = await deliver(raising(error), task_count=task_count, timeout_seconds=limit)
+    assert_timeout(result, limit)
 
 
 @pytest.mark.asyncio
@@ -153,10 +137,7 @@ async def test_dns_failure_with_timeout_in_hostname(error_type):
     httpcore.ConnectError(" \t\n"),
 ])
 async def test_connect_error_without_detail(error):
-    def handler(request):
-        raise error
-
-    result = await deliver(handler, task_count=1)
+    result = await deliver(raising(error), task_count=1)
     assert result.status == DeliveryStatus.failure
     assert result.http_status_code == 0
     assert result.error_message
@@ -173,9 +154,7 @@ async def test_connect_error_without_detail(error):
     ],
 )
 async def test_webhook_read_failure(error_type, message):
-    def handler(request):
-        raise error_type(message)
-
+    handler = raising(error_type(message))
     for count in (0, 1):
         result = await deliver(handler, task_count=count)
         assert result.status == DeliveryStatus.failure
@@ -199,9 +178,7 @@ async def test_late_no_content_times_out_without_retry(queued_delay):
     if queued_delay:
         asyncio.get_running_loop().call_soon(time.sleep, 1.1)
     result = await deliver(handler, task_count=1, timeout_seconds=1)
-    assert result.status == DeliveryStatus.timeout
-    assert result.http_status_code == 0
-    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+    assert_timeout(result, 1)
     assert attempts == (0 if queued_delay else 1)
 
 
@@ -219,9 +196,7 @@ async def test_read_error_during_deadline_cancellation_is_timeout():
         return httpx.Response(204)
 
     result = await deliver(handler, task_count=1, timeout_seconds=1)
-    assert result.status == DeliveryStatus.timeout
-    assert result.http_status_code == 0
-    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+    assert_timeout(result, 1)
     assert attempts == 1
 
 
@@ -235,9 +210,7 @@ async def test_no_content_after_suppressed_cancellation_is_timeout():
         return httpx.Response(204)
 
     result = await deliver(handler, task_count=1, timeout_seconds=1)
-    assert result.status == DeliveryStatus.timeout
-    assert result.http_status_code == 0
-    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+    assert_timeout(result, 1)
 
 
 @pytest.mark.asyncio
@@ -267,9 +240,7 @@ async def test_post_finishes_before_overdue_timer_runs(read_error):
         return httpx.Response(204)
 
     result = await deliver(handler, task_count=1, timeout_seconds=1)
-    assert result.status == DeliveryStatus.timeout
-    assert result.http_status_code == 0
-    assert result.error_message == "Request timeout: Exceeded the 1s limit"
+    assert_timeout(result, 1)
 
 
 @pytest.mark.asyncio
@@ -294,9 +265,7 @@ async def test_deadline_does_not_wait_for_transport_cleanup():
             await cancelled.wait()
             result = await asyncio.shield(delivery)
         assert not finished.is_set()
-        assert result.status == DeliveryStatus.timeout
-        assert result.http_status_code == 0
-        assert result.error_message == "Request timeout: Exceeded the 1s limit"
+        assert_timeout(result, 1)
     finally:
         release.set()
         await delivery
@@ -322,9 +291,7 @@ def test_delivery_on_httpx_backends(backend):
         assert immediate.status == DeliveryStatus.success
         assert immediate.http_status_code == 204
         late = await deliver(handler, task_count=1, timeout_seconds=1)
-        assert late.status == DeliveryStatus.timeout
-        assert late.http_status_code == 0
-        assert late.error_message == "Request timeout: Exceeded the 1s limit"
+        assert_timeout(late, 1)
         assert attempts == 2
 
     anyio.run(check, backend=backend)
