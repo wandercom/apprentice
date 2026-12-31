@@ -99,6 +99,7 @@ class ConfidenceSnapshot(BaseModel):
     """Frozen Pydantic model capturing the confidence state for a task at a point in time."""
     model_config = ConfigDict(frozen=True, strict=True)
     _timestamp_adapter: ClassVar[TypeAdapter[datetime]] = TypeAdapter(datetime)
+    _decoded_json: ClassVar[object] = object()  # Only validate_model opts in to parsing decoded JSON.
     task_id: TaskId
     score: ConfidenceScore
     phase: Phase
@@ -130,12 +131,11 @@ class ConfidenceSnapshot(BaseModel):
 
     @field_validator("last_updated", mode="before")
     def parse_json_timestamp(cls, value: Any, info: ValidationInfo) -> Any:
-        if not isinstance(value, str) or (info.mode != "json" and info.context != "decoded_json"):
+        if not isinstance(value, str) or (info.mode != "json" and info.context is not cls._decoded_json):
             return value
-        # Only the exact overflow fallback needs offset seconds. Keep all other strict JSON rules.
         if "+23:59:" in value or "-23:59:" in value:
             parsed = datetime.fromisoformat(value)
-            if cls.serialize_last_updated(parsed) == value:
+            if cls.serialize_last_updated(parsed) == value:  # Only accept the exact overflow fallback.
                 return parsed
         return cls._timestamp_adapter.validate_json(json.dumps(value), strict=True) if info.mode == "json" else value
 
@@ -286,7 +286,7 @@ def deserialize_model(json_data: str, model_type: str) -> Any:
 def validate_model(data: dict, model_type: str) -> list:
     model = _get_model_class(model_type)
     try:
-        model.model_validate(data, strict=False, context="decoded_json" if model is ConfidenceSnapshot else None)
+        model.model_validate(data, strict=False, context=model._decoded_json if model is ConfidenceSnapshot else None)
         return []
     except Exception as e:
         if not hasattr(e, "errors"):

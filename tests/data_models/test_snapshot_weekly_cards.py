@@ -134,3 +134,11 @@ def test_boundary_timestamp_string_rejected_by_constructor(boundary_snapshot):
     with pytest.raises(ValidationError) as exc:
         ConfidenceSnapshot(**fields)
     assert [error["loc"] for error in exc.value.errors()] == [("last_updated",)]
+
+
+def test_caller_context_cannot_relax_strict_timestamp_validation(boundary_snapshot):
+    fields = boundary_snapshot.model_dump()
+    fields["last_updated"] = json.loads(serialize_model(boundary_snapshot))["last_updated"]
+    with pytest.raises(ValidationError) as exc:
+        ConfidenceSnapshot.model_validate(fields, strict=True, context="decoded_json")
+    assert [error["loc"] for error in exc.value.errors()] == [("last_updated",)]
