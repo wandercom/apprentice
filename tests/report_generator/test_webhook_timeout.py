@@ -138,18 +138,24 @@ async def test_connect_error_without_detail(error):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("message", ["", " \t\n", "  connection reset by peer  "])
-async def test_webhook_read_failure(message):
+@pytest.mark.parametrize("error_type", [httpx.ReadError, httpx.RemoteProtocolError])
+@pytest.mark.parametrize(
+    "message",
+    [
+        "", "   ", " \t\n", "\u200b", "\ufe0f", "\u2800", "\u3164",
+        "\u115f \u1160\u200b\uffa0", "  connection reset by peer  ",
+    ],
+)
+async def test_webhook_read_failure(error_type, message):
     def handler(request):
-        raise httpx.ReadError(message)
+        raise error_type(message)
 
-    result = await deliver(handler, task_count=1)
-    assert result.status == DeliveryStatus.failure
-    assert result.http_status_code == 0
-    if message.strip():
-        assert result.error_message == message
-    else:
-        assert "read" in result.error_message.lower()
+    for count in (0, 1):
+        result = await deliver(handler, task_count=count)
+        assert result.status == DeliveryStatus.failure
+        assert result.http_status_code == 0
+        expected = message if message == "  connection reset by peer  " else error_type.__name__
+        assert result.error_message == expected
 
 
 @pytest.mark.asyncio

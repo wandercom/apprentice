@@ -4,6 +4,7 @@ Core classes for report generation, formatting, and webhook delivery.
 import asyncio
 import json
 import time
+import unicodedata
 import uuid
 from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
@@ -277,7 +278,6 @@ class WebhookDelivery:
                 json_data = report.model_dump()
             except Exception as exc:
                 return result(DeliveryStatus.failure, message=f"Serialization failure: {exc}")
-
             deadline = anyio.current_time() + timeout_seconds
             try:
                 response = await self._post(webhook_url, json_data, timeout_seconds, deadline)
@@ -290,8 +290,10 @@ class WebhookDelivery:
                     detail = str(exc).strip() or f"Exceeded the {timeout_seconds}s limit"
                     return result(DeliveryStatus.timeout, message=f"Request timeout: {detail}")
                 detail = str(exc)
-                if isinstance(exc, (httpx.ConnectError, httpcore.ConnectError)) and not detail.strip():
-                    detail = "Webhook connection failed"
-                return result(DeliveryStatus.failure, message=detail if detail.strip() else type(exc).__name__)
+                text = (c for c in detail if c not in "\u115f\u1160\u2800\u3164\uffa0")
+                if not any(unicodedata.category(c)[0] in "LNPS" for c in text):
+                    connection = isinstance(exc, (httpx.ConnectError, httpcore.ConnectError))
+                    detail = "Webhook connection failed" if connection else type(exc).__name__
+                return result(DeliveryStatus.failure, message=detail)
         except Exception as exc:
             return result(DeliveryStatus.failure, message=f"Unexpected error: {exc}")
