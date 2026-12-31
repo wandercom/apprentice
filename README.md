@@ -201,42 +201,80 @@ When running `apprentice serve`, the following endpoints are available:
 
 ## Configuration
 
-See [`examples/apprentice.yaml`](examples/apprentice.yaml) for a complete example.
+Save this as `apprentice.yaml` and set `ANTHROPIC_API_KEY` in your environment.
+Each task has its own `min_training_examples` and confidence thresholds. The
+daily and monthly spending limits cover both tasks. Adjust the per-token costs
+to match your provider's rates.
 
 ```yaml
+provider:
+  api_base_url: https://api.anthropic.com
+  api_key: "env:ANTHROPIC_API_KEY"
+  model: "claude-sonnet-4-5-20250929"
+
+local_model:
+  endpoint: "http://localhost:11434"
+  model_name: "llama3.1:8b"
+
 tasks:
-  - name: classify_ticket
-    prompt_template: "Classify: {text}"
-    evaluator: structured_match
-    match_fields: [category, priority]
-    confidence_thresholds:
-      phase2: 50        # examples before Phase 2 begins
-      phase3: 0.85      # sustained correlation to enter Phase 3
+  - task_name: classify_ticket
+    prompt_template: |
+      Classify this ticket. Return JSON with string fields "category" and "priority".
+      Ticket: {text}
+    input_schema:
+      - {name: text, type: string}
+    output_schema:
+      - {name: category, type: string}
+      - {name: priority, type: string}
+    evaluators:
+      - type: exact_match
+        match_fields:
+          - name: category
+          - name: priority
+    min_training_examples: 50
+    thresholds:
+      local_ready: 0.70
+      local_only: 0.85
 
-  - name: extract_entities
-    prompt_template: "Extract entities from: {text}"
-    evaluator: semantic_similarity
-    confidence_thresholds:
-      phase2: 100
-      phase3: 0.90
-
-remote:
-  provider: anthropic
-  model: claude-sonnet-4-5-20250929
-  api_key: env:ANTHROPIC_API_KEY
-
-local:
-  backend: ollama
-  base_model: llama3.1:8b
+  - task_name: extract_entities
+    prompt_template: |
+      Extract named entities. Return JSON with a comma-separated string in "entities".
+      Text: {text}
+    input_schema:
+      - {name: text, type: string}
+    output_schema:
+      - {name: entities, type: string}
+    evaluators:
+      - type: semantic_similarity
+        semantic_model: all-MiniLM-L6-v2
+        match_fields:
+          - name: entities
+    min_training_examples: 100
+    thresholds:
+      local_ready: 0.75
+      local_only: 0.90
 
 budget:
-  monthly_limit_usd: 150.00
-  alert_threshold_pct: 80
+  max_daily_cost_usd: 10.00
+  max_monthly_cost_usd: 150.00
+  cost_per_input_token: 0.000003
+  cost_per_output_token: 0.000015
 
-server:
-  host: 0.0.0.0
-  port: 8787
+finetuning:
+  backend: local_lora
+  model_base: "llama3.1:8b"
+
+audit:
+  log_path: .apprentice/audit.log
+
+training_data:
+  storage_dir: .apprentice/training_data/
 ```
+
+To start the HTTP server on a local port, run
+`apprentice --config apprentice.yaml serve --host 127.0.0.1 --port 8787`.
+
+See [`examples/apprentice.yaml`](examples/apprentice.yaml) for more options.
 
 ### External Skill Packages
 
