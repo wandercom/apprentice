@@ -81,11 +81,12 @@ hyphens), `+44 (0)20 7946 0142` and `+1 (202) 555-0142x17` with one token each.
 It keeps the surrounding text and punctuation, even in `请回电12025550142。`.
 For local callbacks, the client compares the digits in phone fields from
 either request with those in the ticket text and recommendation context.
-For example, whether `metadata.phone` is `5550142` or `"555-0142"`, the client
-masks `5550142`, `555-0142` and `555.0142` while keeping unrelated seven-digit
-references. It matches the main number separately from the extension, so
-`5550142x17` and `555-0142 ext. 17` each become a single token. These patterns
-cover common formats and can miss others.
+For example, the client treats `5550142`, `5550142.0`, `5.550142e6` and
+`"555-0142"` in `metadata.phone` as the same callback. It masks `5550142`,
+`555-0142` and `555.0142` in text and preserves unrelated seven-digit references.
+It matches the main number separately from the extension, so `5550142x17` and
+`555-0142 ext. 17` each become a single token. These patterns cover common
+formats and can miss others.
 
 The client replaces each email address separately, including addresses
 separated by `，`, `、` or `/`. In `导出失败，demo@example.invalid`, it keeps

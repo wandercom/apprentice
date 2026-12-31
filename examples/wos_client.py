@@ -147,8 +147,10 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
         leaf = normalized.rsplit(".", 1)[-1]
         if (normalized in fields or leaf in fields) and not re.fullmatch(email, key):
             sensitive_paths.add(path)
-            if leaf in {"phone", "phonenumber", "mobile", "telephone"} and isinstance(value, (str, int)):
-                callbacks.add(str(value).strip())
+            if leaf in {"phone", "phonenumber", "mobile", "telephone"}:
+                callback = int(value) if isinstance(value, float) and value.is_integer() else value
+                if isinstance(callback, (str, int)):
+                    callbacks.add(str(callback).strip())
             if value is not None and not isinstance(value, str):
                 return json.dumps(value, sort_keys=True)
         if isinstance(value, dict):
