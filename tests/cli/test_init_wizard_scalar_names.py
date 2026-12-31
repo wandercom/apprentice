@@ -46,6 +46,8 @@ def test_default_names(monkeypatch, tmp_path):
 
 
 def test_scalar_names_load_as_strings(monkeypatch, tmp_path):
+    # Both the wizard and the explicit load replace the loader's tracking list.
+    monkeypatch.setattr(config_loader, "_UNRESOLVED_VARS", [])
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TEST_PROVIDER_KEY", "dummy")
     answers = iter(["null", "", "Read {yes}", "", "yes", "true, false", "", "", "", "TEST_PROVIDER_KEY"])
