@@ -1,14 +1,12 @@
-"""Apprentice Trainer — runs inside the K8s training Job container.
+"""Fine-tune with Unsloth QLoRA, merge adapters and upload GGUF and metrics to GCS.
 
-Performs QLoRA fine-tuning via Unsloth, merges LoRA adapters, converts to
-GGUF, and uploads the artifact + metrics to GCS.
-
-The KubernetesLoRABackend supplies configuration via environment variables.
-  - Structured error exit codes (1=general, 2=GCS, 3=training, 4=conversion)
+KubernetesLoRABackend configures this job via environment variables.
+Exit codes are 1 (general), 2 (GCS), 3 (training, including invalid results) and 4 (conversion).
 """
 
 import errno
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -209,10 +207,12 @@ def main(*, exit_on_error: bool = False) -> None:
             args=training_args, dataset_text_field="text", max_seq_length=max_seq_length, packing=False,
         )
         trainer = run_operation(EXIT_TRAINING_ERROR, create_trainer)
-        train_result = run_operation(EXIT_TRAINING_ERROR, trainer.train)
-        train_loss = train_result.training_loss
-        train_steps = train_result.global_step
-        print(f"[trainer] Training complete. Loss: {train_loss:.4f}, Steps: {train_steps}")
+        result = run_operation(EXIT_TRAINING_ERROR, trainer.train)
+        if not math.isfinite(result.training_loss):
+            _fatal(ValueError(f"training_loss must be finite, got {result.training_loss}"), EXIT_TRAINING_ERROR)
+        if result.global_step <= 0:
+            _fatal(ValueError(f"global_step must be positive, got {result.global_step}"), EXIT_TRAINING_ERROR)
+        print(f"[trainer] Training complete. Loss: {result.training_loss:.4f}, Steps: {result.global_step}")
 
         print("[trainer] Merging LoRA adapters...")
         merged_dir.mkdir(parents=True, exist_ok=True)
@@ -253,8 +253,8 @@ def main(*, exit_on_error: bool = False) -> None:
 
         train_duration = time.monotonic() - train_start
         metrics = {
-            "final_loss": train_loss,
-            "num_steps": train_steps,
+            "final_loss": result.training_loss,
+            "num_steps": result.global_step,
             "num_epochs_completed": float(num_epochs),
             "training_duration_seconds": train_duration,
             "additional_metrics": {
