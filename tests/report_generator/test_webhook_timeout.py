@@ -70,6 +70,8 @@ async def test_large_report_write_timeout_without_message():
         (httpcore.ReadTimeout("read timed out"), "Request timeout: read timed out"),
         (httpcore.ConnectTimeout("dial stalled"), "Request timeout: dial stalled"),
         (httpcore.ConnectTimeout(""), "Request timeout: Exceeded the 2s limit"),
+        (httpcore.ConnectTimeout(), "Request timeout: Exceeded the 2s limit"),
+        (httpcore.PoolTimeout("pool busy"), "Request timeout: pool busy"),
         (httpcore.PoolTimeout(""), "Request timeout: Exceeded the 2s limit"),
         (httpcore.PoolTimeout(), "Request timeout: Exceeded the 2s limit"),
     ],
