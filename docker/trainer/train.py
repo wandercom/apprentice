@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import closing, contextmanager, nullcontext, suppress
 from functools import partial
+from io import FileIO
 from pathlib import Path
 
 _PACT_KEY = "PACT:docker_trainer_train"
@@ -95,23 +96,33 @@ def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
         _warn_cleanup(work_dir, e)
 
 
+class _PendingDiagnostic(SystemExit):
+    """The log pipe was full. Retry the diagnostic once after cleanup."""
+
+
 def _fatal(error: Exception, code: int) -> None:
     with suppress(Exception), _nonblocking(sys.stderr):
-        print(f"[trainer] FATAL: {type(error).__name__}: {error}", file=sys.stderr)
+        message = f"[trainer] FATAL: {type(error).__name__}: {error}\n"
+        raw = getattr(sys.stderr, "buffer", None)
+        if isinstance(raw, FileIO):
+            # Under -u, the text wrapper silently discards a would-block result.
+            if raw.write(message.encode(sys.stderr.encoding, sys.stderr.errors)) is None:
+                raise _PendingDiagnostic(code) from error
+        else:
+            sys.stderr.write(message)
     sys.exit(code)
 
 
 def main(*, exit_on_error: bool = False) -> None:
-    def run_operation(code, fn):
+    def run_operation(code, fn, *args, **kwargs):
         try:
-            return fn()
+            return fn(*args, **kwargs)
         except Exception as error:
             if exit_on_error:
                 _fatal(error, code)
             raise
 
-    def retry_storage(fn, **kwargs):
-        return run_operation(EXIT_GCS_ERROR, lambda: _retry(fn, **kwargs))
+    retry_storage = partial(run_operation, EXIT_GCS_ERROR, _retry)
 
     for var in ("GCS_BUCKET", "GCS_PREFIX", "RUN_ID"):
         if not os.environ.get(var, "").strip():
@@ -132,10 +143,8 @@ def main(*, exit_on_error: bool = False) -> None:
     _cleanup_work_dir(work_dir, required=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    data_path = work_dir / "data.jsonl"
-    merged_dir = work_dir / "merged"
-    gguf_path = work_dir / "model.gguf"
-    metrics_path = work_dir / "metrics.json"
+    data_path, merged_dir = work_dir / "data.jsonl", work_dir / "merged"
+    gguf_path, metrics_path = work_dir / "model.gguf", work_dir / "metrics.json"
 
     print(f"[trainer] Starting run {run_id}")
     print(f"[trainer] Base model: {base_model}")
@@ -144,14 +153,12 @@ def main(*, exit_on_error: bool = False) -> None:
 
     convert_script = Path("/opt/llama.cpp/convert_hf_to_gguf.py")
     llama_quantize = os.environ.get("LLAMA_CPP_PATH", "/usr/local/bin/llama-quantize")
-
     for name, path in (("Convert script", convert_script), ("llama-quantize", Path(llama_quantize))):
         if not path.exists():
             print(f"[trainer] FATAL: {name} not found at {path}", file=sys.stderr)
             sys.exit(EXIT_CONVERSION_ERROR)
 
     train_start = time.monotonic()
-
     try:
         print("[trainer] Downloading training data from GCS...")
         from google.cloud import storage
@@ -224,23 +231,17 @@ def main(*, exit_on_error: bool = False) -> None:
         print(f"[trainer] Converting to GGUF ({quantization_type})...")
         f16_gguf = work_dir / "model-f16.gguf"
         try:
-            convert_result = subprocess.run(
-                ["python", str(convert_script), str(merged_dir),
-                 "--outfile", str(f16_gguf), "--outtype", "f16"],
-                check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            )
-            if convert_result.returncode != 0:
-                print(f"[trainer] FATAL: HF-to-GGUF conversion failed:\n{convert_result.stderr}", file=sys.stderr)
-                sys.exit(EXIT_CONVERSION_ERROR)
-
-            quant_result = subprocess.run(
-                [llama_quantize, str(f16_gguf), str(gguf_path), quantization_type],
-                check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            )
-            if quant_result.returncode != 0:
-                print(f"[trainer] FATAL: Quantization failed:\n{quant_result.stderr}", file=sys.stderr)
-                sys.exit(EXIT_CONVERSION_ERROR)
-
+            for stage, command in (
+                ("HF-to-GGUF conversion", ["python", str(convert_script), str(merged_dir),
+                                           "--outfile", str(f16_gguf), "--outtype", "f16"]),
+                ("Quantization", [llama_quantize, str(f16_gguf), str(gguf_path), quantization_type]),
+            ):
+                tool = subprocess.run(
+                    command, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                if tool.returncode != 0:
+                    print(f"[trainer] FATAL: {stage} failed:\n{tool.stderr}", file=sys.stderr)
+                    sys.exit(EXIT_CONVERSION_ERROR)
             gguf_size = gguf_path.stat().st_size
         except OSError as error:
             _fatal(error, EXIT_CONVERSION_ERROR)
@@ -260,12 +261,9 @@ def main(*, exit_on_error: bool = False) -> None:
             "num_epochs_completed": float(num_epochs),
             "training_duration_seconds": time.monotonic() - train_start,
             "additional_metrics": {
-                "gguf_size_bytes": gguf_size,
-                "quantization_type": quantization_type,
-                "lora_rank": lora_rank,
-                "learning_rate": learning_rate,
-                "num_examples": len(examples),
-                "base_model": base_model,
+                "gguf_size_bytes": gguf_size, "quantization_type": quantization_type,
+                "lora_rank": lora_rank, "learning_rate": learning_rate,
+                "num_examples": len(examples), "base_model": base_model,
             },
         }
         with open(metrics_path, "w") as f:
@@ -288,6 +286,8 @@ def main(*, exit_on_error: bool = False) -> None:
 if __name__ == "__main__":
     try:
         main(exit_on_error=True)
+    except _PendingDiagnostic as pending:
+        _fatal(pending.__cause__, pending.code)
     except Exception as e:
         _fatal(e, 1)
     finally:  # A failed flush at interpreter shutdown would replace the job's exit code with 120.

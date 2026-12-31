@@ -100,8 +100,8 @@ class TrainingResultTests(unittest.TestCase):
                     cwd=self.job.script.parents[2], capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(result.returncode, 3, result.stderr)
-                if mode == "healthy" or mode.endswith("-stdout"):
-                    self.assertIn("[trainer] FATAL:", result.stderr)
+                if mode in ("healthy", "full", "blocking-full-recover") or mode.endswith("-stdout"):
+                    self.assertEqual(result.stderr.count("[trainer] FATAL:"), 1, result.stderr)
                     self.assertIn(metric, result.stderr)
                     self.assertNotIn("Exception ignored", result.stderr)
 
@@ -111,14 +111,29 @@ class TrainingResultTests(unittest.TestCase):
     def test_full_stderr_pipe(self):
         self.check_pipe("full")
 
+    def test_full_unbuffered_stderr_pipe(self):
+        self.check_pipe("full", "-u")
+
     def test_full_blocking_stderr_pipe(self):
         self.check_pipe("blocking-full")
+
+    def test_full_blocking_unbuffered_stderr_pipe(self):
+        self.check_pipe("blocking-full", "-u")
+
+    def test_blocking_stderr_recovers_during_cleanup(self):
+        self.check_pipe("blocking-full-recover")
+
+    def test_unbuffered_stderr_recovers_during_cleanup(self):
+        self.check_pipe("blocking-full-recover", "-u")
 
     def test_full_blocking_stderr_during_cleanup_failure(self):
         self.check_pipe("blocking-full-cleanup-failure")
 
     def test_disconnected_stderr_pipe(self):
         self.check_pipe("disconnected")
+
+    def test_disconnected_unbuffered_stderr_pipe(self):
+        self.check_pipe("disconnected", "-u")
 
     def test_disconnected_stderr_during_cleanup_failure(self):
         self.check_pipe("disconnected-cleanup-failure")
@@ -161,10 +176,13 @@ def _run_with_pipe():
     case.setUp()
     blocking_full = mode.startswith("blocking-full")
     pipe_fd = 1 if mode.endswith("-stdout") else 2
+    recovers = mode in ("full", "blocking-full-recover")
+    if recovers:
+        saved_stderr = os.dup(2)
     if mode != "healthy":
         reader, writer = os.pipe()
         if mode == "full" or blocking_full:
-            # Fill safely before attaching the pipe. Only "full" drains at cleanup.
+            # Fill safely before attaching the pipe and setting its requested mode.
             os.set_blocking(writer, False)
             for chunk in (b"x" * 4096, b"x"):
                 with case.assertRaises(BlockingIOError):
@@ -194,7 +212,7 @@ def _run_with_pipe():
             sys.stdout = sys.__stdout__
             if mode == "disconnected-stdout":
                 os.close(reader)
-        elif mode == "full":
+        elif recovers:
             # The log reader catches up only when the final cleanup starts.
             os.read(reader, 4096)
         elif mode in ("disconnected-cleanup-failure", "blocking-full-cleanup-failure"):
@@ -203,4 +221,10 @@ def _run_with_pipe():
     code, _ = case.run_invalid(float(loss), int(steps), stderr=sys.stderr, remove_effect=cleanup)
     final_cleanup.assert_called_once_with("/tmp/training")
     case.assertEqual((os.get_blocking(1), os.get_blocking(2)), original_modes)
+    if recovers:
+        # Read the actual diagnostic without replacing stderr before interpreter shutdown.
+        os.set_blocking(reader, False)
+        with io.FileIO(reader, closefd=False) as pipe:
+            os.write(saved_stderr, (pipe.readall() or b"").lstrip(b"x"))
+        os.close(saved_stderr)
     sys.exit(code)
