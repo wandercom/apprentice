@@ -1,51 +1,103 @@
 """Run the integration guide's request bodies through the WOS client offline."""
 
 import asyncio
+import io
 import json
 import re
 import runpy
+import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock, Mock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-from examples.wos_client import main
+from examples.wos_client import _LocalConnection, create_client, main
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples"
 
 
-async def test_packaged_demo(tmp_path):
-    import httpx
-    import yaml
-
-    from apprentice.cli.serve import ApprenticeServer
-    from apprentice.skill_package import load_skill_package, read_path
-
+def documented_config(directory):
     guide = (ROOT / "docs/wos-integration.md").read_text(encoding="utf-8")
     section = guide.partition("## Run the packaged ticket example\n")[2].partition("\n## ")[0]
     sample = re.search(r"```json\n(.*?)\n```", section, re.DOTALL)
     assert sample, "Missing JSON configuration in the WOS integration guide"
-    config_path = tmp_path / "wos-demo.json"
-    config_path.write_text(sample.group(1), encoding="utf-8")
-    demo = json.loads(sample.group(1))
+    path = directory / "wos-demo.json"
+    assert f"python examples/wos_client.py --config {path.name}" in section
+    path.write_text(sample.group(1), encoding="utf-8")
+    return path, json.loads(sample.group(1))
 
-    config = yaml.safe_load((EXAMPLES / "apprentice.yaml").read_text(encoding="utf-8"))
-    package = load_skill_package(EXAMPLES / config["skill_package"]["path"])
-    tasks = {task["task_name"] for task in config["tasks"]}
-    store = Mock()
-    server = ApprenticeServer(Mock(_training_data_store=store))
+
+async def handle_request(server, request):
+    """Give the real server exactly what the local client writes to the socket."""
+    import httpx
+
+    connection = _LocalConnection(request.url.host, request.url.port)
+    connection.sock = Mock()
+    connection.send_request(request)
+    connection.sock.sendall.assert_called_once()
+    reader = asyncio.StreamReader()
+    reader.feed_data(connection.sock.sendall.call_args.args[0])
+    reader.feed_eof()
+    writer = MagicMock(spec=asyncio.StreamWriter)
+    writer.get_extra_info.return_value = None
+    await server._handle_connection(reader, writer)
+    writer.write.assert_called_once()
+    head, content = writer.write.call_args.args[0].split(b"\r\n\r\n", 1)
+    return httpx.Response(int(head.split()[1]), content=content)
+
+
+async def test_packaged_demo(tmp_path):
+    import httpx
+
+    from apprentice.cli.serve import ApprenticeServer
+    from apprentice.config_loader import load_config
+    from apprentice.package_runtime import PackageRuntimeState
+    from apprentice.skill_package import load_skill_package, read_path
+    from apprentice.training_data_store import TrainingDataStore, TrainingDataStoreConfig
+
+    config_path, demo = documented_config(tmp_path)
+    config = load_config(EXAMPLES / "apprentice.yaml", env={})
+    package = load_skill_package(EXAMPLES / config.skill_package.path)
+    tasks = {task.task_name for task in config.tasks}
+    skill = demo["recommendation"]["skill"]
+    store = TrainingDataStore()
+    store.initialize(TrainingDataStoreConfig(base_dir=str(tmp_path), holdout_percentage=0))
+    state = PackageRuntimeState()
+    comparisons = Mock(spec=["record_comparison"])
     recommendation_id = "offline-recommendation-7"
     calls = []
+
+    offline_model = AsyncMock(return_value=SimpleNamespace(output={"category": "technical", "priority": 3}))
+    server = ApprenticeServer(SimpleNamespace(
+        run=offline_model,
+        _skill_package=package,
+        _training_data_store=store,
+        _package_runtime_state=state,
+        _confidence_engine=comparisons,
+    ))
 
     async def respond(request):
         path = request.url.path
         body = json.loads(request.content) if request.content else None
         calls.append((request.method, path, body))
+        if path == "/v1/recommendations":
+            assert body["skill"] in tasks
+            text = body["context"]["text"]
+            assert isinstance(text, str) and text.strip()
+            attempts = config.provider.max_retries + 1
+            assert request.extensions["timeout"]["read"] > config.provider.timeout_seconds * attempts
+
+        response = await handle_request(server, request)
+        assert response.status_code == 200, response.text
+        result = response.json()
+
         if path == "/v1/events":
             mapping = package.mapping_for_event(body["event_type"])
             assert mapping is not None
-            assert mapping.skill == demo["recommendation"]["skill"]
+            assert mapping.skill == skill
             assert mapping.output_path
             ticket = read_path(body, mapping.input_path)
             label = read_path(body, mapping.output_path)
@@ -53,48 +105,57 @@ async def test_packaged_demo(tmp_path):
             assert isinstance(ticket["text"], str) and ticket["text"].strip()
             assert label["category"] and label["priority"]
 
-            result = await server._handle_packaged_event(body, package)
             assert result["mapped"] is True
-            store.add_example.assert_called_once()
-            example = store.add_example.call_args.args[0]
+            (example,) = store.iter_training_examples(skill)
             assert example.task_type == mapping.skill
             assert json.loads(example.input) == ticket
             assert json.loads(example.output) == label
-            return httpx.Response(200, json=result)
-        if path == "/v1/recommendations":
-            assert body["skill"] in tasks
-            text = body["context"]["text"]
-            assert isinstance(text, str) and text.strip()
-            assert body["request_id"] != recommendation_id
-            return httpx.Response(200, json={
-                "recommendation_id": recommendation_id,
-                "output": {"category": "technical", "priority": 3},
-            })
-        if path == "/v1/feedback":
-            return httpx.Response(200, json={"status": "recorded", "match_score": 1.0})
-        if path == "/v1/skills":
-            return httpx.Response(200, json={"skills": [{"name": name} for name in tasks]})
-        raise AssertionError(f"Unexpected request to {path}")
+        elif path == "/v1/recommendations":
+            assert body.get("request_id") != recommendation_id
+            assert result["recommendation_id"] == recommendation_id
+            assert result["skill_name"] == skill
+        elif path == "/v1/feedback":
+            assert result == {"status": "recorded", "match_score": 1.0}
+        elif path == "/v1/skills":
+            assert skill in {item["name"] for item in result["skills"]}
+        return response
 
     def client_factory():
         return httpx.AsyncClient(base_url="http://example.test", transport=httpx.MockTransport(respond))
 
-    assert await main(client_factory=client_factory, config_path=config_path) == 0
+    with patch("apprentice.wos_handler.uuid") as ids:
+        ids.uuid4.return_value = recommendation_id
+        assert await main(client_factory=client_factory, config_path=config_path) == 0
     assert calls == [
         ("POST", "/v1/events", demo["event"]),
         ("POST", "/v1/recommendations", demo["recommendation"]),
         ("POST", "/v1/feedback", {
             "request_id": recommendation_id,
-            "skill": demo["recommendation"]["skill"],
+            "skill": skill,
             "feedback_type": "accept",
         }),
         ("GET", "/v1/skills", None),
     ]
+    offline_model.assert_awaited_once_with(skill, demo["recommendation"]["context"])
+    (decision,) = state.all_statuses()
+    assert (decision.task_name, decision.decisions, decision.confidence) == (skill, 1, 1.0)
+    comparisons.record_comparison.assert_called_once_with(
+        task_id=skill, input_data=f"feedback:{recommendation_id}", local_output="{}", remote_output="score:1.0"
+    )
+
+
+def run_script(httpx, *args):
+    argv = [str(EXAMPLES / "wos_client.py"), *args]
+    with patch.dict(sys.modules, {"httpx": httpx}), patch.object(sys, "argv", argv):
+        # Execute a fresh __main__, even if another test has imported the module.
+        sys.modules.pop("examples.wos_client", None)
+        runpy.run_module("examples.wos_client", run_name="__main__")
 
 
 class TestClientConfig(unittest.TestCase):
     def run_cli(self, *args):
         httpx = MagicMock()
+        httpx.AsyncBaseTransport = object
         client = httpx.AsyncClient.return_value.__aenter__.return_value
         client.post.side_effect = [
             Mock(status_code=200, json=lambda: {}),
@@ -103,9 +164,17 @@ class TestClientConfig(unittest.TestCase):
         ]
         client.get.return_value = Mock(status_code=200, json=lambda: [])
 
-        script = str(EXAMPLES / "wos_client.py")
-        with patch.dict("sys.modules", {"httpx": httpx}), patch("sys.argv", [script, *args]):
-            runpy.run_path(script, run_name="__main__")
+        run_script(httpx, *args)
+        transport = httpx.AsyncClient.call_args.kwargs.get("transport")
+        if args:
+            self.assertIsNotNone(transport)
+        else:
+            self.assertIsNone(transport)
+        self.assertEqual(
+            [call.args[0] for call in client.post.await_args_list],
+            ["/v1/events", "/v1/recommendations", "/v1/feedback"],
+        )
+        self.assertEqual(client.post.await_args_list[1].kwargs["timeout"][1], 180.0)
         client.get.assert_awaited_once_with("/v1/skills")
         return [call.kwargs["json"] for call in client.post.await_args_list]
 
@@ -116,9 +185,17 @@ class TestClientConfig(unittest.TestCase):
         self.assertEqual(request["context"]["recent_messages"][-1]["text"], event["payload"]["text"])
         self.assertEqual(feedback["skill"], request["skill"])
 
+    def test_cli_uses_the_documented_config(self):
+        with TemporaryDirectory() as directory:
+            path, demo = documented_config(Path(directory))
+            event, request, feedback = self.run_cli("--config", str(path))
+        self.assertEqual(event, demo["event"])
+        self.assertEqual(request, demo["recommendation"])
+        self.assertEqual(feedback, {"skill": request["skill"], "request_id": "choice-5", "feedback_type": "accept"})
+
     def test_cli_forwards_other_request_bodies(self):
         event = {"event_type": "color.selected", "payload": {"color": "blue"}}
-        request = {"skill": "name_color", "context": {"rgb": [0, 0, 255]}}
+        request = {"skill": "name_color", "context": {"rgb": [0, 0, 255]}, "request_id": "input-3"}
         with TemporaryDirectory() as directory:
             path = Path(directory) / "requests.json"
             path.write_text(json.dumps({"event": event, "recommendation": request}), encoding="utf-8")
@@ -130,6 +207,45 @@ class TestClientConfig(unittest.TestCase):
             {"request_id": "choice-5", "skill": "name_color", "feedback_type": "accept"},
         ])
 
+    def test_unknown_arguments_send_no_requests(self):
+        for args in (["--confg", "requests.json"], ["--conf", "requests.json"], ["unexpected"]):
+            with self.subTest(args=args):
+                httpx = MagicMock()
+                errors = io.StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    run_script(httpx, *args)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(args[0], errors.getvalue())
+                httpx.AsyncClient.assert_not_called()
+
+    def test_local_transport_writes_headers_and_json_together(self):
+        httpx = SimpleNamespace(AsyncBaseTransport=object, AsyncClient=Mock(), Response=Mock())
+        request = SimpleNamespace(
+            method="POST",
+            url=SimpleNamespace(host="localhost", port=8710, raw_path=b"/v1/recommendations"),
+            headers={"Content-Type": "application/json"},
+            content='{"skill":"demo","context":{"text":"Café"}}'.encode("utf-8"),
+            extensions={"timeout": {"connect": 5.0, "read": 180.0}},
+        )
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+        )
+        with patch.dict("sys.modules", {"httpx": httpx}), patch("socket.create_connection", return_value=sock):
+            create_client(local_demo=True)
+            transport = httpx.AsyncClient.call_args.kwargs["transport"]
+            asyncio.run(transport.handle_async_request(request))
+
+        sock.sendall.assert_called_once()
+        headers, body = sock.sendall.call_args.args[0].split(b"\r\n\r\n", 1)
+        self.assertTrue(headers.startswith(b"POST /v1/recommendations HTTP/1.1\r\n"))
+        self.assertIn(f"Content-Length: {len(request.content)}".encode(), headers)
+        self.assertEqual(body, request.content)
+        sock.settimeout.assert_called_once_with(180.0)
+        self.assertEqual(httpx.Response.call_args.args, (503,))
+        self.assertEqual(httpx.Response.call_args.kwargs["content"], b"busy")
+        sock.close.assert_called_once()
+
     def test_invalid_config_sends_no_requests(self):
         factory = Mock()
         with TemporaryDirectory() as directory:
@@ -140,6 +256,10 @@ class TestClientConfig(unittest.TestCase):
                 "{}",
                 '{"event":{"event_type":"sample"},"recommendation":{"context":{}}}',
                 '{"event":{"event_type":"sample"},"recommendation":{"skill":"color","context":[]}}',
+                '{"event":{"event_type":"sample"},"recommendation":{"skill":"color","context":{"x":1e400}}}',
+                r'{"event":{"event_type":"sample"},"recommendation":{"skill":"color","context":{"x":"\ud800"}}}',
+                '{"event":{"event_type":"sample","payload":[NaN]},"recommendation":{"skill":"color","context":{}}}',
+                r'{"event":{"event_type":"sample","payload":"\udfff"},"recommendation":{"skill":"color","context":{}}}',
             ):
                 with self.subTest(contents=contents):
                     messages = []

@@ -60,8 +60,11 @@ Its [skill package](../examples/skill-package.yaml) maps `ticket.classified`
 to a labeled example using `payload.input` and `payload.output`. The recommendation
 asks about a second ticket using `context.text`.
 
-The client's JSON file contains two complete request bodies. Supply an `event`
-with an `event_type` and a `recommendation` with a `skill` and a `context` object.
+The client's UTF-8 JSON file contains two complete request bodies. Supply an
+`event` with an `event_type` and a `recommendation` with a `skill` and a `context`
+object. Omit `request_id` to let the server assign the recommendation ID.
+The client checks both bodies for finite numbers and valid Unicode before
+sending the event.
 
 ```json
 {
@@ -75,15 +78,15 @@ with an `event_type` and a `recommendation` with a `skill` and a `context` objec
   },
   "recommendation": {
     "skill": "classify_ticket",
-    "context": {"text": "The export button opens a blank page."},
-    "request_id": "demo-2"
+    "context": {"text": "The export button opens a blank page."}
   }
 }
 ```
 
 To try this sample offline, run the following test from the repository root
-with the development dependencies available. It reads the JSON above and uses
-an in-memory transport and a simulated model response. It needs no server or API key.
+with the development dependencies available. It sends the JSON above through
+the four HTTP handlers in memory, uses a simulated model, and checks the stored
+example and the single recorded acceptance. It needs no running server or API key.
 
 ```bash
 python -m pytest tests/examples/test_wos_packaged_demo.py
@@ -99,9 +102,17 @@ python examples/wos_client.py --config wos-demo.json
 ```
 
 Look for `'mapped': True` in the event response. HTTP 200 alone can also mean
-the package had no matching event. After a successful recommendation, the
-client sends one `accept` for the configured skill using the returned
-`recommendation_id` as the feedback `request_id`, then lists the skills.
+the package had no matching event. The client allows up to 180 seconds for
+the recommendation response to account for inference and provider retries.
+After a successful recommendation, it sends one `accept` for the configured
+skill using the returned `recommendation_id` as the feedback `request_id`.
+Look for `'status': 'recorded'` and `'match_score': 1.0`, followed by the
+skills list.
+
+Keep local requests small. The example server reads up to 64 KiB once per
+request, including headers. With `--config` the client sends each local HTTP
+request in one write. TCP can still split a request, in which case the server
+can return HTTP 400 for incomplete JSON.
 
 Without `--config`, the client sends the original `message_received` event and
 requests `guest_response`. The following mappings and requests describe that

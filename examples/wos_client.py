@@ -5,9 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from collections.abc import Callable
+from contextlib import closing
+from http.client import HTTPConnection
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     import httpx
@@ -39,10 +43,43 @@ def report_response(
     return success
 
 
-def create_client() -> httpx.AsyncClient:
+class _LocalConnection(HTTPConnection):
+    """Keep the demo's headers and body together for the server's single read."""
+
+    def send(self, data: bytes) -> None:
+        # HTTPConnection.request calls send separately for the headers and body.
+        self._pending.extend(data)
+
+    def send_request(self, request: httpx.Request) -> None:
+        self._pending = bytearray()
+        target = request.url.raw_path.decode("ascii")
+        super().request(request.method, target, request.content, dict(request.headers))
+        super().send(self._pending)
+
+
+def _send_local(request: httpx.Request) -> httpx.Response:
     import httpx
 
-    return httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS)
+    timeout = request.extensions["timeout"]
+    with closing(_LocalConnection(request.url.host, request.url.port, timeout=timeout["connect"])) as connection:
+        connection.send_request(request)
+        connection.sock.settimeout(timeout["read"])
+        with connection.getresponse() as response:
+            return httpx.Response(response.status, headers=response.getheaders(), content=response.read())
+
+
+def create_client(*, local_demo: bool = False) -> httpx.AsyncClient:
+    import httpx
+
+    transport = None
+    base = urlsplit(BASE_URL)
+    if local_demo and base.scheme == "http" and base.hostname in {"localhost", "127.0.0.1", "::1"}:
+        class LocalTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                return await asyncio.to_thread(_send_local, request)
+
+        transport = LocalTransport()
+    return httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS, transport=transport)
 
 
 def load_requests(config_path: Path | None) -> tuple[dict, dict]:
@@ -58,6 +95,9 @@ def load_requests(config_path: Path | None) -> tuple[dict, dict]:
         for body, field in ((event, "event_type"), (request, "skill")):
             if not isinstance(body.get(field), str) or not body[field].strip():
                 raise ValueError(f"expected a non-empty {field}")
+            # Check both bodies before posting the event. The JSON decoder accepts
+            # non-finite numbers and escaped lone surrogates that HTTPX can't send.
+            json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
         if not isinstance(request.get("context"), dict):
             raise ValueError("expected a recommendation.context object")
         return event, request
@@ -90,23 +130,26 @@ def load_requests(config_path: Path | None) -> tuple[dict, dict]:
 
 async def main(
     output: Callable[[str], None] = print,
-    client_factory: Callable[[], httpx.AsyncClient] = create_client,
+    client_factory: Callable[[], httpx.AsyncClient] | None = None,
     *,
     config_path: Path | None = None,
 ) -> int:
     try:
         event, request = load_requests(config_path)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         write_message(output, f"Invalid config: {exc}")
         return 1
 
-    async with client_factory() as client:
+    session = client_factory() if client_factory is not None else create_client(local_demo=config_path is not None)
+    async with session as client:
         # 1. Emit an event (fire-and-forget)
         event_resp = await client.post("/v1/events", json=event)
         event_ok = report_response("Event", event_resp, output)
 
         # 2. Get a recommendation
-        rec_resp = await client.post("/v1/recommendations", json=request)
+        # Allow four 30-second model attempts plus backoff. Keep the other
+        # HTTPX timeouts short (connect, read, write, pool).
+        rec_resp = await client.post("/v1/recommendations", json=request, timeout=(5.0, 180.0, 5.0, 5.0))
         if not 200 <= rec_resp.status_code < 300:
             write_message(output, f"Recommendation failed: {rec_resp.status_code}")
             return 1
@@ -128,10 +171,19 @@ async def main(
         return 0 if event_ok and feedback_ok and skills_ok else 1
 
 
-if __name__ == "__main__":
+def cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", type=Path, help="JSON file with event and recommendation request bodies")
-    # When invoked via runpy, the caller's arguments are still in sys.argv.
-    args, _ = parser.parse_known_args()
-    if exit_code := asyncio.run(main(config_path=args.config)):
+    args = parser.parse_args(argv)
+    return asyncio.run(main(config_path=args.config))
+
+
+if __name__ == "__main__":
+    # runpy.run_path replaces only argv[0]. Ignore an embedding program's
+    # inherited arguments. Embedders can call cli() with an explicit list.
+    argv = sys.argv[1:]
+    host_argv = getattr(sys, "orig_argv", sys.argv)
+    if __loader__ is None and argv and argv == host_argv[-len(argv):]:
+        argv = []
+    if exit_code := cli(argv):
         raise SystemExit(exit_code)
