@@ -45,7 +45,7 @@ def create_client() -> httpx.AsyncClient:
 async def main(
     output: Callable[[str], None] = print,
     client_factory: Callable[[], httpx.AsyncClient] = create_client,
-) -> int | None:
+) -> int:
     async with client_factory() as client:
         # 1. Emit an event (fire-and-forget)
         event_resp = await client.post("/v1/events", json={
@@ -75,7 +75,7 @@ async def main(
         })
         if not 200 <= rec_resp.status_code < 300:
             write_message(output, f"Recommendation failed: {rec_resp.status_code}")
-            return None
+            return 1
 
         recommendation = rec_resp.json()
         write_message(output, f"Recommendation: {rec_resp.status_code} {recommendation}")
