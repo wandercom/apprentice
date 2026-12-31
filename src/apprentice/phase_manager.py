@@ -246,9 +246,10 @@ class PhaseManager:
 
     def reset_task(self, task_id: str) -> bool:
         with self._lock:
-            if self._lookup_state(task_id) is None:
+            if not task_id:
+                raise ValueError("task_id must be a non-empty string.")
+            if self._task_states.pop(task_id, None) is None:
                 return False
-            del self._task_states[task_id]
         _log("info", f"Reset task state for task {task_id}")
         return True
 

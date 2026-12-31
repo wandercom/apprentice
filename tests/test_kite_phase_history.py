@@ -118,6 +118,26 @@ def test_task_id_hash_can_read_another_task():
     assert results == [None, None, None]
 
 
+def test_reentrant_reset_removes_task_once(thresholds):
+    manager = PhaseManager(FixedClock())
+    manager.evaluate(metrics(), thresholds)
+    nested_results = []
+
+    class Key(str):
+        calls = 0
+
+        def __hash__(self):
+            self.calls += 1
+            if self.calls == 2:
+                nested_results.append(manager.reset_task("A"))
+            return super().__hash__()
+
+    removed = manager.reset_task(Key("A"))
+    assert [removed, *nested_results].count(True) == 1
+    assert manager.get_task_state("A") is None
+    assert manager.reset_task("A") is False
+
+
 def test_concurrent_snapshot_matches_its_history(thresholds):
     manager = PhaseManager(FixedClock())
     manager.evaluate(metrics(count=0), thresholds)
