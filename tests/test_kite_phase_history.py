@@ -1,8 +1,11 @@
 """Public phase history must survive edits to returned snapshots."""
 
+from concurrent.futures import ThreadPoolExecutor
 from random import Random
+from threading import Barrier, Lock
 
 import pytest
+from pydantic import PrivateAttr
 
 from src.phase_manager import (
     Phase,
@@ -82,6 +85,44 @@ def test_recorded_event_and_metrics_are_independent(thresholds):
         assert manager.get_transition_history("A") == [coaching_event()]
     vars(inputs)["example_count"] = 100
     assert manager.get_transition_history("A") == [coaching_event()]
+
+
+def test_metrics_with_private_lock_record_one_transition(thresholds):
+    class LockedMetrics(PhaseMetrics):
+        _lock = PrivateAttr(default_factory=Lock)
+
+    manager = PhaseManager(FixedClock())
+    inputs = LockedMetrics(**metrics().model_dump())
+    assert manager.evaluate(inputs, thresholds).transition == coaching_event()
+    assert manager.evaluate(inputs, thresholds).transition is None
+    assert manager.get_task_state("A").transition_history == [coaching_event()]
+
+
+def test_concurrent_snapshot_matches_its_history(thresholds):
+    manager = PhaseManager(FixedClock())
+    manager.evaluate(metrics(count=0), thresholds)
+    start = Barrier(2, timeout=5)
+
+    def evaluate():
+        for _ in range(50):
+            start.wait()
+            manager.evaluate(metrics(), thresholds)
+            start.wait()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(evaluate)
+        for _ in range(50):
+            start.wait()
+            state = manager.get_task_state("A")
+            start.wait()
+            assert (state.current_phase, state.transition_history, state.windows_since_last_transition) in (
+                (Phase.REMOTE_ONLY, [], 1),
+                (Phase.COACHING, [coaching_event()], 0),
+            )
+            assert manager.get_transition_history("A") == [coaching_event()]
+            manager.reset_task("A")
+            manager.evaluate(metrics(count=0), thresholds)
+        writer.result()
 
 
 def replay(actions, thresholds):
