@@ -59,20 +59,10 @@ def _retry(fn, retries=3, base_delay=2.0, operation="operation", *, destination=
             time.sleep(delay)
 
 
-def _report_error(context: str, error: Exception) -> None:
-    with suppress(Exception):  # A failed buffered flush at shutdown would override the exit code with 120.
-        message = f"[trainer] {context}: {error}\n"
-        try:
-            fd = sys.stderr.fileno()
-        except (AttributeError, OSError):
-            sys.stderr.write(message)
-        else:
-            os.write(fd, message.encode("utf-8", "backslashreplace"))
-
-
 def _warn_cleanup(path: Path, error: Exception) -> None:
     if not isinstance(error, FileNotFoundError):
-        _report_error(f"Warning: cleanup of {path} failed", error)
+        with suppress(Exception):  # A broken stderr must not interrupt uploads.
+            print(f"[trainer] Warning: cleanup of {path} failed: {error}", file=sys.stderr)
 
 
 def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
@@ -88,7 +78,8 @@ def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
 
 
 def _fatal(error: Exception, code: int) -> None:
-    _report_error(f"FATAL: {type(error).__name__}", error)
+    with suppress(Exception):  # A logging failure must not mask the original error.
+        print(f"[trainer] FATAL: {type(error).__name__}: {error}", file=sys.stderr)
     sys.exit(code)
 
 
@@ -204,16 +195,18 @@ def main(*, exit_on_error: bool = False) -> None:
             fp16=True, logging_steps=10, save_strategy="no", optim="adamw_8bit",
         )
 
-        create_trainer = partial(
-            SFTTrainer, model=model, tokenizer=tokenizer, train_dataset=dataset,
-            args=training_args, dataset_text_field="text", max_seq_length=max_seq_length, packing=False,
-        )
-        trainer = run_operation(EXIT_TRAINING_ERROR, create_trainer)
-        result = run_operation(EXIT_TRAINING_ERROR, trainer.train)
-        if not math.isfinite(result.training_loss):
-            _fatal(ValueError(f"training_loss must be finite, got {result.training_loss}"), EXIT_TRAINING_ERROR)
-        if result.global_step <= 0:
-            _fatal(ValueError(f"global_step must be positive, got {result.global_step}"), EXIT_TRAINING_ERROR)
+        def train():
+            result = SFTTrainer(
+                model=model, tokenizer=tokenizer, train_dataset=dataset, args=training_args,
+                dataset_text_field="text", max_seq_length=max_seq_length, packing=False,
+            ).train()
+            if not math.isfinite(result.training_loss):
+                raise ValueError(f"training_loss must be finite, got {result.training_loss}")
+            if result.global_step <= 0:
+                raise ValueError(f"global_step must be positive, got {result.global_step}")
+            return result
+
+        result = run_operation(EXIT_TRAINING_ERROR, train)
         print(f"[trainer] Training complete. Loss: {result.training_loss:.4f}, Steps: {result.global_step}")
 
         print("[trainer] Merging LoRA adapters...")
@@ -297,3 +290,10 @@ if __name__ == "__main__":
         main(exit_on_error=True)
     except Exception as e:
         _fatal(e, 1)
+    finally:  # A failed flush at interpreter shutdown would replace the job's exit code with 120.
+        for stream in (sys.stdout, sys.stderr):
+            with suppress(Exception):
+                try:
+                    stream.flush()
+                except OSError:
+                    stream.close()

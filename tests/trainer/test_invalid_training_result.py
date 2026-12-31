@@ -22,22 +22,28 @@ class TrainingResultTests(unittest.TestCase):
         )
         self.job.open = mock_open(read_data=example)
 
-    def run_invalid(self, loss, steps, *, stderr=None, remove_effect=None):
+    def run_with_result(self, loss, steps, **kwargs):
         job = self.job
         job.train.return_value = SimpleNamespace(training_loss=loss, global_step=steps)
         # A missed guard would let both tools succeed and publish a nonempty model.
         job.run_tool.return_value = Mock(returncode=0)
         with patch.object(Path, "stat", return_value=Mock(st_size=1024)), patch.object(Path, "unlink"):
-            stdout, stderr, error, _, _, remove = job.run_trainer(
-                expect_exit=True, stderr=stderr, remove_effect=remove_effect
-            )
+            return job.run_trainer(**kwargs)
 
+    def assert_stopped(self, remove):
+        job = self.job
         job.train.assert_called_once_with()
         self.assertEqual(remove.call_args_list, [call("/tmp/training")] * 2)
         model = job.trl.SFTTrainer.call_args.kwargs["model"]
         model.save_pretrained_merged.assert_not_called()
         job.run_tool.assert_not_called()
         job.bucket.blob.return_value.upload_from_filename.assert_not_called()
+
+    def run_invalid(self, loss, steps, *, stderr=None, remove_effect=None):
+        stdout, stderr, error, _, _, remove = self.run_with_result(
+            loss, steps, expect_exit=True, stderr=stderr, remove_effect=remove_effect
+        )
+        self.assert_stopped(remove)
         self.assertNotIn("Training complete", stdout.getvalue())
         self.assertNotIn("[trainer] Done", stdout.getvalue())
         return error.exception.code, stderr
@@ -63,7 +69,19 @@ class TrainingResultTests(unittest.TestCase):
     def test_negative_steps(self):
         self.check_invalid(0.25, -1, "global_step")
 
-    def check_stderr_pipe(self, mode):
+    def check_direct_failure(self, loss, steps, metric):
+        remove = Mock()
+        with self.assertRaisesRegex(ValueError, metric):
+            self.run_with_result(loss, steps, direct=True, remove_effect=remove)
+        self.assert_stopped(remove)
+
+    def test_direct_main_raises_for_nonfinite_loss(self):
+        self.check_direct_failure(float("nan"), 7, "training_loss")
+
+    def test_direct_main_raises_for_zero_steps(self):
+        self.check_direct_failure(0.25, 0, "global_step")
+
+    def check_pipe(self, mode):
         # Only a real interpreter shutdown catches a failed final flush (exit 120).
         child = "from tests.trainer.test_invalid_training_result import _run_with_pipe\n_run_with_pipe()"
         for loss, steps, metric in (("0.25", "0", "global_step"), ("nan", "7", "training_loss")):
@@ -73,21 +91,25 @@ class TrainingResultTests(unittest.TestCase):
                     cwd=self.job.script.parents[2], capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(result.returncode, 3, result.stderr)
-                if mode == "healthy":
+                if mode in ("healthy", "disconnected-stdout"):
                     self.assertIn("[trainer] FATAL:", result.stderr)
                     self.assertIn(metric, result.stderr)
+                    self.assertNotIn("Exception ignored", result.stderr)
 
     def test_healthy_stderr_pipe(self):
-        self.check_stderr_pipe("healthy")
+        self.check_pipe("healthy")
 
     def test_full_stderr_pipe(self):
-        self.check_stderr_pipe("full")
+        self.check_pipe("full")
 
     def test_disconnected_stderr_pipe(self):
-        self.check_stderr_pipe("disconnected")
+        self.check_pipe("disconnected")
 
     def test_disconnected_stderr_during_cleanup_failure(self):
-        self.check_stderr_pipe("disconnected-cleanup-failure")
+        self.check_pipe("disconnected-cleanup-failure")
+
+    def test_disconnected_stdout_during_cleanup(self):
+        self.check_pipe("disconnected-stdout")
 
     def check_valid(self, loss, steps):
         job = self.job
@@ -108,6 +130,9 @@ class TrainingResultTests(unittest.TestCase):
     def test_zero_loss(self):
         self.check_valid(0.0, 1)
 
+    def test_loss_smaller_than_display_precision(self):
+        self.check_valid(2**-20, 2)
+
 
 def _run_with_pipe():
     mode, loss, steps = sys.argv[1:]
@@ -115,21 +140,25 @@ def _run_with_pipe():
     case.setUp()
     if mode != "healthy":
         reader, writer = os.pipe()
-        os.dup2(writer, 2)
+        os.dup2(writer, 1 if mode == "disconnected-stdout" else 2)
         os.close(writer)
         if mode == "full":
             os.set_blocking(2, False)
             with case.assertRaises(BlockingIOError):
                 while True:
                     os.write(2, b"x" * 4096)
-        else:
+        elif mode != "disconnected-stdout":
             os.close(reader)
 
     def cleanup(path):
         if not case.job.train.called:
             return
-        # The log reader catches up only when the final cleanup starts.
-        if mode == "full":
+        if mode == "disconnected-stdout":
+            # Send only the final cleanup message to the child's buffered stdout.
+            sys.stdout = sys.__stdout__
+            os.close(reader)
+        elif mode == "full":
+            # The log reader catches up only when the final cleanup starts.
             os.read(reader, 4096)
         elif mode == "disconnected-cleanup-failure":
             raise PermissionError("cleanup denied")
