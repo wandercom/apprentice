@@ -33,13 +33,18 @@ The confidence engine doesn't trust the local model by default. It earns trust t
 
 ## Quick Start
 
+Use Python 3.12+ and a [source checkout](https://github.com/wandercom/apprentice).
+From the repository root, install the version that matches the example YAML files.
+
 ```bash
-pip install apprentice-ai
+python -m pip install -e .
+cd examples
 ```
 
-Copy [`apprentice.yaml`](examples/apprentice.yaml) and [`skill-package.yaml`](examples/skill-package.yaml)
-to your working directory. Configure your provider in `apprentice.yaml`, then run
-this code inside an async function.
+[`apprentice.yaml`](examples/apprentice.yaml) loads [`skill-package.yaml`](examples/skill-package.yaml)
+from the same directory. Set the environment variable referenced by `provider.api_key`
+to your provider key, omitting the `env:` prefix from the variable name.
+Run this code inside an async function with `examples/` as your working directory.
 
 ```python
 from apprentice import Apprentice
