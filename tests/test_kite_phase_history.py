@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from random import Random
-from threading import Barrier, Lock
+from threading import Barrier, Lock, Thread
 
 import pytest
 from pydantic import PrivateAttr
@@ -96,6 +96,46 @@ def test_metrics_with_private_lock_record_one_transition(thresholds):
     assert manager.evaluate(inputs, thresholds).transition == coaching_event()
     assert manager.evaluate(inputs, thresholds).transition is None
     assert manager.get_task_state("A").transition_history == [coaching_event()]
+
+
+def test_task_id_hash_can_read_another_task():
+    manager = PhaseManager(FixedClock())
+    results = []
+
+    class Key(str):
+        def __hash__(self):
+            assert manager.get_task_state("B") is None
+            return super().__hash__()
+
+    def read_tasks():
+        for key in (Key("A"), "C", "A"):
+            results.append(manager.get_task_state(key))
+
+    worker = Thread(target=read_tasks, daemon=True)
+    worker.start()
+    worker.join(timeout=2)
+    assert not worker.is_alive(), "Nested task lookup deadlocked"
+    assert results == [None, None, None]
+
+
+def test_reentrant_reset_removes_task_once(thresholds):
+    manager = PhaseManager(FixedClock())
+    manager.evaluate(metrics(), thresholds)
+    nested_results = []
+
+    class Key(str):
+        calls = 0
+
+        def __hash__(self):
+            self.calls += 1
+            if self.calls == 2:
+                nested_results.append(manager.reset_task("A"))
+            return super().__hash__()
+
+    removed = manager.reset_task(Key("A"))
+    assert [removed, *nested_results].count(True) == 1
+    assert manager.get_task_state("A") is None
+    assert manager.reset_task("A") is False
 
 
 def test_concurrent_snapshot_matches_its_history(thresholds):
