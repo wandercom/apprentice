@@ -457,6 +457,36 @@ class TestSkillPackageEndpoint:
         assert status == 200
         assert package_tasks[0]["confidence"] == 0.5
 
+    @pytest.mark.parametrize("name", ["tenant-1:classify_ticket", "org-1:tenant-1:classify_ticket"])
+    async def test_a_labeled_example_is_scored_and_reported_under_any_prefix(self, tmp_path, monkeypatch, name):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "made-up")
+        example = Path(__file__).resolve().parents[1] / "examples" / "apprentice.yaml"
+        config = yaml.safe_load(example.read_text())
+        package = tmp_path / "package.yaml"
+        package.write_text(yaml.safe_dump({"package_id": "example.support", "skills": [{"name": "classify_ticket"}]}))
+        config["skill_package"] = {"path": str(package)}
+        (tmp_path / "apprentice.yaml").write_text(yaml.safe_dump(config))
+        apprentice = await build_from_config(str(tmp_path / "apprentice.yaml"))
+        async with apprentice:
+            server = ApprenticeServer(apprentice, pipeline_interval=9999)
+            status, _ = await _send_request(server, "POST", "/v1/labeled-examples", {
+                "skill": name, "input": {"text": "card declined"},
+                "draft_output": {"category": "billing", "priority": "1"},
+                "final_output": {"category": "billing", "priority": "2"},
+                "feedback_type": "accept",
+            })
+            assert status == 200
+            engine = apprentice._confidence_engine.get_snapshot(name, 1, False).correlation_score
+            _, body = await _send_request(server, "GET", "/v1/status")
+            phase = (await apprentice.status(name)).phase.value
+
+        [reported] = [task for task in body["tasks"] if task["task_name"] == name]
+        assert engine is not None and engine < 1
+        # The person pressed "accept", which alone would read as 1.0.
+        assert reported["confidence"] == engine
+        assert reported["phase"] == phase
+
     async def test_package_registry_endpoint_returns_compact_metadata(self):
         apprentice = _build_mock_apprentice()
         apprentice._skill_package = SkillPackage(

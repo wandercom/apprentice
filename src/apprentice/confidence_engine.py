@@ -209,7 +209,7 @@ class ConfidenceEngine:
     def _task_key(self, task_id: str) -> str:
         """Prefer an exact config, falling back to the suffix only for lookup."""
         if task_id not in self._config.task_evaluator_configs and ":" in task_id:
-            return task_id.split(":", 1)[1]
+            return task_id.rsplit(":", 1)[1]
         return task_id
 
     def labeled_match_fields(self, task_id: str) -> Optional[list[str]]:
