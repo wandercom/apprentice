@@ -1,6 +1,5 @@
 """Audit log component for structured JSON logging of system decisions."""
 
-import fcntl
 import json
 import logging
 import os
@@ -10,17 +9,18 @@ from datetime import datetime, timezone
 from enum import Enum
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from threading import Lock
 from typing import Any, Optional, Protocol
 
 from pydantic import BaseModel, Field, field_validator, ConfigDict
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 _PACT_KEY = "PACT:04bd77:audit_log"
 _AUDIT_CHANNEL = "apprentice.audit"
-logger = logging.getLogger(__name__)
-
-# Only supply the contract default for a new channel. Leave application loggers alone.
-if not any(child.name == _AUDIT_CHANNEL for child in logging.getLogger("apprentice").getChildren()):
-    logging.getLogger(_AUDIT_CHANNEL).propagate = False
 
 
 class PactFormatter(logging.Formatter):
@@ -33,7 +33,7 @@ class PactFormatter(logging.Formatter):
 
 def _log(level: str, msg: str, **kwargs) -> None:
     """Log with PACT key embedded for production traceability."""
-    getattr(logger, level)(f"[{_PACT_KEY}] {msg}", **kwargs)
+    getattr(logging.getLogger(__name__), level)(f"[{_PACT_KEY}] {msg}", **kwargs)
 
 
 class EventType(str, Enum):
@@ -98,18 +98,13 @@ class AuditConfig(BaseModel):
     @classmethod
     def validate_log_path(cls, v: str) -> str:
         """Validate that log_path parent directory exists and is writable."""
-        if not v or len(v.strip()) == 0:
+        if not v.strip():
             raise ValueError("log_path must be a non-empty string")
-
-        path = Path(v)
-        parent = path.parent
-
+        parent = Path(v).parent
         if not parent.exists():
             raise ValueError(f"Parent directory does not exist: {parent}")
-
         if not os.access(parent, os.W_OK):
             raise ValueError(f"Parent directory is not writable: {parent}")
-
         return v
 
 
@@ -126,35 +121,76 @@ AuditEntryList = list[AuditEntry]
 
 
 class JsonFormatter(logging.Formatter):
-    """Custom formatter that outputs log records as JSON lines."""
-
     def format(self, record: logging.LogRecord) -> str:
-        """Format the log record as a JSON line (the record.msg is already JSON)."""
+        """The batch has already serialized the message to JSON."""
         return record.msg
 
 
 class _BatchLogger(logging.Logger):
+    def __init__(self, level: int):
+        super().__init__(_AUDIT_CHANNEL, level)
+        self.parent = logging.getLogger("apprentice")
+        self.propagate = False
+        # A placeholder also means the application already uses a child channel.
+        if self.name not in self.manager.loggerDict:
+            logging.getLogger(self.name).propagate = False
+        channel = logging.getLogger(self.name)
+        self.addFilter(lambda record: not channel.disabled and channel.filter(record))
+
     def isEnabledFor(self, level: int) -> bool:
         # logging.disable() only invalidates caches on registered loggers.
         return not self.disabled and self.manager.disable < level and level >= self.getEffectiveLevel()
 
 
 class _AuditFileHandler(RotatingFileHandler):
+    _opening = Lock()
+
+    def __init__(self, config: AuditConfig):
+        super().__init__(
+            config.log_path, maxBytes=config.max_file_size_mb * 1024 * 1024,
+            backupCount=config.backup_count, encoding="utf-8", delay=True,
+        )
+        self.path = Path(self.baseFilename).resolve()
+        # Logging holds named handlers weakly. Share only the lock for a live
+        # destination, and reject actual backup collisions in either open order.
+        with self._opening:
+            for name in logging.getHandlerNames():
+                other = logging.getHandlerByName(name)
+                if not isinstance(other, _AuditFileHandler):
+                    continue
+                if self.path == other.path:
+                    self.lock = other.lock
+                if self._backs_up_to(other) or other._backs_up_to(self):
+                    raise ValueError(f"Audit log path conflicts with a rotation backup: {self.path}")
+            with self.lock, self._open():  # Register only after verifying append access.
+                self.name = f"{_AUDIT_CHANNEL}.{id(self)}"
+
+    def _backs_up_to(self, other) -> bool:
+        for path in (Path(other.baseFilename), other.path):
+            slot = path.suffix[1:]
+            if self.maxBytes > 0 and re.fullmatch("[1-9][0-9]*", slot) and int(slot) <= self.backupCount:
+                if Path(self.baseFilename + path.suffix).resolve() == other.path:
+                    return True
+        return False
+
     def emit(self, record):
         while True:
             with self._open() as stream:
-                fcntl.flock(stream, fcntl.LOCK_EX)
-                # A writer ahead of us may have moved this file to a backup.
-                try:
-                    if not os.path.samefile(stream.fileno(), self.baseFilename):
+                if fcntl is not None:
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                    # Another process may have moved this file to a backup.
+                    try:
+                        if not os.path.samefile(stream.fileno(), self.baseFilename):
+                            continue
+                    except FileNotFoundError:
                         continue
-                except FileNotFoundError:
-                    continue
                 self.stream = stream
                 try:
                     stream.seek(0, os.SEEK_END)
                     if self.shouldRollover(record) and stream.tell() and self.backupCount > 0:
-                        self.stream = None  # Keep the lock until rotation finishes.
+                        self.stream = None
+                        if fcntl is None:
+                            stream.close()  # Windows cannot rename an open file.
                         self.doRollover()
                         continue  # Lock the replacement before appending.
                     logging.FileHandler.emit(self, record)
@@ -164,55 +200,35 @@ class _AuditFileHandler(RotatingFileHandler):
 
 
 class JsonLinesAuditLogger:
-    """Append-only JSONL log with private batch handlers. Reserve .1, .2, … for backups."""
+    """Append-only JSONL log with private batch handlers."""
 
     def __init__(self, config: AuditConfig, event_dispatcher: Optional[Any] = None) -> None:
-        """Construct a JsonLinesAuditLogger from an AuditConfig."""
         if not isinstance(config, AuditConfig):
             raise ValueError(f"Invalid AuditConfig: {config}")
-
         self.config = config
         self._event_dispatcher = event_dispatcher
-        log_path = Path(config.log_path)
-        # RotatingFileHandler replaces <path>.1 through <path>.N. Reserve these
-        # names before opening a file, regardless of which batch starts first.
-        if any(re.fullmatch(r"\.[1-9][0-9]*", p.suffix) for p in (log_path, log_path.resolve())):
-            raise ValueError(f"Audit log path is reserved for rotation backups: {log_path}")
-        parent = log_path.parent
+        parent = Path(config.log_path).parent
         if not parent.exists():
             raise FileNotFoundError(f"Parent directory does not exist: {parent}")
         if not os.access(parent, os.W_OK):
             raise PermissionError(f"Cannot write to audit log path: {config.log_path}")
 
-        # Validate append access now even though the handler opens each write separately.
-        with log_path.open("a", encoding="utf-8"):
-            pass
-
+        file_handler = _AuditFileHandler(config)
+        self._log_path = Path(file_handler.baseFilename)
         log_level = getattr(logging, config.log_level.upper(), logging.INFO)
-        self._logger = _BatchLogger(_AUDIT_CHANNEL, level=log_level)
-        self._logger.parent = logging.getLogger("apprentice")
-        self._logger.propagate = False
-
-        max_bytes = config.max_file_size_mb * 1024 * 1024
-        file_handler = _AuditFileHandler(
-            config.log_path, maxBytes=max_bytes, backupCount=config.backup_count,
-            encoding='utf-8', delay=True,
-        )
+        self._logger = _BatchLogger(log_level)
         self._logger.addHandler(file_handler)
         if config.log_to_stdout:
             self._logger.addHandler(logging.StreamHandler(sys.stdout))
-        json_formatter = JsonFormatter()
         for handler in self._logger.handlers:
             handler.setLevel(log_level)
-            handler.setFormatter(json_formatter)
-
+            handler.setFormatter(JsonFormatter())
         _log('info', f"Initialized audit logger with log_path={config.log_path}")
 
     def log(self, entry: AuditEntry) -> None:
         """Synchronously append and flush accepted entries to the configured JSONL file."""
         try:
-            json_line = entry.to_json_line()
-            self._logger.info(json_line)
+            self._logger.info(entry.to_json_line())
             for handler in self._logger.handlers:
                 handler.flush()
             if self._event_dispatcher is not None:
@@ -224,47 +240,31 @@ class JsonLinesAuditLogger:
 
     def _read_entries(self) -> list[AuditEntry]:
         """Read valid entries in file order and warn about corrupt lines."""
-        log_path = Path(self.config.log_path)
-
-        if not log_path.exists():
-            raise FileNotFoundError(f"Audit log file not found: {self.config.log_path}")
-
-        if not os.access(log_path, os.R_OK):
-            raise PermissionError(f"Cannot read audit log file: {self.config.log_path}")
-
+        if not self._log_path.exists():
+            raise FileNotFoundError(f"Audit log file not found: {self._log_path}")
+        if not os.access(self._log_path, os.R_OK):
+            raise PermissionError(f"Cannot read audit log file: {self._log_path}")
         entries = []
-
-        with open(log_path, 'r', encoding='utf-8') as f:
+        with self._log_path.open(encoding="utf-8") as f:
             for line_num, line in enumerate(f, start=1):
                 line = line.strip()
-                if not line:
-                    continue
-
-                try:
-                    data = json.loads(line)
-                    entry = AuditEntry(**data)
-                    entries.append(entry)
-                except (json.JSONDecodeError, ValueError, TypeError) as e:
-                    _log('warning', f"Skipping corrupted line {line_num}: {e}")
-                    continue
-
+                if line:
+                    try:
+                        entries.append(AuditEntry(**json.loads(line)))
+                    except (ValueError, TypeError) as e:
+                        _log('warning', f"Skipping corrupted line {line_num}: {e}")
         return entries
 
     def entries_by_task(self, task_name: str) -> AuditEntryList:
         """Query the audit log for all entries matching the given task_name."""
-        if not task_name or len(task_name.strip()) == 0:
+        if not task_name or not task_name.strip():
             raise ValueError("task_name must be non-empty")
-
         return [e for e in self._read_entries() if e.task_name == task_name]
 
     def entries_by_type(self, event_type: EventType) -> AuditEntryList:
         """Query the audit log for all entries matching the given event_type."""
         if not isinstance(event_type, EventType):
-            raise ValueError(
-                f"Invalid event type: {event_type}. "
-                f"Must be one of the 9 defined EventType variants."
-            )
-
+            raise ValueError(f"Invalid event type: {event_type}. Must be one of the 9 defined EventType variants.")
         return [e for e in self._read_entries() if e.event_type == event_type]
 
     def entries_in_range(self, start: str, end: str) -> AuditEntryList:

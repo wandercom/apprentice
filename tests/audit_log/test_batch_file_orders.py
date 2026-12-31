@@ -4,6 +4,7 @@ import json
 import logging
 import random
 import runpy
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from itertools import zip_longest
@@ -16,19 +17,9 @@ from src.audit_log import AuditConfig, AuditEntry, EventType, JsonLinesAuditLogg
 
 
 @pytest.fixture(autouse=True)
-def restore_audit_logger():
-    shared = logging.getLogger("apprentice.audit")
-    handlers = shared.handlers[:]
-    level, propagate = shared.level, shared.propagate
-    try:
-        yield
-    finally:
-        for handler in shared.handlers:
-            if handler not in handlers:
-                handler.close()
-        shared.handlers[:] = handlers
-        shared.setLevel(level)
-        shared.propagate = propagate
+def application_logging(monkeypatch):
+    # Start with a fresh logging hierarchy so child-first setup is observable.
+    monkeypatch.setattr(logging.Logger, "manager", logging.Manager(logging.root))
 
 
 def read_rows(path):
@@ -62,6 +53,15 @@ def test_opening_b_preserves_a_destination(tmp_path):
     assert second.entries_by_task("footpath_classification") == []
 
 
+def test_import_preserves_child_logging(tmp_path, caplog):
+    child = logging.getLogger("apprentice.audit.metrics")
+    runpy.run_path(audit_log.__file__)
+    child.warning("trail count")
+    JsonLinesAuditLogger(AuditConfig(log_path=str(tmp_path / "private.jsonl")))
+    child.warning("second count")
+    assert "trail count" in caplog.messages and "second count" in caplog.messages
+
+
 def test_batch_preserves_shared_propagation(tmp_path, caplog):
     shared = logging.getLogger("apprentice.audit")
     shared.propagate = True
@@ -72,6 +72,27 @@ def test_batch_preserves_shared_propagation(tmp_path, caplog):
     with caplog.at_level(logging.INFO):
         batch.log(AuditEntry(**classification(0, "trail-0", "paved")))
     assert "trail-0" not in caplog.text
+
+
+@pytest.mark.parametrize("exclude", ["disabled", "filter", "global"])
+def test_batch_resumes_after_info_logging_is_restored(tmp_path, capsys, exclude):
+    shared = logging.getLogger("apprentice.audit")
+    reject = logging.Filter("another.channel")
+    shared.disabled = exclude == "disabled"
+    if exclude == "filter":
+        shared.addFilter(reject)
+    path = tmp_path / "private.jsonl"
+    batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path), log_to_stdout=True))
+    if exclude == "global":
+        logging.disable(logging.INFO)
+    batch.log(AuditEntry(**classification(0, "trail-0", "paved")))
+    assert read_rows(path) == [] and capsys.readouterr().out == ""
+    logging.disable(logging.NOTSET)
+    shared.disabled = False
+    shared.removeFilter(reject)
+    accepted = classification(1, "trail-1", "gravel")
+    batch.log(AuditEntry(**deepcopy(accepted)))
+    assert read_rows(path) == [accepted] == [json.loads(capsys.readouterr().out)]
 
 
 @pytest.mark.parametrize("stdout", [False, True])
@@ -88,62 +109,63 @@ def test_notset_batch_follows_parent_level(tmp_path, caplog, capsys, stdout):
     assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == ([expected] if stdout else [])
 
 
-def test_batch_resumes_after_info_logging_is_restored(tmp_path):
-    path = tmp_path / "resumed.jsonl"
-    batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path)))
-    expected = classification(1, "trail-1", "gravel")
-    previous = logging.root.manager.disable
-    try:
-        logging.disable(logging.INFO)
-        batch.log(AuditEntry(**classification(0, "trail-0", "paved")))
-    finally:
-        logging.disable(previous)
-
-    batch.log(AuditEntry(**deepcopy(expected)))
-    assert read_rows(path) == [expected]
-
-
 def test_earlier_writer_follows_same_path_rotation(tmp_path):
     path = tmp_path / "audit.jsonl"
     config = AuditConfig(log_path=str(path), max_file_size_mb=1)
-
     first = JsonLinesAuditLogger(config)
     first.log(large_entry("first", 550_000))
     second = JsonLinesAuditLogger(config)
     second.log(large_entry("second", 550_000))
     first.log(large_entry("third", 1))
-
     assert [row["task_name"] for row in read_rows(tmp_path / "audit.jsonl.1")] == ["first"]
     assert [row["task_name"] for row in read_rows(path)] == ["second", "third"]
 
 
-def test_equal_timestamp_range_is_local_to_each_file(tmp_path):
+def test_rotation_counts_appends_by_other_open_writer(tmp_path):
+    path = tmp_path / "shared.jsonl"
+    config = AuditConfig(log_path=str(path), max_file_size_mb=1)
+    first, second = JsonLinesAuditLogger(config), JsonLinesAuditLogger(config)
+    first.log(large_entry("east", 550_000))
+    second.log(large_entry("west", 550_000))
+    assert path.stat().st_size <= 1024 * 1024
+    assert [row["task_name"] for row in read_rows(path)] == ["west"]
+    assert [row["task_name"] for row in read_rows(tmp_path / "shared.jsonl.1")] == ["east"]
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_equal_timestamp_range_is_local_to_each_file(tmp_path, monkeypatch, relative):
     batches = []
     # Write before opening the next batch to isolate range reads from redirection.
     for name in ("east", "west"):
-        logger = JsonLinesAuditLogger(AuditConfig(log_path=str(tmp_path / f"{name}.jsonl")))
+        path = tmp_path / name / ".apprentice/audit.log" if relative else tmp_path / f"{name}.jsonl"
+        if relative:
+            path.parent.mkdir(parents=True)
+            monkeypatch.chdir(tmp_path / name)
+        logger = JsonLinesAuditLogger(AuditConfig(log_path=".apprentice/audit.log" if relative else str(path)))
         row = classification(0, name, "paved")
         logger.log(AuditEntry(**deepcopy(row)))
-        batches.append((logger, row))
+        batches.append((logger, row, path))
 
-    for logger, row in batches:
+    for logger, row, path in batches:
         stamp = row["timestamp"]
-        entries = logger.entries_in_range(stamp, stamp)
-        assert [entry.model_dump(mode="json") for entry in entries] == [row]
+        assert read_rows(path) == [row]
+        assert logger.entries_by_task(row["task_name"]) == [AuditEntry(**row)]
+        assert logger.entries_by_type(EventType.request_routed) == [AuditEntry(**row)]
+        assert [e.model_dump(mode="json") for e in logger.entries_in_range(stamp, stamp)] == [row]
 
 
-def first_difference(expected, actual):
+def check_order(failures, context, expected, actual):
     for index, (wanted, found) in enumerate(zip_longest(expected, actual, fillvalue="<missing>")):
-        if wanted != found:
-            return f"row[{index}] expected {wanted!r}, got {found!r}"
+        if index >= min(len(expected), len(actual)) or wanted != found:
+            failures.append(f"{context}: expected {len(expected)} ordered records, got {len(actual)}, "
+                            f"row[{index}] expected {wanted!r}, got {found!r}")
+            break
 
 
 @pytest.mark.parametrize("seed", range(10))
 def test_batch_file_orders(tmp_path, seed):
     rng = random.Random(seed)
-    ledger = {}
-    batches = {}
-    failures = []
+    ledger, batches, failures = {}, {}, []
 
     for step in range(50):
         action = rng.choices(["open", "classify", "tie", "correct"], weights=[1, 5, 2, 2])[0]
@@ -159,42 +181,24 @@ def test_batch_file_orders(tmp_path, seed):
                 row["timestamp"] = history[-1]["timestamp"]
             elif history and action == "correct":
                 previous = history[-1]["details"]
-                row["details"] = {
-                    "path_id": previous["path_id"],
-                    "label": "gravel" if previous["label"] == "paved" else "paved",
-                    "correction": True,
-                }
+                label = "gravel" if previous["label"] == "paved" else "paved"
+                row["details"] = {"path_id": previous["path_id"], "label": label, "correction": True}
             batches[path].log(AuditEntry(**deepcopy(row)))
             history.append(row)
 
         # Finish all 50 actions even when an earlier write went to the wrong file.
         for destination, logger in batches.items():
             expected = ledger[destination]
-            rows = read_rows(destination)
-            by_task = logger.entries_by_task("footpath_classification")
-            by_type = logger.entries_by_type(EventType.request_routed)
-            reports = {
-                "JSONL": rows,
-                "task": [entry.model_dump(mode="json") for entry in by_task],
-                "type": [entry.model_dump(mode="json") for entry in by_type],
-            }
-            if expected:
-                stamp = expected[-1]["timestamp"]
-                tied = logger.entries_in_range(stamp, stamp)
-                expected_range = [record for record in expected if record["timestamp"] == stamp]
-                actual_range = [entry.model_dump(mode="json") for entry in tied]
-                if actual_range != expected_range:
-                    failures.append(
-                        f"step {step}, {destination.name}: range at {stamp}, "
-                        f"{first_difference(expected_range, actual_range)}"
-                    )
-            for name, actual in reports.items():
-                if len(actual) != len(expected) or actual != expected:
-                    failures.append(
-                        f"step {step}, {action} on {path.name}, {destination.name} {name}: "
-                        f"expected {len(expected)} ordered records, got {len(actual)}, "
-                        f"{first_difference(expected, actual)}"
-                    )
+            context = f"step {step}, {action} on {path.name}, {destination.name}"
+            check_order(failures, f"{context} JSONL", expected, read_rows(destination))
+            stamp = expected[-1]["timestamp"] if expected else "2025-01-01T00:00:00+00:00"
+            tied = [record for record in expected if record["timestamp"] == stamp]
+            for name, wanted, report in (
+                ("task", expected, logger.entries_by_task("footpath_classification")),
+                ("type", expected, logger.entries_by_type(EventType.request_routed)),
+                (f"range at {stamp}", tied, logger.entries_in_range(stamp, stamp)),
+            ):
+                check_order(failures, f"{context} {name}", wanted, [e.model_dump(mode="json") for e in report])
 
     assert not failures, "\n".join(failures[:6])
 
@@ -223,23 +227,16 @@ def test_rotation_backup_cannot_be_another_batch(tmp_path, name, slot):
     assert [row["task_name"] for row in read_rows(backup)] == ["trail-0"]
 
 
-def test_rotation_counts_appends_by_other_open_writer(tmp_path):
-    path = tmp_path / "shared.jsonl"
-    config = AuditConfig(log_path=str(path), max_file_size_mb=1)
-    first, second = JsonLinesAuditLogger(config), JsonLinesAuditLogger(config)
-    first.log(large_entry("east", 550_000))
-    second.log(large_entry("west", 550_000))
-
-    assert path.stat().st_size <= 1024 * 1024
-    assert [row["task_name"] for row in read_rows(path)] == ["west"]
-    assert [row["task_name"] for row in read_rows(tmp_path / "shared.jsonl.1")] == ["east"]
-
-
 @pytest.mark.parametrize("writers, size, prefill", [(2, 120_000, 4), (8, 550_000, 0)])
-def test_concurrent_rotation_preserves_records(tmp_path, writers, size, prefill):
+@pytest.mark.parametrize("no_fcntl", [False, True])
+def test_concurrent_rotation_preserves_records(tmp_path, writers, size, prefill, no_fcntl, monkeypatch):
+    api = vars(audit_log)
+    if no_fcntl:
+        monkeypatch.setitem(sys.modules, "fcntl", None)
+        api = runpy.run_path(audit_log.__file__)
     path = tmp_path / "shared.jsonl"
-    config = AuditConfig(log_path=str(path), max_file_size_mb=1, backup_count=max(5, writers - 1))
-    batches = [JsonLinesAuditLogger(config) for _ in range(writers)]
+    config = api["AuditConfig"](log_path=str(path), max_file_size_mb=1, backup_count=max(5, writers - 1))
+    batches = [api["JsonLinesAuditLogger"](config) for _ in range(writers)]
     expected = [f"first{i}" for i in range(prefill)]
     for name in expected:
         batches[0].log(large_entry(name, 950_000))
@@ -286,14 +283,17 @@ def test_paused_rollover_check_does_not_block_another_file(tmp_path, monkeypatch
         pending.result()
 
 
-@pytest.mark.parametrize("filename", ["x" * 245 + ".jsonl", "b.jsonl"], ids=["long", "occupied"])
-def test_batch_write_needs_no_sibling_lock(tmp_path, filename):
+@pytest.mark.parametrize("filename, backups", [
+    ("x" * 245 + ".jsonl", 5), ("b.jsonl", 5), ("walks.20261231", 0), ("walks.1", 0),
+], ids=["long", "occupied", "dated", "numeric"])
+def test_batch_write_needs_no_sibling_lock(tmp_path, filename, backups):
     path = tmp_path / filename
     if filename == "b.jsonl":
         (tmp_path / ".b.jsonl.lock").mkdir()
-    batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path)))
+    batch = JsonLinesAuditLogger(AuditConfig(log_path=str(path), backup_count=backups))
+    if filename == "walks.1":
+        with pytest.raises(ValueError, match="backup"):
+            JsonLinesAuditLogger(AuditConfig(log_path=str(tmp_path / "walks")))
     expected = classification(0, "trail-0", "paved")
-
     batch.log(AuditEntry(**deepcopy(expected)))
-
     assert read_rows(path) == [expected]
