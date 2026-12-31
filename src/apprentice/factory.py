@@ -284,7 +284,7 @@ class RouterAuditAdapter:
                 "is_fallback": entry.is_fallback,
                 "error_detail": entry.error_detail,
                 "check_due": entry.is_coaching_sample,
-                "both_answered": bool(entry.local_model_id and entry.remote_model_id),
+                "both_answered": entry.local_model_id is not None and entry.remote_model_id is not None,
             },
         )
         self._logger.log(audit_entry)

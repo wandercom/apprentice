@@ -192,6 +192,13 @@ class PhaseManager:
             copy._task_states[task_id] = state
         return copy
 
+    def adopt(self, other: "PhaseManager", task_id: str) -> None:
+        """Take over this task's state from a copy that has moved on."""
+        state = other.get_task_state(task_id)
+        if state is not None:
+            with self._lock:
+                self._task_states[task_id] = state
+
     def evaluate(
         self,
         metrics: PhaseMetrics,
@@ -308,6 +315,10 @@ def evaluate(
 
 def scratch(task_id: str) -> PhaseManager:
     return _get_global_manager().scratch(task_id)
+
+
+def adopt(other: PhaseManager, task_id: str) -> None:
+    _get_global_manager().adopt(other, task_id)
 
 
 def get_task_phase(task_id: str) -> Phase:
