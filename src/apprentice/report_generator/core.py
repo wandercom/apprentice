@@ -1,6 +1,4 @@
-"""
-Core classes for report generation, formatting, and webhook delivery.
-"""
+"""Core classes for report generation, formatting, and webhook delivery."""
 import asyncio
 import json
 import time
@@ -14,14 +12,7 @@ import anyio
 import httpcore
 import httpx
 
-from .models import (
-    SystemReport,
-    ReportConfig,
-    FormattedReport,
-    ReportFormat,
-    DeliveryResult,
-    DeliveryStatus,
-)
+from .models import SystemReport, ReportConfig, FormattedReport, ReportFormat, DeliveryResult, DeliveryStatus
 from .exceptions import DataSourceError, EmptyReportError, FormattingError
 
 
@@ -186,10 +177,14 @@ class WebhookDelivery:
         self._pending = set()
 
     async def _post(self, url, data, timeout, deadline):
-        async def post():
-            # Scheduling delays can consume the entire budget before dispatch.
+        async def post(waiter=None, dispatch=None):
+            if dispatch is not None:
+                # Eager tasks must wait until the caller can pass cancellation on to the future.
+                await dispatch.wait()
             if anyio.current_time() >= deadline:
                 raise TimeoutError
+            if waiter is not None and waiter.cancelled():
+                raise asyncio.CancelledError
             # Check completion here, before unrelated callbacks can delay the waiter.
             try:
                 response = await self.client.post(url, json=data, timeout=timeout)
@@ -206,24 +201,31 @@ class WebhookDelivery:
         except RuntimeError:
             loop = None
 
-        # A transport may suppress cancellation. Stop waiting independently
-        # and keep ownership of the POST until its cleanup finishes.
         if loop is not None:
-            task = loop.create_task(post())
-            self._pending.add(task)
+            waiter = loop.create_future()
+            dispatch = asyncio.Event()
+            task = loop.create_task(post(waiter, dispatch))
+            self._pending.add(task)  # Retain the POST if the transport suppresses cancellation.
+            loop.call_soon(dispatch.set)
 
-            def finished(done):
-                self._pending.discard(done)
-                if not done.cancelled():
-                    done.exception()  # Observe errors even after the caller leaves.
+            def wake(done=None):
+                if done is not None:
+                    self._pending.discard(done)
+                    if not done.cancelled():
+                        done.exception()  # Observe errors even after the caller leaves.
+                if not waiter.done():
+                    waiter.set_result(None)
 
-            task.add_done_callback(finished)
+            task.add_done_callback(wake)
+            # Wake the caller on timeout without replacing a pending CancelledError.
+            timer = loop.call_at(deadline, wake)
             try:
-                completed, _ = await asyncio.wait({task}, timeout=deadline - anyio.current_time())
-                if not completed:
+                await waiter
+                if not task.done():
                     raise TimeoutError
                 return task.result()
             finally:
+                timer.cancel()
                 if not task.done():
                     task.cancel()
 
@@ -256,9 +258,7 @@ class WebhookDelivery:
         finally:
             scope.cancel()
 
-    async def deliver_webhook(
-        self, report: SystemReport, webhook_url: str, timeout_seconds: int
-    ) -> DeliveryResult:
+    async def deliver_webhook(self, report: SystemReport, webhook_url: str, timeout_seconds: int) -> DeliveryResult:
         """Deliver a SystemReport via HTTP POST to webhook URL."""
         start_ns = time.monotonic_ns()
         attempt_timestamp = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
