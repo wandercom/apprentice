@@ -87,6 +87,7 @@ def _sensitive_fields(sample: Path) -> set[str]:
     import yaml
 
     from apprentice.config_loader import PIIConfig
+    from apprentice.pii_detection import FieldHeuristicStrategy
     from apprentice.pii_tokenizer import PIITokenizerConfig
 
     try:
@@ -94,7 +95,8 @@ def _sensitive_fields(sample: Path) -> set[str]:
         pii = PIIConfig.model_validate(settings["pii"])
     except (KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
         raise ValueError(f"invalid pii section in {sample.name}") from exc
-    return set(PIITokenizerConfig().sensitive_fields).union(pii.sensitive_fields)
+    defaults = FieldHeuristicStrategy.DEFAULT_SENSITIVE_FIELDS.union(PIITokenizerConfig().sensitive_fields)
+    return {field.lower() for field in defaults.union(pii.sensitive_fields)}
 
 
 def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict, dict]:
@@ -103,13 +105,16 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     from apprentice.pii_tokenizer import PIITokenizer, PIITokenizerConfig
 
     keys: list[str] = []
+    sensitive_paths: set[str] = set()
 
     def prepare(value: Any, path: str = "") -> Any:
-        # Match the tokenizer's full path or leaf name, including literal dots
-        # in JSON keys. It only replaces strings, even for sensitive fields.
-        sensitive = path in fields or path.rsplit(".", 1)[-1] in fields
-        if sensitive and value is not None and not isinstance(value, str):
-            return json.dumps(value, sort_keys=True)
+        # The tokenizer matches exact paths and only replaces strings. Keep
+        # the original key spelling after matching a full path or leaf name.
+        normalized = path.lower()
+        if normalized in fields or normalized.rsplit(".", 1)[-1] in fields:
+            sensitive_paths.add(path)
+            if value is not None and not isinstance(value, str):
+                return json.dumps(value, sort_keys=True)
         if isinstance(value, dict):
             keys.extend(value)
             return {name: prepare(item, f"{path}.{name}" if path else name) for name, item in value.items()}
@@ -138,7 +143,7 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     phone_pattern = rf"(?<!\w)(?:{international}|{grouped}){extension}\b"
     policy = PIITokenizerConfig(
         enabled_entity_types=[kind for kind in PIITokenizerConfig().enabled_entity_types if kind != "phone"],
-        sensitive_fields=sorted(fields),
+        sensitive_fields=sorted(sensitive_paths),
         custom_patterns={"phone": phone_pattern},
     )
     scanned = PIITokenizer(policy).pre_process(context).input_data

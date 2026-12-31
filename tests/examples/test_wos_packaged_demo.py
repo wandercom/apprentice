@@ -113,7 +113,6 @@ def test_packaged_demo(tmp_path, offline_app):
             assert isinstance(ticket, dict) and isinstance(label, dict)
             assert isinstance(ticket["text"], str) and ticket["text"].strip()
             assert label["category"] and label["priority"]
-
             assert result["mapped"] is True
             (example,) = offline_app._training_data_store.iter_training_examples(skill)
             assert example.task_type == mapping.skill
@@ -268,7 +267,7 @@ class TestClientConfig(unittest.TestCase):
         factory.assert_not_called()
 
 
-@pytest.mark.parametrize("phone", ["+1 (202) 555-0142", 2025550142, "12025550142", "+44 20 7946 0142"])
+@pytest.mark.parametrize("phone", ["+1 (202) 555-0142", 2025550142, "12025550142", "+44 20 7946 0142", 5550142])
 @pytest.mark.parametrize("callback", [
     None, "+1 (202) 555-0142", "(202) 555-0142", "202 555 0142", "202-555-0142",
     "+1 (202) 555-0142x17", "2025550142X17", "202-555-0142 ext. 17", "12025550142", "+44 20 7946 0142",
@@ -277,11 +276,11 @@ def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback):
     path, demo = documented_config(tmp_path)
     address, recipient = "demo@example.invalid", "copy@example.invalid"
     fields = {name: f"synthetic-{name}" for name in offline_app._real_config.pii.sensitive_fields}
-    fields.update({"phone": phone, "contact.phone": phone, "secret": "synthetic-secret"})
-    metadata = {**fields, "recipients": {recipient: "cc"}}
-    ticket = {"metadata": metadata, "text": f"How do I change the sign-in address {address}?"}
-    if callback:
-        ticket["text"] += f" Please call {callback}."
+    phone_keys = ("phone", "contact.phone", "Phone", "contact.PHONE", "phone_number", "mobile", "telephone")
+    fields.update(dict.fromkeys(phone_keys, phone), secret="synthetic-secret")
+    metadata = {**fields, "recipients": {recipient: "cc"}, "contact": {"PhOnE": phone, "attempts": 2}}
+    suffix = f" Please call {callback}." if callback else ""
+    ticket = {"metadata": metadata, "text": f"How do I change the sign-in address {address}?{suffix}"}
     demo["event"]["payload"]["input"] = demo["recommendation"]["context"] = ticket
     path.write_text(json.dumps(demo), encoding="utf-8")
     server = ApprenticeServer(offline_app)
@@ -290,6 +289,7 @@ def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback):
     assert address not in example.input and str(phone) not in example.input
     stored = json.loads(example.input)
     assert stored["metadata"].keys() == metadata.keys()
+    assert stored["metadata"]["contact"] == {"PhOnE": stored["metadata"]["phone"], "attempts": 2}
     assert stored["metadata"]["recipients"] == {TokenRegistry().tokenize(recipient, "email"): "cc"}
     assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", stored["metadata"][name]) for name in fields)
     if callback == phone:

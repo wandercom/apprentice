@@ -67,10 +67,13 @@ object. Omit `request_id` to let the server assign the recommendation ID.
 Use synthetic data only. The client checks both bodies for finite numbers and
 valid Unicode before sending either request. The packaged event handler stores
 mapped fields directly, so the client tokenizes the event data and recommendation
-context before sending them. It adds `pii.sensitive_fields` from the
-`apprentice.yaml` beside the script to Apprentice's default protections.
+context before sending them. It combines Apprentice's default sensitive field
+names with `pii.sensitive_fields` from the `apprentice.yaml` beside the script.
 
-The client masks strings and JSON numbers under `phone` and `contact.phone`.
+Field names are matched case-insensitively. For example, the client masks
+strings and JSON numbers under `phone`, `phone_number`, `mobile` and `telephone`.
+It preserves the spelling and structure of both a dotted key like `contact.PHONE`
+and a nested object like `{"contact": {"Phone": 2025550142}}`.
 In ticket text, it replaces callbacks such as `12025550142`, `+44 20 7946 0142`
 and `+1 (202) 555-0142x17` with one token each, including any extension.
 These patterns cover common formats and can miss others.
