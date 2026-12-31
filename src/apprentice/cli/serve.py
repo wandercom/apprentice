@@ -400,6 +400,7 @@ class ApprenticeServer:
                             "task_name": snap.task_name,
                             "confidence": snap.confidence_score,
                             "phase": snap.phase.value,
+                            "score_phase": snap.score_phase,
                             "budget_remaining": snap.budget_remaining_usd,
                         })
                     except Exception:
@@ -414,12 +415,16 @@ class ApprenticeServer:
                     reported = status.model_dump()
                     if status.task_name in self._apprentice._task_registry:
                         # This task has a real score. The other one only averages what people pressed.
-                        snap = await self._apprentice.status(status.task_name)
-                        reported.update(
-                            confidence=snap.confidence_score,
-                            phase=snap.phase.value,
-                            budget_remaining=snap.budget_remaining_usd,
-                        )
+                        try:
+                            snap = await self._apprentice.status(status.task_name)
+                            reported.update(
+                                confidence=snap.confidence_score,
+                                phase=snap.phase.value,
+                                score_phase=snap.score_phase,
+                                budget_remaining=snap.budget_remaining_usd,
+                            )
+                        except Exception:
+                            reported = {"task_name": status.task_name, "error": "unavailable"}
                     tasks.append(reported)
 
             await self._send_response(writer, 200, {"tasks": tasks, "timestamp": datetime.now(timezone.utc).isoformat()})

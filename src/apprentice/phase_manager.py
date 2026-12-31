@@ -181,9 +181,31 @@ class PhaseManager:
         # A str subclass can call back into this manager while hashing a task ID.
         self._lock = RLock()
         self._task_states: dict[str, TaskPhaseState] = {}
+        self._quiet = False
 
-    def evaluate(self, metrics: PhaseMetrics, thresholds: PhaseThresholds) -> EvaluateResult:
-        """Apply cooldown and record any change in the computed phase."""
+    def scratch(self, task_id: str) -> "PhaseManager":
+        """A copy holding this task's state, for asking "what if" without changing anything."""
+        copy = PhaseManager(clock=self._clock)
+        copy._quiet = True
+        state = self.get_task_state(task_id)
+        if state is not None:
+            copy._task_states[task_id] = state
+        return copy
+
+    def evaluate(
+        self,
+        metrics: PhaseMetrics,
+        thresholds: PhaseThresholds,
+        *,
+        new_evidence: bool = True,
+        hold_demotions: bool = True,
+    ) -> EvaluateResult:
+        """Apply cooldown and record any change in the computed phase.
+
+        Cooldown counts evaluations that bring new evidence. With new_evidence
+        false, a call can look at the phase as often as it likes and never wear the
+        cooldown down. With hold_demotions false, cooldown holds only promotions.
+        """
         if math.isnan(metrics.rolling_correlation):
             raise ValueError("rolling_correlation must not be NaN. Caller must handle insufficient data.")
         try:
@@ -200,9 +222,15 @@ class PhaseManager:
                 state = TaskPhaseState(task_id=task_id, current_phase=Phase.REMOTE_ONLY, windows_since_last_transition=0)
             old_phase = state.current_phase
             changed = computed.phase != old_phase
+            demoted = computed.phase.level < old_phase.level
+            # Without new evidence, the answer is the one the last evidence gave.
+            elapsed = state.windows_since_last_transition
+            if not new_evidence:
+                elapsed = max(0, elapsed - 1)
             cooldown_active = (
                 changed and bool(state.transition_history)
-                and state.windows_since_last_transition < thresholds.cooldown_windows
+                and (hold_demotions or not demoted)
+                and elapsed < thresholds.cooldown_windows
             )
             event = None
             if changed and not cooldown_active:
@@ -214,11 +242,11 @@ class PhaseManager:
                 state.transition_history.append(event.model_copy(deep=True))
                 state.current_phase = computed.phase
                 state.windows_since_last_transition = 0
-            else:
+            elif new_evidence:
                 state.windows_since_last_transition += 1
             self._task_states[task_id] = state
             result = EvaluateResult(current_phase=state.current_phase, transition=event, cooldown_active=cooldown_active)
-        if event is not None:
+        if event is not None and not self._quiet:
             _log(
                 "info",
                 f"Phase transition for task {task_id}: {old_phase.value} → {event.to_phase.value} (trigger: {event.trigger.value})",
@@ -270,8 +298,16 @@ def _get_global_manager() -> PhaseManager:
     return _global_manager
 
 
-def evaluate(metrics: PhaseMetrics, thresholds: PhaseThresholds) -> EvaluateResult:
-    return _get_global_manager().evaluate(metrics, thresholds)
+def evaluate(
+    metrics: PhaseMetrics, thresholds: PhaseThresholds, *, new_evidence: bool = True, hold_demotions: bool = True,
+) -> EvaluateResult:
+    return _get_global_manager().evaluate(
+        metrics, thresholds, new_evidence=new_evidence, hold_demotions=hold_demotions
+    )
+
+
+def scratch(task_id: str) -> PhaseManager:
+    return _get_global_manager().scratch(task_id)
 
 
 def get_task_phase(task_id: str) -> Phase:

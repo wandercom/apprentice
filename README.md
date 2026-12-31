@@ -61,7 +61,7 @@ Router ────────────────────────�
   └──────────────────────────────────────────────────────────────────┘
 ```
 
-Each task advances independently. Once it has enough examples, Apprentice fine-tunes the local model and tracks agreement with the remote model over a rolling window. Sustained agreement shifts traffic to the local model. If spot checks show a drop in quality, the router returns to Phase 2.
+Each task advances independently. Once it has enough examples, Apprentice fine-tunes the local model and tracks agreement with the remote model over a rolling window. Agreement alone doesn't hand work to the local model: the remote one keeps answering, and the status shows the phase the score has reached as `score_phase`. To let the local model take over, see [Making the local model earn its work](#making-the-local-model-earn-its-work).
 
 ## PII Protection
 

@@ -10,6 +10,7 @@ ConfidenceSnapshot objects for downstream consumers.
 import logging
 import os
 import json
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Any
@@ -195,8 +196,9 @@ class ConfidenceEngine:
         # Internal state: consecutive windows above threshold counters
         self._consecutive_windows_counters: dict[str, int] = {}
 
-        # Tasks compared since their last snapshot. Looking twice isn't more evidence.
-        self._newly_compared: set[str] = set()
+        # The window's (mean, trend) after each comparison the phase hasn't seen yet.
+        # Bounded: past one full window, the oldest are dropped and count for nothing.
+        self._unseen_windows: dict[str, deque] = {}
 
         # Internal state: previous score map for shift detection
         self._previous_scores: dict[str, float] = {}
@@ -340,7 +342,10 @@ class ConfidenceEngine:
                 evaluation_score=score,
             )
             self._windows[task_id].add(pair_input)
-            self._newly_compared.add(task_id)
+            after = self._windows[task_id].aggregate(trend_window=self._config.trend_window_size)
+            self._unseen_windows.setdefault(
+                task_id, deque(maxlen=max(1, self._config.window_size))
+            ).append((after.mean_score, after.trend_direction))
 
             return EvaluationOutcome(
                 task_id=task_id,
@@ -370,9 +375,14 @@ class ConfidenceEngine:
         task_id: str,
         example_count: int,
         local_model_available: bool,
+        *,
+        look_only: bool = False,
     ) -> ConfidenceSnapshotEnriched:
         """
         Computes and returns an enriched confidence snapshot for a single task.
+
+        The router's call moves the task's phase along. Anything that only reports
+        passes look_only, which works the same phase out and changes nothing.
         """
         # Validate inputs
         if not task_id:
@@ -405,18 +415,6 @@ class ConfidenceEngine:
         window = self._windows[task_id]
         aggregate = window.aggregate(trend_window=self._config.trend_window_size)
 
-        # Build PhaseMetrics
-        correlation_score = aggregate.mean_score if aggregate.mean_score is not None else 0.0
-
-        # Map rolling_window TrendDirection to phase_manager TrendDirection
-        # rolling_window has INSUFFICIENT_DATA, but phase_manager doesn't
-        rw_trend = aggregate.trend_direction.name
-        if rw_trend == "INSUFFICIENT_DATA":
-            # Default to STABLE when insufficient data
-            trend_dir = TrendDirection.STABLE
-        else:
-            trend_dir = TrendDirection[rw_trend]
-
         # Get consecutive windows counter
         consecutive_windows = self._consecutive_windows_counters.get(task_id, 0)
 
@@ -429,27 +427,40 @@ class ConfidenceEngine:
         phase_threshold_dict.setdefault("sustained_windows", 3)
         phase_threshold_dict.setdefault("cooldown_windows", 0)
         phase_thresholds = PhaseThresholds(**phase_threshold_dict)
-        if aggregate.mean_score is None or aggregate.mean_score < phase_thresholds.phase2_to_phase3_correlation:
-            consecutive_windows = 0
-        elif task_id in self._newly_compared:
-            consecutive_windows += 1
-        self._newly_compared.discard(task_id)
-        self._consecutive_windows_counters[task_id] = consecutive_windows
 
-        metrics = PhaseMetrics(
-            task_id=task_id,
-            example_count=example_count,
-            rolling_correlation=correlation_score,
-            local_model_available=local_model_available,
-            consecutive_windows_above_threshold=consecutive_windows,
-            trend_direction=trend_dir,
-        )
-
-        # Evaluate phase
-        phase_result = self._phase_manager.evaluate(
-            metrics=metrics,
-            thresholds=phase_thresholds,
-        )
+        # Take the phase through every comparison since the last look, one at a time,
+        # so it comes out the same however often anyone asks. With none, the phase can
+        # drop at once, but nothing counts as evidence.
+        unseen = self._unseen_windows.get(task_id)
+        manager = self._phase_manager.scratch(task_id) if look_only else self._phase_manager
+        steps = list(unseen) if unseen else [(aggregate.mean_score, aggregate.trend_direction)]
+        transition = None
+        for mean_score, trend in steps:
+            if mean_score is None or mean_score < phase_thresholds.phase2_to_phase3_correlation:
+                consecutive_windows = 0
+            elif unseen:
+                consecutive_windows += 1
+            # rolling_window has INSUFFICIENT_DATA, but phase_manager doesn't
+            trend_dir = (
+                TrendDirection.STABLE if trend.name == "INSUFFICIENT_DATA" else TrendDirection[trend.name]
+            )
+            phase_result = manager.evaluate(
+                metrics=PhaseMetrics(
+                    task_id=task_id,
+                    example_count=example_count,
+                    rolling_correlation=mean_score if mean_score is not None else 0.0,
+                    local_model_available=local_model_available,
+                    consecutive_windows_above_threshold=consecutive_windows,
+                    trend_direction=trend_dir,
+                ),
+                thresholds=phase_thresholds,
+                new_evidence=bool(unseen),
+                hold_demotions=False,
+            )
+            transition = phase_result.transition or transition
+        if not look_only:
+            self._unseen_windows.pop(task_id, None)
+            self._consecutive_windows_counters[task_id] = consecutive_windows
 
         # Extract phase value (handle both real Phase enum and mock strings)
         # Try .phase first (what the mock fixture uses), then .current_phase (what real PhaseManager uses)
@@ -491,7 +502,7 @@ class ConfidenceEngine:
                 shift_detected = True
 
         # Update previous score
-        if aggregate.mean_score is not None:
+        if aggregate.mean_score is not None and not look_only:
             self._previous_scores[task_id] = aggregate.mean_score
 
         drift_shift_status = DriftShiftStatus(
@@ -502,8 +513,7 @@ class ConfidenceEngine:
 
         # Build phase transition dict if present
         phase_transition_dict = None
-        if phase_result.transition is not None:
-            transition = phase_result.transition
+        if transition is not None:
             current_timestamp = datetime.now(timezone.utc).isoformat()
 
             # Extract values from transition (handle both real and mock objects)
@@ -537,7 +547,8 @@ class ConfidenceEngine:
             }
 
         # Update last known phase
-        self._last_known_phase[task_id] = current_phase
+        if not look_only:
+            self._last_known_phase[task_id] = current_phase
 
         return ConfidenceSnapshotEnriched(
             task_type=task_id,
