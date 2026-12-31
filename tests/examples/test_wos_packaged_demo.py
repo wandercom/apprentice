@@ -40,9 +40,21 @@ def documented_config(directory):
     return path, json.loads(sample.group(1))
 
 
-def run_demo(config_path, respond):
-    client = httpx.AsyncClient(base_url="http://example.test", transport=httpx.MockTransport(respond))
-    return asyncio.run(main(client_factory=lambda: client, config_path=config_path))
+def offline_client(respond, **options):
+    return httpx.AsyncClient(base_url="http://example.test", transport=httpx.MockTransport(respond), **options)
+
+
+@pytest.mark.parametrize("configured, injected", [(False, False), (False, True), (True, True)])
+def test_recommendation_timeout_stops_before_feedback(tmp_path, monkeypatch, configured, injected):
+    path = documented_config(tmp_path)[0] if configured else None
+    respond = AsyncMock(side_effect=[httpx.Response(200, json={}), httpx.ReadTimeout("late recommendation")])
+    monkeypatch.setattr("examples.wos_client.create_client", lambda **kwargs: offline_client(respond))
+    factory = (lambda: offline_client(respond, timeout=0.25)) if injected else None
+    with pytest.raises(httpx.ReadTimeout):
+        asyncio.run(main(client_factory=factory, config_path=path))
+    event, recommendation = (call.args[0] for call in respond.await_args_list)
+    assert (event.url.path, recommendation.url.path) == ("/v1/events", "/v1/recommendations")
+    assert recommendation.extensions["timeout"] == httpx.Timeout(0.25 if injected else 5.0).as_dict()
 
 
 async def handle_request(server, request):
@@ -80,7 +92,7 @@ def offline_app(tmp_path):
     )
 
 
-def test_packaged_demo(tmp_path, offline_app):
+def test_packaged_demo(tmp_path, offline_app, monkeypatch):
     config_path, demo = documented_config(tmp_path)
     config, package = offline_app._real_config, offline_app._skill_package
     skill = demo["recommendation"]["skill"]
@@ -105,32 +117,27 @@ def test_packaged_demo(tmp_path, offline_app):
 
         if path == "/v1/events":
             mapping = package.mapping_for_event(body["event_type"])
-            assert mapping is not None
-            assert mapping.skill == skill
-            assert mapping.output_path
-            ticket = read_path(body, mapping.input_path)
-            label = read_path(body, mapping.output_path)
+            assert mapping is not None and mapping.skill == skill and mapping.output_path
+            ticket, label = read_path(body, mapping.input_path), read_path(body, mapping.output_path)
             assert isinstance(ticket, dict) and isinstance(label, dict)
             assert isinstance(ticket["text"], str) and ticket["text"].strip()
             assert label["category"] and label["priority"]
             assert result["mapped"] is True
             (example,) = offline_app._training_data_store.iter_training_examples(skill)
             assert example.task_type == mapping.skill
-            assert json.loads(example.input) == ticket
-            assert json.loads(example.output) == label
+            assert (json.loads(example.input), json.loads(example.output)) == (ticket, label)
         elif path == "/v1/recommendations":
             assert body.get("request_id") != recommendation_id
-            assert result["recommendation_id"] == recommendation_id
-            assert result["skill_name"] == skill
+            assert (result["recommendation_id"], result["skill_name"]) == (recommendation_id, skill)
         elif path == "/v1/feedback":
             assert result == {"status": "recorded", "match_score": 1.0}
         elif path == "/v1/skills":
             assert skill in {item["name"] for item in result["skills"]}
         return response
 
-    with patch("apprentice.wos_handler.uuid") as ids:
-        ids.uuid4.return_value = recommendation_id
-        assert run_demo(config_path, respond) == 0
+    monkeypatch.setattr("apprentice.wos_handler.uuid", SimpleNamespace(uuid4=lambda: recommendation_id))
+    monkeypatch.setattr("examples.wos_client.create_client", lambda **kwargs: offline_client(respond))
+    assert asyncio.run(main(config_path=config_path)) == 0
     feedback = {"request_id": recommendation_id, "skill": skill, "feedback_type": "accept"}
     assert calls == [
         ("POST", "/v1/events", demo["event"]),
@@ -162,12 +169,13 @@ class TestClientConfig(unittest.TestCase):
         client.post.side_effect = [ok, httpx.Response(200, json={"recommendation_id": "choice-5"}), ok]
         client.get.return_value = httpx.Response(200, json=[])
         run_script(module, *args)
+        self.assertNotIn("timeout", module.AsyncClient.call_args.kwargs)
         self.assertEqual(module.AsyncClient.call_args.kwargs.get("transport") is not None, bool(args))
-        paths = [call.args[0] for call in client.post.await_args_list]
-        self.assertEqual(paths, ["/v1/events", "/v1/recommendations", "/v1/feedback"])
-        self.assertEqual(client.post.await_args_list[1].kwargs["timeout"][1], 180.0)
+        posts = client.post.await_args_list
+        self.assertEqual([call.args[0] for call in posts], ["/v1/events", "/v1/recommendations", "/v1/feedback"])
+        self.assertEqual(posts[1].kwargs.get("timeout", "default"), (5, 180, 5, 5) if args else "default")
         client.get.assert_awaited_once_with("/v1/skills")
-        return [call.kwargs["json"] for call in client.post.await_args_list]
+        return [call.kwargs["json"] for call in posts]
 
     def test_no_options_keep_the_chat_demo(self):
         event, request, feedback = self.run_cli()
@@ -178,19 +186,16 @@ class TestClientConfig(unittest.TestCase):
 
     def test_cli_uses_the_documented_config(self):
         path, demo = documented_config(Path(self.enterContext(TemporaryDirectory())))
-        event, request, feedback = self.run_cli("--config", str(path))
-        self.assertEqual(event, demo["event"])
-        self.assertEqual(request, demo["recommendation"])
-        self.assertEqual(feedback, {"skill": request["skill"], "request_id": "choice-5", "feedback_type": "accept"})
+        feedback = {"skill": demo["recommendation"]["skill"], "request_id": "choice-5", "feedback_type": "accept"}
+        self.assertEqual(self.run_cli("--config", str(path)), [demo["event"], demo["recommendation"], feedback])
 
     def test_cli_forwards_other_request_bodies(self):
         event = {"event_type": "color.selected", "payload": {"color": "blue"}}
         request = {"skill": "name_color", "context": {"rgb": [0, 0, 255]}, "request_id": "input-3"}
         path = Path(self.enterContext(TemporaryDirectory())) / "requests.json"
         path.write_text(json.dumps({"event": event, "recommendation": request}), encoding="utf-8")
-        bodies = self.run_cli("--config", str(path))
         feedback = {"request_id": "choice-5", "skill": "name_color", "feedback_type": "accept"}
-        self.assertEqual(bodies, [event, request, feedback])
+        self.assertEqual(self.run_cli("--config", str(path)), [event, request, feedback])
 
     def test_cli_tokenizes_event_and_context_before_sending(self):
         path, demo = documented_config(Path(self.enterContext(TemporaryDirectory())))
@@ -216,31 +221,23 @@ class TestClientConfig(unittest.TestCase):
                 httpx.AsyncClient.assert_not_called()
 
     def test_local_transport_writes_headers_and_json_together(self):
-        httpx = SimpleNamespace(AsyncBaseTransport=object, AsyncClient=Mock(), Response=Mock())
+        payload = '{"skill":"demo","context":{"text":"Café"}}'.encode("utf-8")
         request = SimpleNamespace(
-            method="POST",
-            url=SimpleNamespace(host="localhost", port=8710, raw_path=b"/v1/recommendations"),
-            headers={"Content-Type": "application/json"},
-            content='{"skill":"demo","context":{"text":"Café"}}'.encode("utf-8"),
-            extensions={"timeout": {"connect": 5.0, "read": 180.0}},
+            method="POST", url=httpx.URL("http://localhost:8710/v1/recommendations"), content=payload,
+            headers={"Content-Type": "application/json"}, extensions={"timeout": {"connect": 5.0, "read": 180.0}},
         )
         sock = Mock()
-        sock.makefile.return_value = io.BytesIO(
-            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
-        )
-        with patch.dict("sys.modules", {"httpx": httpx}), patch("socket.create_connection", return_value=sock):
+        sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 503 Busy\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+        with patch("httpx.AsyncClient") as factory, patch("socket.create_connection", return_value=sock):
             create_client(local_demo=True)
-            transport = httpx.AsyncClient.call_args.kwargs["transport"]
-            asyncio.run(transport.handle_async_request(request))
-
+            response = asyncio.run(factory.call_args.kwargs["transport"].handle_async_request(request))
         sock.sendall.assert_called_once()
         headers, body = sock.sendall.call_args.args[0].split(b"\r\n\r\n", 1)
         self.assertTrue(headers.startswith(b"POST /v1/recommendations HTTP/1.1\r\n"))
-        self.assertIn(f"Content-Length: {len(request.content)}".encode(), headers)
-        self.assertEqual(body, request.content)
+        self.assertIn(f"Content-Length: {len(payload)}".encode(), headers)
+        self.assertEqual(body, payload)
         sock.settimeout.assert_called_once_with(180.0)
-        self.assertEqual(httpx.Response.call_args.args, (503,))
-        self.assertEqual(httpx.Response.call_args.kwargs["content"], b"busy")
+        self.assertEqual((response.status_code, response.content), (503, b"busy"))
         sock.close.assert_called_once()
 
     def test_invalid_config_sends_no_requests(self):
@@ -278,22 +275,25 @@ def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback, messa
     address, recipient = "demo@example.invalid", "copy@example.invalid"
     fields = {name: f"synthetic-{name}" for name in offline_app._real_config.pii.sensitive_fields}
     phone_keys = ("phone", "contact.phone", "Phone", "contact.PHONE", "phone_number", "mobile", "telephone")
-    fields.update(dict.fromkeys(phone_keys, phone), secret="synthetic-secret")
-    metadata = {**fields, "recipients": {recipient: "cc"}, "contact": {"PhOnE": phone, "attempts": 2}}
+    fields.update(dict.fromkeys((*phone_keys, "phone-number", "Phone Number"), phone), secret="synthetic-secret")
+    contact = {"PhOnE": phone, "phoneNumber": phone, "attempts": 2}
+    metadata = {**fields, "recipients": {recipient: "cc"}, "contact": contact}
     suffix = message.format(callback) if callback else ""
     ticket = {"metadata": metadata, "text": f"How do I change the sign-in address {address}?{suffix}"}
     demo["event"]["payload"]["input"] = demo["recommendation"]["context"] = ticket
     path.write_text(json.dumps(demo, ensure_ascii=False), encoding="utf-8")
     server = ApprenticeServer(offline_app)
-    assert run_demo(path, lambda request: handle_request(server, request)) == 0
+    client = offline_client(lambda request: handle_request(server, request))
+    assert asyncio.run(main(client_factory=lambda: client, config_path=path)) == 0
     (example,) = offline_app._training_data_store.iter_training_examples(demo["recommendation"]["skill"])
     assert all(str(value) not in example.input for value in (address, phone, callback) if value is not None)
     stored = json.loads(example.input)
-    assert stored["metadata"].keys() == metadata.keys()
-    assert stored["metadata"]["contact"] == {"PhOnE": stored["metadata"]["phone"], "attempts": 2}
-    assert stored["metadata"]["recipients"] == {TokenRegistry().tokenize(recipient, "email"): "cc"}
-    assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", stored["metadata"][name]) for name in fields)
+    meta = stored["metadata"]
+    assert meta.keys() == metadata.keys()
+    assert meta["contact"] == {"PhOnE": meta["phone"], "phoneNumber": meta["phone"], "attempts": 2}
+    assert meta["recipients"] == {TokenRegistry().tokenize(recipient, "email"): "cc"}
+    assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", meta[name]) for name in fields)
     if callback:
-        token = stored["metadata"]["phone"] if callback == phone else TokenRegistry().tokenize(callback, "phone")
+        token = meta["phone"] if callback == phone else TokenRegistry().tokenize(callback, "phone")
         assert stored["text"].endswith(message.format(token))
     offline_app.run.assert_awaited_once_with(demo["recommendation"]["skill"], stored)

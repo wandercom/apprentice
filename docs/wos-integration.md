@@ -70,10 +70,12 @@ mapped fields directly, so the client tokenizes the event data and recommendatio
 context before sending them. It combines Apprentice's default sensitive field
 names with `pii.sensitive_fields` from the `apprentice.yaml` beside the script.
 
-Field names are matched case-insensitively. For example, the client masks
-strings and JSON numbers under `phone`, `phone_number`, `mobile` and `telephone`.
-It preserves the spelling and structure of both a dotted key like `contact.PHONE`
-and a nested object like `{"contact": {"Phone": 2025550142}}`.
+When matching sensitive field names, the client ignores case, underscores,
+hyphens and whitespace. It masks strings and JSON numbers under `phone`,
+`phone_number`, `phoneNumber`, `mobile` and `telephone`. It preserves the spelling
+and structure of both a dotted key like `contact.PHONE` and a nested object like
+`{"contact": {"phoneNumber": 2025550142}}`.
+
 In ticket text, it replaces callbacks such as `12025550142`, `+44 20 7946 0142`
 and `+1 (202) 555-0142x17` with one token each, including any extension.
 In `请回电12025550142。`, for example, it masks the number and keeps the
@@ -121,8 +123,11 @@ python examples/wos_client.py --config wos-demo.json
 ```
 
 Look for `'mapped': True` in the event response. HTTP 200 alone can also mean
-the package had no matching event. The client allows up to 180 seconds for
-the recommendation response to account for inference and provider retries.
+the package had no matching event. With `--config`, the built-in client allows
+180 seconds to read the recommendation response so the provider can retry.
+Without options, the client keeps HTTPX's default timeouts. If you pass a
+`client_factory` to `main()`, its timeouts apply with or without a config file.
+
 After a successful recommendation, it sends one `accept` for the configured
 skill using the returned `recommendation_id` as the feedback `request_id`.
 Look for `'status': 'recorded'` and `'match_score': 1.0`, followed by the

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 from collections.abc import Callable
 from contextlib import closing
@@ -82,6 +83,11 @@ def create_client(*, local_demo: bool = False) -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS, transport=transport)
 
 
+def _field_key(path: str) -> str:
+    """Match phoneNumber and phone_number alike without losing path boundaries."""
+    return re.sub(r"[\s_-]+", "", path).casefold()
+
+
 def _sensitive_fields(sample: Path) -> set[str]:
     """Read the sample's PII policy without resolving provider credentials."""
     import yaml
@@ -96,7 +102,7 @@ def _sensitive_fields(sample: Path) -> set[str]:
     except (KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
         raise ValueError(f"invalid pii section in {sample.name}") from exc
     defaults = FieldHeuristicStrategy.DEFAULT_SENSITIVE_FIELDS.union(PIITokenizerConfig().sensitive_fields)
-    return {field.lower() for field in defaults.union(pii.sensitive_fields)}
+    return {_field_key(field) for field in defaults.union(pii.sensitive_fields)}
 
 
 def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict, dict]:
@@ -110,7 +116,7 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
     def prepare(value: Any, path: str = "") -> Any:
         # The tokenizer matches exact paths and only replaces strings. Keep
         # the original key spelling after matching a full path or leaf name.
-        normalized = path.lower()
+        normalized = _field_key(path)
         if normalized in fields or normalized.rsplit(".", 1)[-1] in fields:
             sensitive_paths.add(path)
             if value is not None and not isinstance(value, str):
@@ -233,9 +239,12 @@ async def main(
         event_ok = report_response("Event", event_resp, output)
 
         # 2. Get a recommendation
-        # Allow four 30-second model attempts plus backoff. Keep the other
-        # HTTPX timeouts short (connect, read, write, pool).
-        rec_resp = await client.post("/v1/recommendations", json=request, timeout=(5.0, 180.0, 5.0, 5.0))
+        # Only the built-in configured demo needs four model attempts plus backoff.
+        # Leave the chat demo and any injected client's timeout policy intact.
+        options = {}
+        if config_path is not None and client_factory is None:
+            options["timeout"] = (5.0, 180.0, 5.0, 5.0)
+        rec_resp = await client.post("/v1/recommendations", json=request, **options)
         if not 200 <= rec_resp.status_code < 300:
             write_message(output, f"Recommendation failed: {rec_resp.status_code}")
             return 1
