@@ -128,8 +128,7 @@ async def test_connection_failure_preserves_detail(error_type, message, task_cou
     ],
 )
 async def test_timeout_without_message(error, task_count, limit):
-    result = await deliver(raising(error), task_count=task_count, timeout_seconds=limit)
-    assert_timeout(result, limit)
+    assert_timeout(await deliver(raising(error), task_count=task_count, timeout_seconds=limit), limit)
 
 
 @pytest.mark.asyncio
