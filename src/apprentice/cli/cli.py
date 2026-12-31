@@ -142,12 +142,8 @@ def parse_args(argv: list[str]) -> ParsedArgs:
         default="./apprentice.yaml",
         help="Path to config file (default: ./apprentice.yaml)"
     )
-    parser.add_argument(
-        "--json",
-        dest="json_mode",
-        action="store_true",
-        help="Output JSON instead of human-readable format"
-    )
+    json_help = "Output JSON instead of human-readable format"
+    parser.add_argument("--json", dest="json_mode", action="store_true", help=json_help)
     parser.add_argument(
         "-v",
         dest="verbose",
@@ -222,6 +218,9 @@ def parse_args(argv: list[str]) -> ParsedArgs:
     package_parser = subparsers.add_parser("package", help="Validate, inspect, or diff skill packages")
     package_parser.add_argument("action", choices=["validate", "inspect", "diff"], help="Package operation")
     package_parser.add_argument("path", help="Path to skill package YAML")
+    # Preserve a leading --json when it isn't repeated on the package command.
+    package_parser.add_argument("--json", dest="json_mode", action="store_true",
+                                default=argparse.SUPPRESS, help=json_help)
     package_parser.add_argument("--overlay", dest="package_overlays", action="append", default=[],
                                 help="Overlay YAML path; may be repeated")
     package_parser.add_argument("--environment", dest="package_environment", default=None,
