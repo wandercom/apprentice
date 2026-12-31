@@ -784,11 +784,9 @@ def execute_pii_evaluate(pii_evaluate_args: PIIEvaluateArgs) -> int:
 
 
 def execute_ingest(ingest_args: IngestArgs, config_path: str) -> dict:
-    """
-    Execute the 'ingest' subcommand.
+    """Parse the entire JSONL or CSV batch before appending any training examples.
 
-    Reads a JSONL or CSV file and bulk-loads training examples into the store.
-    Does not require a full Apprentice instance — only the training data store.
+    Only the training data store is needed for this command.
     """
     import csv as csv_mod
     from apprentice.training_data_store import (
@@ -842,19 +840,21 @@ def execute_ingest(ingest_args: IngestArgs, config_path: str) -> dict:
                     metadata=row.get("metadata", {}),
                 ))
     elif fmt == "csv":
-        with open(file_path, "r", encoding="utf-8") as f:
-            reader = csv_mod.DictReader(f)
-            for line_num, row in enumerate(reader, 2):
-                task = ingest_args.task or row.get("task_type", "")
-                if not task:
-                    raise ValueError(f"Row {line_num}: missing task_type (use --task to set)")
-                examples.append(TrainingExample(
-                    input=row["input"],
-                    output=row["output"],
-                    task_type=task,
-                    timestamp=row.get("timestamp", now),
-                    metadata=json.loads(row["metadata"]) if row.get("metadata") else {},
-                ))
+        with open(file_path, "r", encoding="utf-8", newline="") as f:
+            try:
+                for line_num, row in enumerate(csv_mod.DictReader(f, strict=True), 2):
+                    task = ingest_args.task or row.get("task_type", "")
+                    if not task:
+                        raise ValueError(f"Row {line_num}: missing task_type (use --task to set)")
+                    examples.append(TrainingExample(
+                        input=row["input"],
+                        output=row["output"],
+                        task_type=task,
+                        timestamp=row.get("timestamp", now),
+                        metadata=json.loads(row["metadata"]) if row.get("metadata") else {},
+                    ))
+            except csv_mod.Error as e:
+                raise ValueError(f"CSV parse error in {file_path.name}: {e}") from e
 
     if not examples:
         return {"status": "empty", "count": 0, "message": "No examples found in file"}
