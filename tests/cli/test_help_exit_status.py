@@ -14,16 +14,19 @@ def isolated_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "signal", None)
 
 
+@pytest.mark.parametrize("columns", ["24", "80"])
 @pytest.mark.parametrize("flag", ["-h", "--help"])
 @pytest.mark.parametrize("command", [pytest.param("", id="root")] + [cmd.value for cmd in cli.SubcommandName])
-def test_help_succeeds_without_config(command, flag, capsys):
+def test_help_succeeds_without_config(command, flag, columns, monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", columns)
     argv = [command, flag] if command else [flag]
     with patch.object(cli, "load_config") as load_config:
         assert cli.main(argv) == 0
 
     load_config.assert_not_called()
     output = capsys.readouterr()
-    assert output.out.startswith(f"usage: apprentice {command}")
+    program = f"apprentice {command}" if command else "apprentice"
+    assert output.out.startswith((f"usage: {program} ", f"usage: {program}\n"))
     assert "--help" in output.out
     assert output.err == ""
 
