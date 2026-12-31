@@ -69,13 +69,16 @@ valid Unicode before sending either request. The packaged event handler stores
 mapped fields directly, so the client tokenizes the event data and recommendation
 context before sending them. It adds `pii.sensitive_fields` from the
 `apprentice.yaml` beside the script to Apprentice's default protections.
-For example, the client tokenizes strings and JSON numbers under `phone` and
-`contact.phone`. It treats a callback such as `+1 (202) 555-0142x17` as one
-phone number, including the extension. It also scans JSON keys, so an email
-address used as a recipient key becomes a token and its value (such as `cc`)
-stays intact. If two keys in one object would become identical, the client
-rejects the file before sending anything. The event type, skill, request ID
-and original JSON file stay unchanged.
+
+The client masks strings and JSON numbers under `phone` and `contact.phone`.
+In ticket text, it replaces callbacks such as `12025550142`, `+44 20 7946 0142`
+and `+1 (202) 555-0142x17` with one token each, including any extension.
+These patterns cover common formats and can miss others.
+
+The client also scans JSON keys. An email address used as a recipient key
+becomes a token and its value (such as `cc`) stays intact. If two keys in one
+object would become identical, the client rejects the file before sending
+anything. The event type, skill, request ID and original JSON file stay unchanged.
 
 ```json
 {

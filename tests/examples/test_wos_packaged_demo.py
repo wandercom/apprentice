@@ -268,10 +268,10 @@ class TestClientConfig(unittest.TestCase):
         factory.assert_not_called()
 
 
-@pytest.mark.parametrize("phone", ["+1 (202) 555-0142", 2025550142])
+@pytest.mark.parametrize("phone", ["+1 (202) 555-0142", 2025550142, "12025550142", "+44 20 7946 0142"])
 @pytest.mark.parametrize("callback", [
     None, "+1 (202) 555-0142", "(202) 555-0142", "202 555 0142", "202-555-0142",
-    "+1 (202) 555-0142x17", "2025550142X17", "202-555-0142 ext. 17",
+    "+1 (202) 555-0142x17", "2025550142X17", "202-555-0142 ext. 17", "12025550142", "+44 20 7946 0142",
 ])
 def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback):
     path, demo = documented_config(tmp_path)
@@ -296,4 +296,4 @@ def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback):
         assert stored["text"].endswith(f' Please call {stored["metadata"]["phone"]}.')
     elif callback:
         assert re.search(r" Please call <PII:phone:[0-9a-f]+>\.$", stored["text"])
-    assert offline_app.run.await_args.args[1] == stored
+    offline_app.run.assert_awaited_once_with(demo["recommendation"]["skill"], stored)

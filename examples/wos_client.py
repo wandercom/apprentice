@@ -129,12 +129,13 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
         task_name=request["skill"],
         input_data=data,
     )
-    # Replace the built-in phone matcher so it can't consume the base number
-    # before the extended pattern can include its country code and extension.
-    phone_pattern = (
-        r"(?<!\w)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}"
-        r"(?:\s*(?i:x|ext(?:ension)?\.?|#)\s*\d+)?\b"
-    )
+    # International numbers can group digits differently. Without a plus,
+    # also recognize a leading 1 before the area code, even without a space.
+    international = r"\+\d(?:[\s.-]?\d){7,14}"
+    grouped = r"(?:(?:\+\d{1,3}|1)[\s.-]?)?(?:\(\d{2,4}\)|\d{3})[\s.-]?\d{3,4}[\s.-]?\d{4}"
+    extension = r"(?:\s*(?i:x|ext(?:ension)?\.?|#)\s*\d+)?"
+    # Match the entire callback before the built-in matcher can split it.
+    phone_pattern = rf"(?<!\w)(?:{international}|{grouped}){extension}\b"
     policy = PIITokenizerConfig(
         enabled_entity_types=[kind for kind in PIITokenizerConfig().enabled_entity_types if kind != "phone"],
         sensitive_fields=sorted(fields),
