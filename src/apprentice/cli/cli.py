@@ -504,20 +504,21 @@ async def execute_run(apprentice: Any, run_args: RunArgs) -> RunResult:
         )
 
 
-async def execute_status(apprentice: Any, status_args: StatusArgs) -> StatusResult:
-    """
-    Execute the 'status' subcommand.
+def _is_local_primary(phase_name: str) -> bool:
+    return phase_name in ("supervised", "autonomous")
 
-    Calls Apprentice.status_all() and maps ConfidenceSnapshot to CLI models.
-    """
+
+async def execute_status(apprentice: Any, status_args: StatusArgs) -> StatusResult:
+    """Map Apprentice.status_all() confidence snapshots to CLI task entries."""
     snapshots = await apprentice.status_all()
 
     tasks = []
     for snap in snapshots:
+        phase_name = snap.phase.value if hasattr(snap.phase, "value") else str(snap.phase)
         phase = PhaseInfo(
-            phase_name=snap.phase.value if hasattr(snap.phase, 'value') else str(snap.phase),
+            phase_name=phase_name,
             confidence_score=snap.confidence_score,
-            is_local_primary=snap.local_model_available,
+            is_local_primary=_is_local_primary(phase_name),
         )
         budget = BudgetInfo(
             budget_limit=snap.budget_used_usd + snap.budget_remaining_usd,
@@ -568,11 +569,10 @@ async def execute_report(
             phase_value = entry.phase.phase_name
         else:
             phase_value = entry.phase.value if hasattr(entry.phase, "value") else str(entry.phase)
-        is_local = phase_value in ("supervised", "autonomous")
         phase = PhaseInfo(
             phase_name=phase_value,
             confidence_score=getattr(entry, "confidence_score", getattr(entry.phase, "confidence_score", 0.0)),
-            is_local_primary=getattr(entry.phase, "is_local_primary", is_local),
+            is_local_primary=getattr(entry.phase, "is_local_primary", _is_local_primary(phase_value)),
         )
         budget_obj = getattr(entry, "budget", None)
         if budget_obj is not None:
