@@ -1,0 +1,43 @@
+# A local model that must earn each category before it may answer it.
+# Run it: apprentice --config examples/stand_in.yaml serve --port 8787
+
+provider:
+  api_base_url: https://api.anthropic.com
+  api_key: "env:ANTHROPIC_API_KEY"
+  model: "claude-sonnet-4-5-20250929"
+
+local_model: {endpoint: "http://localhost:11434", model_name: "llama3.1:8b"}
+
+tasks:
+  - task_name: classify_ticket
+    prompt_template: 'Classify this ticket. Return JSON with a "category" string. Ticket: {text}'
+    input_schema: [{name: text, type: string}]
+    output_schema: [{name: category, type: string}]
+    evaluators:
+      - type: exact_match
+        match_fields: [{name: category}]
+    min_training_examples: 50
+    thresholds: {local_ready: 0.70, local_only: 0.85}
+
+budget:
+  max_daily_cost_usd: 10.00
+  max_monthly_cost_usd: 150.00
+  cost_per_input_token: 0.000003
+  cost_per_output_token: 0.000015
+  on_exhausted: stop
+
+stand_in:
+  kind_field: category
+  match_fields: [category]
+  mark: 0.98
+  risk: 0.05
+  check_share: 0.10
+  agreed_share: 0.10
+  max_waiting: 5
+  good_for_days: 90
+  in_front: ""
+  record_path: .apprentice/stand_in.jsonl
+
+finetuning: {backend: local_lora, model_base: "llama3.1:8b"}
+audit: {log_path: .apprentice/audit.log}
+training_data: {storage_dir: .apprentice/training_data/}

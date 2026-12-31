@@ -6,6 +6,7 @@ and returns a fully wired Apprentice instance.
 """
 
 import os
+import random
 import time
 import uuid
 from datetime import datetime, timezone
@@ -318,6 +319,7 @@ async def build_from_config(config_path: str) -> Any:
     from apprentice.remote_api_client import RemoteClientConfig, ProviderName, create_remote_client
     from apprentice.router import RequestRouter, RouterConfig
     from apprentice.sampling_scheduler import AdaptiveSamplingScheduler, SamplingSchedulerConfig
+    from apprentice.stand_in import StandInGate, StandInRules
     from apprentice.task_registry import (
         TaskConfig as TRTaskConfig,
         ConfidenceThresholds as TRThresholds,
@@ -577,8 +579,17 @@ async def build_from_config(config_path: str) -> Any:
         confidence_engine, [t.task_name for t in cfg.tasks], tds, ollama_client,
     )
     sampling_adapter = RouterSamplingAdapter(sampling_scheduler, confidence_adapter, budget_adapter)
+    # Opt-in: the local model earns requests one kind at a time.
+    stand_in = None
+    if cfg.stand_in is not None:
+        stand_in = StandInGate(
+            StandInRules(**cfg.stand_in.model_dump(exclude={"record_path"})),
+            record_path=Path(cfg.stand_in.record_path),
+            costly_model=cfg.provider.model,
+            rng=random.SystemRandom(),
+        )
     router = RequestRouter(
-        config=RouterConfig(),
+        config=RouterConfig(stop_when_exhausted=cfg.budget.on_exhausted == "stop"),
         budget_manager=budget_adapter,
         confidence_engine=confidence_adapter,
         sampling_scheduler=sampling_adapter,
@@ -586,6 +597,7 @@ async def build_from_config(config_path: str) -> Any:
         remote_model_backend=RouterRemoteAdapter(remote_client, require_pii_guard=True),
         training_data_collector=RouterTrainingAdapter(tds),
         audit_logger=RouterAuditAdapter(audit_logger),
+        stand_in=stand_in,
     )
 
     # (13) Build Apprentice
@@ -642,6 +654,7 @@ async def build_from_config(config_path: str) -> Any:
     )
 
     # Attach extra components for serve daemon access
+    apprentice.stand_in = stand_in
     apprentice._ft_orchestrator = ft_orchestrator
     apprentice._ft_version_store = ft_version_store
     apprentice._model_validator = model_validator

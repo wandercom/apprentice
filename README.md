@@ -210,6 +210,39 @@ To start the HTTP server locally, run `apprentice --config apprentice.yaml serve
 
 See [`examples/apprentice.yaml`](examples/apprentice.yaml) for more options.
 
+### Making the local model earn its work
+
+By default the local model is scored on how often it agrees with the remote one, and it answers when the budget runs out, whether or not it has earned that. Two settings change this:
+
+- **`budget.on_exhausted: stop`** refuses the request when the money runs out, instead of using a local model that hasn't earned it.
+- **`stand_in`** makes the local model earn each kind of request apart, for one exact version, by passing an exam on cases that a person or an outside record has settled. Neither model may settle a case. Everything it hasn't earned goes to the remote model.
+
+```yaml
+budget: {..., on_exhausted: stop}
+
+stand_in:
+  kind_field: category   # the output field that names the kind of request
+  match_fields: [category]
+  mark: 0.98             # it must be right at least this often...
+  risk: 0.05             # ...with this much chance of being fooled
+  check_share: 0.10      # requests that both models still answer
+```
+
+```python
+from apprentice.factory import build_from_config
+from apprentice.stand_in import ExamCase
+
+app = await build_from_config("examples/stand_in.yaml")
+gate = app.stand_in
+gate.exam("classify_ticket", "llama3.1:8b", [ExamCase("t-1", "billing", True), ...], settled_by="support team")
+gate.report("classify_ticket", "llama3.1:8b")   # each kind, its mistakes and what waits to be settled
+gate.settle(request_id, stand_in_right=False, settled_by="support team")
+```
+
+With `mark: 0.98`, a kind needs 183 settled cases with no mistake to pass on the first try, and more on each later try. One settled mistake takes the kind back at once. When both models answer and differ, the remote answer goes out and the case waits for somebody to settle it; so do some of the cases where they agree, since they can be wrong together. A kind with too many unsettled cases pauses, and a pass expires after 90 days. If a faster path starts answering ahead of the local model, name it in `in_front`: the easy requests are gone, so every kind must pass again on what's left.
+
+Exams and settling are Python calls for now; the HTTP server has no route for them. The record is an append-only file, `.apprentice/stand_in.jsonl`. [`examples/stand_in.yaml`](examples/stand_in.yaml) is a complete configuration.
+
 ### External Skill Packages
 
 Keep private packages in your host application or deployment directory. See [`examples/skill-package.yaml`](examples/skill-package.yaml) for how to define skills, actions, constraints, tools, evaluators, and event mappings. Reference the package and any overlays in your launch configuration.
