@@ -1,8 +1,4 @@
-"""Fine-tune with Unsloth QLoRA, merge adapters and upload GGUF and metrics to GCS.
-
-KubernetesLoRABackend configures this job via environment variables.
-Exit codes are 1 (general), 2 (GCS), 3 (training, including invalid results) and 4 (conversion).
-"""
+"""QLoRA trainer for KubernetesLoRABackend. Exit codes: 1 general, 2 GCS, 3 training, 4 conversion."""
 
 import errno
 import json
@@ -63,10 +59,20 @@ def _retry(fn, retries=3, base_delay=2.0, operation="operation", *, destination=
             time.sleep(delay)
 
 
+def _report_error(context: str, error: Exception) -> None:
+    with suppress(Exception):  # A failed buffered flush at shutdown would override the exit code with 120.
+        message = f"[trainer] {context}: {error}\n"
+        try:
+            fd = sys.stderr.fileno()
+        except (AttributeError, OSError):
+            sys.stderr.write(message)
+        else:
+            os.write(fd, message.encode("utf-8", "backslashreplace"))
+
+
 def _warn_cleanup(path: Path, error: Exception) -> None:
     if not isinstance(error, FileNotFoundError):
-        with suppress(Exception):  # A broken stderr must not interrupt uploads.
-            print(f"[trainer] Warning: cleanup of {path} failed: {error}", file=sys.stderr)
+        _report_error(f"Warning: cleanup of {path} failed", error)
 
 
 def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
@@ -82,7 +88,7 @@ def _cleanup_work_dir(work_dir: Path, *, required: bool = False) -> None:
 
 
 def _fatal(error: Exception, code: int) -> None:
-    print(f"[trainer] FATAL: {type(error).__name__}: {error}", file=sys.stderr)
+    _report_error(f"FATAL: {type(error).__name__}", error)
     sys.exit(code)
 
 
@@ -98,8 +104,7 @@ def main(*, exit_on_error: bool = False) -> None:
     def retry_storage(fn, **kwargs):
         return run_operation(EXIT_GCS_ERROR, lambda: _retry(fn, **kwargs))
 
-    required_vars = ["GCS_BUCKET", "GCS_PREFIX", "RUN_ID"]
-    for var in required_vars:
+    for var in ("GCS_BUCKET", "GCS_PREFIX", "RUN_ID"):
         if not os.environ.get(var, "").strip():
             print(f"[trainer] FATAL: Required environment variable {var} is not set", file=sys.stderr)
             sys.exit(1)
@@ -150,12 +155,9 @@ def main(*, exit_on_error: bool = False) -> None:
         gcs_client = retry_storage(storage.Client, operation="GCS client init")
         bucket = gcs_client.bucket(gcs_bucket)
         blob = bucket.blob(gcs_data_blob)
-
         retry_storage(
-            lambda: _download(blob, str(data_path)),
-            destination=str(data_path), exit_on_error=exit_on_error,
-            base_delay=5.0,
-            operation=f"GCS download gs://{gcs_bucket}/{gcs_data_blob}",
+            lambda: _download(blob, str(data_path)), destination=str(data_path), exit_on_error=exit_on_error,
+            base_delay=5.0, operation=f"GCS download gs://{gcs_bucket}/{gcs_data_blob}",
         )
 
         examples = []
@@ -273,16 +275,14 @@ def main(*, exit_on_error: bool = False) -> None:
         gguf_blob = bucket.blob(gcs_gguf_blob)
         retry_storage(
             lambda: gguf_blob.upload_from_filename(str(gguf_path)),
-            base_delay=10.0,
-            operation=f"GCS upload GGUF ({gguf_size / 1024 / 1024:.1f} MB)",
+            base_delay=10.0, operation=f"GCS upload GGUF ({gguf_size / 1024 / 1024:.1f} MB)",
         )
 
         print("[trainer] Uploading metrics to GCS...")
         metrics_blob = bucket.blob(gcs_metrics_blob)
         retry_storage(
             lambda: metrics_blob.upload_from_filename(str(metrics_path)),
-            base_delay=5.0,
-            operation="GCS upload metrics",
+            base_delay=5.0, operation="GCS upload metrics",
         )
 
         print(f"[trainer] Done. Artifacts at gs://{gcs_bucket}/{gcs_prefix}/{run_id}/")
