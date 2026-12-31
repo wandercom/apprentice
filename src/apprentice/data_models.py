@@ -110,15 +110,17 @@ class ConfidenceSnapshot(BaseModel):
     @field_validator("last_updated", mode="wrap")
     def _parse_last_updated(cls, value: Any, parse: ValidatorFunctionWrapHandler, info: ValidationInfo) -> datetime:
         try:
-            if isinstance(value, str) and info.mode != "python":
-                value = cls._timestamp_adapter.validate_json(json.dumps(value), strict=True)
             return parse(value)
-        except PydanticValidationError as exc:  # Never retry a strict Python type error.
-            if isinstance(value, str) and exc.errors()[0]["type"] in {"datetime_parsing", "datetime_from_date_parsing"}:
-                with suppress(ValueError):
-                    parsed = datetime.fromisoformat(value)
-                    if cls.serialize_last_updated(parsed) == value:  # Only the exact overflow fallback.
-                        return parsed
+        except PydanticValidationError as exc:
+            type_error = exc.errors()[0]["type"] == "datetime_type"
+            if not isinstance(value, str) or (type_error and info.mode == "python"):
+                raise
+            with suppress(ValueError):
+                parsed = datetime.fromisoformat(value)
+                if cls.serialize_last_updated(parsed) == value:  # Only the exact overflow fallback.
+                    return parsed
+            if type_error:  # A strict wrap handler sees even JSON strings as Python str.
+                return parse(cls._timestamp_adapter.validate_json(json.dumps(value), strict=True))
             raise
 
     @field_validator("last_updated")

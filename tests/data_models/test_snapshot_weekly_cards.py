@@ -1,9 +1,11 @@
 """Offline JSON regression tests for independent weekly confidence snapshots."""
 
+import json
 from datetime import UTC, datetime, timedelta, timezone
 from random import Random
 
 import pytest
+from pydantic import ValidationError
 
 from src.data_models import ConfidenceSnapshot, Phase, deserialize_model, serialize_model
 
@@ -87,3 +89,21 @@ def test_weekly_cards(seed, round_trip):
             failures.append(f"{label} {expected.task_id} ({expected.last_updated.isoformat()}): {error}")
     if failures:
         pytest.fail("\n".join(failures))
+
+
+@pytest.mark.parametrize("strict, error_type", [(False, "datetime_from_date_parsing"), (True, "datetime_parsing")])
+def test_raw_offset_seconds_error_respects_json_strictness(strict, error_type):
+    timestamp = datetime.fromisoformat("2025-01-06T12:00:30+00:00:30")
+    fields = {
+        "task_id": "seed",
+        "score": 0.0,
+        "phase": Phase.PHASE_1_REMOTE_ONLY,
+        "sample_count": 0,
+        "threshold_phase2": 0.5,
+        "threshold_phase3": 0.75,
+        "last_updated": timestamp.isoformat(),
+    }
+    with pytest.raises(ValidationError) as caught:
+        ConfidenceSnapshot.model_validate_json(json.dumps(fields), strict=strict)
+
+    assert [(e["loc"], e["type"]) for e in caught.value.errors()] == [(("last_updated",), error_type)]
