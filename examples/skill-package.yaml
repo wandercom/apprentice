@@ -49,14 +49,14 @@ skills:
         required: true
         modality: text
       - name: metadata
-        type: object
+        type: string
         required: false
     outputs:
       - name: category
         type: string
         required: true
       - name: priority
-        type: integer
+        type: string
         required: true
     outcomes:
       - name: correctly_classified
@@ -84,7 +84,7 @@ skills:
             type: string
             required: true
           - name: priority
-            type: integer
+            type: string
             required: true
         outcomes: [correctly_classified, corrected_by_human]
         constraints: [no_customer_pii_in_training, has_ticket_text]
