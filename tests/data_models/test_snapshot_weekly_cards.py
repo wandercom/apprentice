@@ -1,11 +1,13 @@
 """Offline JSON regression tests for independent weekly confidence snapshots."""
 
+import json
 from datetime import UTC, datetime, timedelta, timezone
 from random import Random
 
 import pytest
+from pydantic import ValidationError
 
-from src.data_models import ConfidenceSnapshot, Phase, deserialize_model, serialize_model
+from src.data_models import ConfidenceSnapshot, Phase, deserialize_model, serialize_model, validate_model
 
 
 def _direct(card):
@@ -87,3 +89,48 @@ def test_weekly_cards(seed, round_trip):
             failures.append(f"{label} {expected.task_id} ({expected.last_updated.isoformat()}): {error}")
     if failures:
         pytest.fail("\n".join(failures))
+
+
+@pytest.fixture(
+    params=[
+        "0001-01-01T00:00:00+00:00:30",
+        "9999-12-31T23:59:59-00:00:30",
+        "0001-01-01T00:01:00+23:59:30",
+        "9999-12-31T23:58:59-23:59:30",
+        # No whole-minute offset can represent these instants within years 1–9999.
+        "0001-01-01T00:00:00+23:59:59",
+        "9999-12-31T23:59:59-23:59:59",
+        "0001-01-01T00:00:00+23:59:00.000001",
+        "9999-12-31T23:59:59.999999-23:59:00.000001",
+    ]
+)
+def boundary_snapshot(request):
+    return ConfidenceSnapshot(
+        task_id="seed",
+        score=0.0,
+        phase=Phase.PHASE_1_REMOTE_ONLY,
+        sample_count=0,
+        threshold_phase2=0.5,
+        threshold_phase3=0.75,
+        last_updated=datetime.fromisoformat(request.param),
+    )
+
+
+@pytest.mark.parametrize("round_trip", [_direct, _wrapped])
+def test_offset_seconds_at_datetime_limits(boundary_snapshot, round_trip):
+    # Aware equality compares instants even when astimezone(UTC) would overflow.
+    assert round_trip(boundary_snapshot) == boundary_snapshot
+
+
+def test_validate_decoded_boundary_snapshot(boundary_snapshot):
+    decoded = json.loads(serialize_model(boundary_snapshot))
+    assert validate_model(decoded, "ConfidenceSnapshot") == []
+
+
+def test_boundary_timestamp_string_rejected_by_constructor(boundary_snapshot):
+    # Keep the Python Phase enum so only the timestamp can fail strict validation.
+    fields = boundary_snapshot.model_dump()
+    fields["last_updated"] = json.loads(serialize_model(boundary_snapshot))["last_updated"]
+    with pytest.raises(ValidationError) as exc:
+        ConfidenceSnapshot(**fields)
+    assert [error["loc"] for error in exc.value.errors()] == [("last_updated",)]
