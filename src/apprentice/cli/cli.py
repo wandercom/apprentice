@@ -128,7 +128,7 @@ def parse_args(argv: list[str]) -> ParsedArgs:
     """
     Parse command-line arguments into structured ParsedArgs model.
 
-    Raises SystemExit on invalid arguments.
+    Raises SystemExit with status 0 for help or 2 for invalid arguments.
     """
     parser = argparse.ArgumentParser(
         prog="apprentice",
@@ -955,9 +955,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         try:
             args = parse_args(argv)
         except SystemExit as e:
-            # argparse raises SystemExit on error
-            # Exit code 2 for usage errors
-            return 2
+            return e.code if isinstance(e.code, int) else 2
 
         # Configure logging before any other work
         configure_logging(args.global_flags.verbose)
