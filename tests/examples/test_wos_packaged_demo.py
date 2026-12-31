@@ -8,6 +8,7 @@ import runpy
 import sys
 import unittest
 from contextlib import redirect_stderr
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -27,6 +28,13 @@ from examples.wos_client import _LocalConnection, create_client, main
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples"
+CONTACT = "contact@example.invalid"
+PHONES = ("+1 (202) 555-0142", 2025550142, "12025550142", "+44 20 7946 0142", 5550142)
+CALLBACKS = (
+    None, "+1 (202) 555-0142", "(202) 555-0142", "202 555 0142", "202-555-0142", "202‑555‑0142", "+44 (0)20 7946 0142",
+    "+1 (202) 555-0142x17", "2025550142X17", "202-555-0142 ext. 17", "12025550142", "+44 20 7946 0142",
+)
+REPEATED_PHONES = ("202‑555‑0142", 5550142, "5550142", "555.0142", "+44 (0)20 7946 0142")
 
 
 def documented_config(directory):
@@ -66,8 +74,7 @@ async def handle_request(server, request):
     reader = asyncio.StreamReader()
     reader.feed_data(connection.sock.sendall.call_args.args[0])
     reader.feed_eof()
-    writer = MagicMock(spec=asyncio.StreamWriter)
-    writer.get_extra_info.return_value = None
+    writer = MagicMock(spec=asyncio.StreamWriter, get_extra_info=Mock(return_value=None))
     await server._handle_connection(reader, writer)
     writer.write.assert_called_once()
     head, content = writer.write.call_args.args[0].split(b"\r\n\r\n", 1)
@@ -106,8 +113,7 @@ def test_packaged_demo(tmp_path, offline_app, monkeypatch):
         calls.append((request.method, path, body))
         if path == "/v1/recommendations":
             assert body["skill"] in {task.task_name for task in config.tasks}
-            text = body["context"]["text"]
-            assert isinstance(text, str) and text.strip()
+            assert isinstance(body["context"]["text"], str) and body["context"]["text"].strip()
             attempts = config.provider.max_retries + 1
             assert request.extensions["timeout"]["read"] > config.provider.timeout_seconds * attempts
 
@@ -199,8 +205,7 @@ class TestClientConfig(unittest.TestCase):
 
     def test_cli_tokenizes_event_and_context_before_sending(self):
         path, demo = documented_config(Path(self.enterContext(TemporaryDirectory())))
-        address = "contact@example.invalid"
-        ticket = {"text": address, "metadata": {"recipients": {address: "cc"}}}
+        ticket = {"text": CONTACT, "metadata": {"recipients": {CONTACT: "cc"}}}
         demo["event"]["payload"]["input"] = demo["recommendation"]["context"] = ticket
         path.write_text(json.dumps(demo), encoding="utf-8")
         event, request, _ = self.run_cli("--config", str(path))
@@ -243,8 +248,7 @@ class TestClientConfig(unittest.TestCase):
     def test_invalid_config_sends_no_requests(self):
         factory = Mock()
         path, demo = documented_config(Path(self.enterContext(TemporaryDirectory())))
-        address = "contact@example.invalid"
-        recipients = {address: "cc", TokenRegistry().tokenize(address, "email"): "to"}
+        recipients = {CONTACT: "cc", TokenRegistry().tokenize(CONTACT, "email"): "to"}
         demo["event"]["payload"]["input"]["metadata"] = {"recipients": recipients}
         for contents in (
             "{", "[]", "{}", json.dumps(demo),
@@ -258,27 +262,23 @@ class TestClientConfig(unittest.TestCase):
             with self.subTest(contents=contents):
                 messages = []
                 path.write_text(contents, encoding="utf-8")
-                result = asyncio.run(main(messages.append, factory, config_path=path))
-                self.assertEqual(result, 1)
+                self.assertEqual(asyncio.run(main(messages.append, factory, config_path=path)), 1)
                 self.assertIn("Invalid config", messages[-1])
         factory.assert_not_called()
 
 
-@pytest.mark.parametrize("phone", ["+1 (202) 555-0142", 2025550142, "12025550142", "+44 20 7946 0142", 5550142])
-@pytest.mark.parametrize("callback", [
-    None, "+1 (202) 555-0142", "(202) 555-0142", "202 555 0142", "202-555-0142",
-    "+1 (202) 555-0142x17", "2025550142X17", "202-555-0142 ext. 17", "12025550142", "+44 20 7946 0142",
-])
+@pytest.mark.parametrize("phone,callback", [*product(PHONES, CALLBACKS), *((p, str(p)) for p in REPEATED_PHONES)])
 @pytest.mark.parametrize("message", [" Please call {}.", "请回电{}。", "{}可以吗？", "请回电{}谢谢。"])
 def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback, message):
     path, demo = documented_config(tmp_path)
-    address, recipient = "demo@example.invalid", "copy@example.invalid"
+    recipients = ("copy@example.invalid", "回信@demo.invalid", "copy@demo.email", "copy@demo.name",
+                  "回信+tag@demo.name", "नमूना+tag@demo.name")
     fields = {name: f"synthetic-{name}" for name in offline_app._real_config.pii.sensitive_fields}
     phone_keys = ("phone", "contact.phone", "Phone", "contact.PHONE", "phone_number", "mobile", "telephone")
     fields.update(dict.fromkeys((*phone_keys, "phone-number", "Phone Number"), phone), secret="synthetic-secret")
-    contact = {"PhOnE": phone, "phoneNumber": phone, "attempts": 2}
-    metadata = {**fields, "recipients": {recipient: "cc"}, "contact": contact}
-    suffix = message.format(callback) if callback else ""
+    contact = {"PhOnE": phone, "phoneNumber": phone, "attempts": 2, "reference": "7654321"}
+    metadata = {**fields, "recipients": dict.fromkeys(recipients, "cc"), "contact": contact}
+    address, suffix = "demo@example.invalid", message.format(callback) if callback else ""
     ticket = {"metadata": metadata, "text": f"How do I change the sign-in address {address}?{suffix}"}
     demo["event"]["payload"]["input"] = demo["recommendation"]["context"] = ticket
     path.write_text(json.dumps(demo, ensure_ascii=False), encoding="utf-8")
@@ -290,10 +290,10 @@ def test_synthetic_contact_storage(tmp_path, offline_app, phone, callback, messa
     stored = json.loads(example.input)
     meta = stored["metadata"]
     assert meta.keys() == metadata.keys()
-    assert meta["contact"] == {"PhOnE": meta["phone"], "phoneNumber": meta["phone"], "attempts": 2}
-    assert meta["recipients"] == {TokenRegistry().tokenize(recipient, "email"): "cc"}
+    assert meta["contact"] == {**contact, "PhOnE": meta["phone"], "phoneNumber": meta["phone"]}
+    assert meta["recipients"] == {TokenRegistry().tokenize(key, "email"): "cc" for key in recipients}
     assert all(re.fullmatch(r"<PII:sensitive_field:[0-9a-f]+>", meta[name]) for name in fields)
     if callback:
-        token = meta["phone"] if callback == phone else TokenRegistry().tokenize(callback, "phone")
+        token = meta["phone"] if callback == str(phone) else TokenRegistry().tokenize(callback, "phone")
         assert stored["text"].endswith(message.format(token))
     offline_app.run.assert_awaited_once_with(demo["recommendation"]["skill"], stored)

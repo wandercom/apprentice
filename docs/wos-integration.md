@@ -76,16 +76,19 @@ hyphens and whitespace. It masks strings and JSON numbers under `phone`,
 and structure of both a dotted key like `contact.PHONE` and a nested object like
 `{"contact": {"phoneNumber": 2025550142}}`.
 
-In ticket text, it replaces callbacks such as `12025550142`, `+44 20 7946 0142`
-and `+1 (202) 555-0142x17` with one token each, including any extension.
-In `请回电12025550142。`, for example, it masks the number and keeps the
-surrounding text and punctuation. No spaces are needed around the number.
-These patterns cover common formats and can miss others.
+In text, the client replaces callbacks such as `202‑555‑0142` (nonbreaking
+hyphens), `+44 (0)20 7946 0142` and `+1 (202) 555-0142x17` with one token each.
+It keeps the surrounding text and punctuation, even in `请回电12025550142。`.
+It also looks for numbers supplied in phone fields in either request. For
+example, if `metadata.phone` is `5550142`, it masks `5550142` in the ticket
+text and recommendation context while leaving other seven-digit references
+alone. These patterns cover common formats and can miss others.
 
-The client also scans JSON keys. An email address used as a recipient key
-becomes a token and its value (such as `cc`) stays intact. If two keys in one
-object would become identical, the client rejects the file before sending
-anything. The event type, skill, request ID and original JSON file stay unchanged.
+The client also scans JSON keys. A recipient address such as `回信@demo.invalid`
+becomes a token. Its role (such as `cc`) stays intact even when the domain ends
+in `.email` or `.name`. If two keys in one object would become identical, the
+client rejects the file before sending anything. The event type, skill,
+request ID and original JSON file stay unchanged.
 
 ```json
 {

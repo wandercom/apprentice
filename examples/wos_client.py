@@ -105,6 +105,17 @@ def _sensitive_fields(sample: Path) -> set[str]:
     return {_field_key(field) for field in defaults.union(pii.sensitive_fields)}
 
 
+def _phone_pattern(callbacks: set[str]) -> str:
+    """Match common formats and literal callbacks from either request."""
+    sep = r"[\s.\u2010-\u2015\u2212-]?"
+    international = rf"\+(?:\d{{1,3}}{sep}\(0\){sep})?\d(?:{sep}\d){{7,14}}"
+    grouped = rf"(?:(?:\+\d{{1,3}}|1){sep})?(?:\(\d{{2,4}}\)|\d{{3}}){sep}\d{{3,4}}{sep}\d{{4}}"
+    # Match known local numbers without masking unrelated seven-digit references.
+    numbers = [international, grouped, *map(re.escape, sorted(callbacks, key=len, reverse=True))]
+    extension = r"(?:\s*(?i:x|ext(?:ension)?\.?|#)\s*\d+)?"
+    return rf"(?<!\d)(?:{'|'.join(numbers)}){extension}(?!\d)"
+
+
 def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict, dict]:
     """Protect configured data before the package handler stores mapped fields."""
     from apprentice.middleware import MiddlewareContext
@@ -112,20 +123,30 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
 
     keys: list[str] = []
     sensitive_paths: set[str] = set()
+    callbacks: set[str] = set()
+    # Match up to mailbox delimiters so Unicode combining marks stay with the address.
+    local_char = r'[^\s@()<>\[\]:;,"\\]'
+    email = rf"(?<!{local_char}){local_char}+@[\w.-]+\.[^\W\d_]{{2,}}"
 
-    def prepare(value: Any, path: str = "") -> Any:
-        # The tokenizer matches exact paths and only replaces strings. Keep
-        # the original key spelling after matching a full path or leaf name.
+    def prepare(value: Any, parent: str = "", key: str = "") -> Any:
+        # A recipient address is one key, even if its domain ends in a
+        # sensitive field name. Still check fields nested under that key.
+        path = f"{parent}.{key}" if parent else key
         normalized = _field_key(path)
-        if normalized in fields or normalized.rsplit(".", 1)[-1] in fields:
+        leaf = normalized.rsplit(".", 1)[-1]
+        if (normalized in fields or leaf in fields) and not re.fullmatch(email, key):
             sensitive_paths.add(path)
+            if leaf in {"phone", "phonenumber", "mobile", "telephone"} and isinstance(value, (str, int)):
+                number = str(value).strip()
+                if len(re.findall(r"\d", number)) >= 7:
+                    callbacks.add(number)
             if value is not None and not isinstance(value, str):
                 return json.dumps(value, sort_keys=True)
         if isinstance(value, dict):
             keys.extend(value)
-            return {name: prepare(item, f"{path}.{name}" if path else name) for name, item in value.items()}
+            return {name: prepare(item, path, name) for name, item in value.items()}
         if isinstance(value, list):
-            return [prepare(item, path) for item in value]
+            return [prepare(item, parent, key) for item in value]
         return value
 
     # Packages can map fields anywhere in the event. Keep routing names and
@@ -140,18 +161,11 @@ def _tokenize_inputs(event: dict, request: dict, fields: set[str]) -> tuple[dict
         task_name=request["skill"],
         input_data=data,
     )
-    # International numbers can group digits differently. Without a plus,
-    # also recognize a leading 1 before the area code, even without a space.
-    international = r"\+\d(?:[\s.-]?\d){7,14}"
-    grouped = r"(?:(?:\+\d{1,3}|1)[\s.-]?)?(?:\(\d{2,4}\)|\d{3})[\s.-]?\d{3,4}[\s.-]?\d{4}"
-    extension = r"(?:\s*(?i:x|ext(?:ension)?\.?|#)\s*\d+)?"
-    # A callback can touch letters in unspaced text. Guard against matching
-    # only part of a longer digit sequence without requiring word boundaries.
-    phone_pattern = rf"(?<!\d)(?:{international}|{grouped}){extension}(?!\d)"
+    patterns = {"email": email, "phone": _phone_pattern(callbacks)}
     policy = PIITokenizerConfig(
-        enabled_entity_types=[kind for kind in PIITokenizerConfig().enabled_entity_types if kind != "phone"],
+        enabled_entity_types=[kind for kind in PIITokenizerConfig().enabled_entity_types if kind not in patterns],
         sensitive_fields=sorted(sensitive_paths),
-        custom_patterns={"phone": phone_pattern},
+        custom_patterns=patterns,
     )
     scanned = PIITokenizer(policy).pre_process(context).input_data
     names = dict(zip(keys, scanned.pop(""), strict=True))
