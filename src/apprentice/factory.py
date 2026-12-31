@@ -508,12 +508,18 @@ async def build_from_config(config_path: str) -> Any:
     # (8) Confidence Engine
     task_eval_configs = {}
     for task in cfg.tasks:
-        ev_type = task.evaluators[0].type.value
-        mfields = [mf.name for ev in task.evaluators for mf in ev.match_fields]
+        primary = task.evaluators[0]
+        # Keep the combined field list for ordinary comparisons.
+        all_fields = [mf.name for ev in task.evaluators for mf in ev.match_fields]
         task_eval_configs[task.task_name] = {
-            "evaluator_type": ev_type,
-            "params": {"match_fields": mfields},
+            "evaluator_type": primary.type.value,
+            "params": {"match_fields": all_fields},
         }
+        if cfg.strict_structured_match and primary.type == config_loader.EvaluatorTypeName.structured_match:
+            task_eval_configs[task.task_name]["labeled_params"] = {
+                "match_fields": list(dict.fromkeys(mf.name for mf in primary.match_fields)),
+                "strict_structured_match": True,
+            }
 
     confidence_engine = ConfidenceEngine(
         ConfidenceEngineConfig(

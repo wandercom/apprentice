@@ -2,10 +2,18 @@
 
 import asyncio
 import json
-import pytest
-from unittest.mock import AsyncMock, MagicMock
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+import yaml
+
+from apprentice import Apprentice, build_from_config
 from apprentice.cli.serve import ApprenticeServer, SecurityConfig
+from apprentice.confidence_engine import ConfidenceEngine
+from apprentice.config_loader import ConfigValidationError
+from apprentice.evaluators import StructuredMatchEvaluator
 from apprentice.package_runtime import PackageRuntimeState
 from apprentice.skill_package import SkillPackage
 
@@ -31,6 +39,7 @@ def _build_mock_apprentice():
     # Confidence engine
     a._confidence_engine = MagicMock()
     a._confidence_engine.record_comparison = MagicMock()
+    a._confidence_engine.labeled_match_fields.return_value = None
     snap = MagicMock()
     snap.correlation_score = 0.85
     snap.phase = "COACHING"
@@ -591,3 +600,240 @@ class TestAuth:
 
         status, _ = await _send_request(server, "GET", "/health")
         assert status == 200
+
+
+def _example_config():
+    cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "examples/apprentice.yaml").read_text())
+    cfg["provider"].update(api_base_url="https://remote.invalid", api_key="", model="remote")
+    cfg["local_model"].update(endpoint="http://local.invalid", model_name="local")
+    cfg["finetuning"]["model_base"] = "local"
+    cfg.pop("skill_package", None)
+    return cfg
+
+
+def _shape_config(strict, *, primary="structured_match", secondary=None):
+    cfg = _example_config()
+    if strict is None:
+        del cfg["strict_structured_match"]
+    else:
+        cfg["strict_structured_match"] = strict
+    task = cfg["tasks"][0]
+    task["task_name"] = "shape"
+    task["output_schema"] = [{"name": key, "type": "number", "required": key != "e"} for key in "abcde"]
+    task["evaluators"] = [{"type": primary, "match_fields": [{"name": key} for key in "abcd"]}]
+    if secondary:
+        task["evaluators"].append({"type": secondary, "match_fields": [{"name": "e"}]})
+    return cfg
+
+
+def _build_example(tmp_path, monkeypatch, cfg):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("apprentice.factory.os", SimpleNamespace(environ={}))
+    monkeypatch.setattr("apprentice.remote_api_client.create_remote_client", MagicMock())
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    apprentice = asyncio.run(build_from_config(str(path)))
+    apprentice._training_data_store = MagicMock(wraps=apprentice._training_data_store)
+    return apprentice
+
+
+def _check_score(apprentice, body, expected, route="/v1/labeled-examples"):
+    """Exercise the real engine and inspect the comparison recorded by the HTTP handler."""
+    server = ApprenticeServer(apprentice, pipeline_interval=9999)
+    engine = apprentice._confidence_engine
+    with patch.object(engine, "record_comparison", wraps=engine.record_comparison) as record:
+        status, _ = asyncio.run(_send_request(server, "POST", route, body))
+    task = (json.loads(body) if isinstance(body, str) else body)["skill"]
+    snapshot = engine.get_snapshot(task, 1, False)
+    comparisons = 0 if expected is None else 1
+    assert status == (400 if expected is None else 200)
+    assert snapshot.correlation_score == expected
+    assert snapshot.sample_count == record.call_count == comparisons
+    store = apprentice._training_data_store
+    stored = comparisons if route == "/v1/labeled-examples" else 0
+    assert store.add_example.call_count == store.get_example_count(task).total == stored
+    return record.call_args.kwargs if record.called else None
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("task", ["shape", "group:shape"])
+def test_labeled_example_structured_score(tmp_path, monkeypatch, strict, task):
+    apprentice = _build_example(tmp_path, monkeypatch, _shape_config(strict))
+    draft = {"a": 1, "b": 2, "c": 3, "d": 4}
+    final = {**draft, "d": 5}
+    body = {"skill": task, "draft_output": draft, "final_output": final}
+    args = _check_score(apprentice, body, 0.75 if strict else 1.0)
+    assert args.get("labeled_example", False) is strict
+    if strict:
+        assert args["local_fields"] == draft
+        assert args["remote_fields"] == final
+    else:
+        assert "local_fields" not in args and "remote_fields" not in args
+
+
+@pytest.mark.parametrize("fields", [{}, {"match_fields": []}])
+def test_strict_startup_names_task_without_fields(tmp_path, monkeypatch, fields):
+    cfg = _shape_config(True)
+    cfg["tasks"][0]["evaluators"] = [{"type": "structured_match", **fields}]
+    with pytest.raises(ConfigValidationError, match="shape.*match_fields"):
+        _build_example(tmp_path, monkeypatch, cfg)
+
+
+def test_strict_labeled_example_preserves_decimal_precision(tmp_path, monkeypatch):
+    apprentice = _build_example(tmp_path, monkeypatch, _shape_config(True))
+    # Send raw JSON so the client cannot round the two numbers before the POST.
+    body = (
+        '{"skill":"shape","draft_output":{"a":1,"b":2,"c":3,"d":9007199254740992.0},'
+        '"final_output":{"a":1,"b":2,"c":3,"d":9007199254740993.0}}'
+    )
+    args = _check_score(apprentice, body, 0.75)
+    assert args["local_fields"]["d"] == 9007199254740992
+    assert args["remote_fields"]["d"] == 9007199254740993
+
+
+@pytest.mark.parametrize(
+    ("strict", "groups", "expected"),
+    [
+        (True, [["category"], ["priority"]], 1.0),
+        (True, [["priority"], ["category"]], 0.0),
+        (True, [["category", "priority"]], 0.5),
+        (True, [["category"], ["category", "priority"]], 1.0),
+        (False, [["category"], ["priority"]], 1.0),
+    ],
+)
+def test_labeled_structured_evaluators(tmp_path, monkeypatch, strict, groups, expected):
+    cfg = _example_config()
+    cfg["strict_structured_match"] = strict
+    cfg["tasks"][0]["evaluators"] = [
+        {"type": "structured_match", "match_fields": [{"name": name} for name in group]} for group in groups
+    ]
+    answer = {"category": "billing"}
+    body = {"skill": "classify_ticket", "draft_output": answer, "final_output": answer}
+    _check_score(_build_example(tmp_path, monkeypatch, cfg), body, expected)
+
+
+@pytest.mark.parametrize(
+    "primary, draft, final, expected",
+    [
+        ("structured_match", {}, {}, 1.0),
+        ("structured_match", {"e": 1}, {"e": 2}, 1.0),
+        ("structured_match", {"e": 1}, {"d": 5, "e": 1}, 0.75),
+        ("exact_match", {}, {}, 1.0),
+        ("exact_match", {"e": 1}, {"d": 5, "e": 1}, 0.0),
+    ],
+)
+def test_secondary_structured_evaluator(tmp_path, monkeypatch, primary, draft, final, expected):
+    cfg = _shape_config(True, primary=primary, secondary="structured_match")
+    answer = {"a": 1, "b": 2, "c": 3, "d": 4}
+    body = {"skill": "shape", "draft_output": answer | draft, "final_output": answer | final}
+    args = _check_score(_build_example(tmp_path, monkeypatch, cfg), body, expected)
+    if primary == "structured_match":
+        assert args["local_fields"] == {key: body["draft_output"][key] for key in "abcd"}
+        assert args["remote_fields"] == {key: body["final_output"][key] for key in "abcd"}
+    else:
+        assert "local_fields" not in args and "remote_fields" not in args
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_ordinary_comparisons_retain_secondary_fields(tmp_path, monkeypatch, strict):
+    cfg = _shape_config(strict, secondary="structured_match")
+    engine = _build_example(tmp_path, monkeypatch, cfg)._confidence_engine
+    draft = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+    final = {**draft, "e": 6}
+    result = engine.record_comparison("shape", "{}", json.dumps(draft), json.dumps(final), draft, final)
+    assert result.score == 0.8
+
+
+@pytest.mark.parametrize("category,priority,expected", [("billing", 1, 0.0), ("technical", 2, 1.0)])
+def test_factory_scoring_example(tmp_path, monkeypatch, category, priority, expected):
+    """The shipped example still scores by exact output equality."""
+    cfg = _example_config()
+    assert cfg["strict_structured_match"] is False
+    body = {
+        "skill": "classify_ticket",
+        "input": {"text": "test"},
+        "draft_output": {"category": category, "priority": priority},
+        "final_output": {"category": "technical", "priority": 2},
+    }
+    _check_score(_build_example(tmp_path, monkeypatch, cfg), body, expected)
+
+
+@pytest.mark.parametrize("source", ["factory", "injected", "params"])
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("case", ["wrong", "nested", "missing", "draft_missing", "final_missing", "exact", "feedback"])
+def test_injected_structured_scoring(tmp_path, monkeypatch, source, strict, case):
+    apprentice = _build_example(tmp_path, monkeypatch, _shape_config(strict))
+    engine = apprentice._confidence_engine
+    if source == "params":
+        params = {"match_fields": list("abcd"), "strict_structured_match": strict}
+        task = {"evaluator_type": "structured_match", "params": params}
+        config = engine._config.model_copy(update={"task_evaluator_configs": {"shape": task}})
+        engine = ConfidenceEngine(config, {"structured_match": StructuredMatchEvaluator()})
+    if source != "factory":
+        apprentice = Apprentice(
+            apprentice._config,
+            config_loader=apprentice._config_loader,
+            confidence_engine=engine,
+            training_data_store=apprentice._training_data_store,
+        )
+    if case == "feedback":
+        body = {"request_id": "req-1", "skill": "shape", "feedback_type": "accept"}
+        _check_score(apprentice, body, 1.0, "/v1/feedback")
+        return
+
+    draft = {"a": 1, "b": 2, "c": 3, "d": 4}
+    final = {**draft, "d": 5 if case == "wrong" else 4}
+    if case == "nested":
+        draft["d"], final["d"] = [{"value": True}], [{"value": 1}]
+    if case in ("missing", "draft_missing"):
+        del draft["d"]
+    if case in ("missing", "final_missing"):
+        del final["d"]
+    body = {"skill": "shape", "draft_output": draft, "final_output": final}
+    _check_score(apprentice, body, 0.75 if strict and case != "exact" else 1.0)
+
+
+@pytest.mark.parametrize(
+    ("strict", "case", "expected"),
+    [
+        (True, "ordinary", 0.75),
+        (False, "ordinary", 1.0),
+        (None, "ordinary", 1.0),
+        (True, "ignored", 0.75),
+        (True, "unused_output", 0.75),
+        (True, "unused_nonzero", 0.75),
+        (True, "secondary_decimal", 0.75),
+        (True, "invalid_field", None),
+        (True, "decimal", 0.75),
+        (True, "tiny", 0.75),
+        (True, "secondary", 1.0),
+        (True, "exact_first", 0.0),
+        (True, "semantic_similarity", 1.0),
+    ],
+)
+def test_factory_scoring(tmp_path, monkeypatch, strict, case, expected):
+    secondary = {"secondary": "exact_match", "secondary_decimal": "structured_match"}.get(case)
+    cfg = _shape_config(strict, secondary=secondary)
+    evaluators = cfg["tasks"][0]["evaluators"]
+    if case == "exact_first":
+        evaluators.insert(0, {"type": "exact_match", "match_fields": [{"name": "e"}]})
+    if case == "semantic_similarity":
+        evaluators[0].update(type=case, semantic_model="fake")
+    apprentice = _build_example(tmp_path, monkeypatch, cfg)
+    body = '{"skill":"shape","draft_output":{"a":1,"b":2,"c":3,"d":4},"final_output":{"a":1,"b":2,"c":3,"d":5}}'
+    if case == "ignored":
+        body = body[:-1] + ',"extra":0e99999999999999999999}'
+    elif case == "secondary_decimal":
+        body = body[:-2] + ',"e":1e99999999999999999999}}'
+    elif case in ("unused_output", "unused_nonzero"):
+        number = "0e99999999999999999999" if case == "unused_output" else "1e99999999999999999999"
+        body = body[:-2] + ',"extra":' + number + "}}"
+    elif case == "invalid_field":
+        body = body.replace('"d":5', '"d":[1e99999999999999999999]')
+    elif case == "decimal":
+        body = body.replace('"d":4', '"d":9007199254740992.0').replace('"d":5', '"d":9007199254740993.0')
+    elif case == "tiny":
+        body = body.replace('"d":4', '"d":1e-500').replace('"d":5', '"d":2e-500')
+    elif case == "secondary":
+        body = body.replace('"d":5', '"d":4')
+    _check_score(apprentice, body, expected)

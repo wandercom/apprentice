@@ -233,14 +233,15 @@ class TestConfidenceEngineInit:
         # Error should indicate empty registry
         assert exc_info.value is not None
 
-    def test_init_error_missing_evaluator_for_task(
-        self, make_engine, valid_config
-    ):
-        """Raises when task references evaluator type not in registry."""
-        # task_a needs 'exact_match', but we only provide 'semantic_similarity'
-        wrong_registry = {"semantic_similarity": MagicMock()}
-        with pytest.raises(Exception):
-            make_engine(config=valid_config, evaluator_registry=wrong_registry)
+    @pytest.mark.parametrize("missing", ["exact_match", "structured_match"])
+    def test_init_error_missing_evaluator_for_task(self, make_engine, valid_config, missing):
+        available = "semantic_similarity" if missing == "exact_match" else "exact_match"
+        if missing == "structured_match":
+            task = valid_config.task_evaluator_configs["task_a"]
+            task["evaluator_type"] = "structured_match"
+            task["labeled_params"] = {"strict_structured_match": True, "match_fields": ["a"]}
+        with pytest.raises(ValueError, match=f"task_a.*{missing}"):
+            make_engine(config=valid_config, evaluator_registry={available: MagicMock()})
 
     def test_init_error_empty_task_evaluator_configs(
         self, make_engine, valid_phase_thresholds,
@@ -271,6 +272,23 @@ class TestConfidenceEngineInit:
 
 class TestRecordComparison:
     """Test record_comparison happy paths, error paths, and edge cases."""
+
+    @pytest.mark.parametrize("register_secondary", [False, True])
+    def test_labeled_params_cannot_replace_primary_evaluator(
+        self, make_engine, valid_config, mock_evaluator, register_secondary
+    ):
+        task = valid_config.task_evaluator_configs["task_a"]
+        task["labeled_params"] = {"strict_structured_match": True, "match_fields": ["e"]}
+        registry = {"exact_match": mock_evaluator(0.0)}
+        secondary = mock_evaluator(1.0)
+        if register_secondary:
+            registry["structured_match"] = secondary
+        engine = make_engine(config=valid_config, evaluator_registry=registry)
+        result = engine.record_comparison("task_a", "{}", "one", "two", labeled_example=True)
+        assert result.evaluator_type == "exact_match"
+        assert result.score == 0.0
+        assert engine.labeled_match_fields("task_a") is None
+        secondary.evaluate.assert_not_called()
 
     def test_happy_path_successful_evaluation(self, engine):
         """Successful evaluation returns correct EvaluationOutcome."""
@@ -1480,3 +1498,23 @@ class TestInvariants:
             task_id="task_a", example_count=0, local_model_available=False
         )
         assert snapshot.phase == "REMOTE_ONLY"
+
+
+@pytest.mark.parametrize("source", ["params", "labeled_params"])
+@pytest.mark.parametrize("fields", [{}, {"match_fields": []}])
+def test_strict_structured_task_requires_fields(valid_config, source, fields):
+    task = {"evaluator_type": "structured_match", "params": {"match_fields": ["a"]}}
+    task[source] = {"strict_structured_match": True, **fields}
+    config = valid_config.model_copy(update={"task_evaluator_configs": {"shape": task}})
+    with pytest.raises(ValueError, match="shape.*match_fields"):
+        ConfidenceEngine(config, {"structured_match": MagicMock()})
+
+
+def test_strict_config_names_task_before_nested_validation():
+    from apprentice.config_loader import ApprenticeConfig
+
+    with pytest.raises(ValueError, match="shape.*match_fields"):
+        ApprenticeConfig.model_validate({
+            "strict_structured_match": True,
+            "tasks": [{"task_name": "shape", "evaluators": [{"type": "structured_match"}]}],
+        })

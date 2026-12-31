@@ -61,6 +61,7 @@ class TaskEvaluatorConfig(BaseModel):
     
     evaluator_type: EvaluatorType
     match_fields: list[str] = Field(default_factory=list)
+    strict_structured_match: bool = False
     model_name: str = "all-MiniLM-L6-v2"
     custom_evaluator: Optional[Any] = None
     
@@ -245,6 +246,28 @@ class ExactMatchEvaluator:
             )
 
 
+def _strict_field_equal(left: object, right: object) -> bool:
+    """Compare JSON values without treating booleans as numbers."""
+    # Use a stack so deeply nested JSON does not exhaust the Python call stack.
+    pending = [(left, right)]
+    while pending:
+        left, right = pending.pop()
+        if isinstance(left, bool) or isinstance(right, bool):
+            if left is not right:
+                return False
+        elif isinstance(left, dict) and isinstance(right, dict):
+            if left.keys() != right.keys():
+                return False
+            pending.extend((value, right[key]) for key, value in left.items())
+        elif isinstance(left, list) and isinstance(right, list):
+            if len(left) != len(right):
+                return False
+            pending.extend(zip(left, right))
+        elif left != right:
+            return False
+    return True
+
+
 class StructuredMatchEvaluator:
     """Evaluates local vs remote TaskResponse by per-field exact equality."""
     
@@ -281,8 +304,14 @@ class StructuredMatchEvaluator:
                     local_value = local.fields.get(field_name)
                     remote_value = remote.fields.get(field_name)
                     
-                    # Check for exact match
-                    matched = local_value == remote_value
+                    if task_config.strict_structured_match:
+                        matched = (
+                            field_name in local.fields
+                            and field_name in remote.fields
+                            and _strict_field_equal(local_value, remote_value)
+                        )
+                    else:
+                        matched = local_value == remote_value
                     
                     if matched:
                         match_count += 1
