@@ -136,7 +136,7 @@ class CorrelationHistory(BaseModel):
     task_type: str
     windows_requested: int
     windows_available: int
-    windows: list[CorrelationWindow]
+    windows: tuple[CorrelationWindow, ...]
 
     @field_validator('windows_requested')
     @classmethod

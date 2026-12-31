@@ -5,20 +5,25 @@ Orchestrates the fine-tuning process with pluggable backends (Unsloth, OpenAI, H
 Manages model versions, handles failures, and provides full provenance tracking.
 """
 
+import fcntl
+import hashlib
 import json
+import os
+import unicodedata
 import uuid
 from abc import ABC, abstractmethod
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import Any, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-# ============================================================================
 # Enums
-# ============================================================================
 
 class FineTuneErrorCategory(str, Enum):
     """Categorization of fine-tuning errors to drive retry and fallback logic."""
@@ -48,9 +53,7 @@ class QuantizationType(str, Enum):
     F16 = "F16"
 
 
-# ============================================================================
 # Data Models
-# ============================================================================
 
 class TrainingExample(BaseModel):
     """A single training example consisting of a user prompt and the desired assistant response, plus metadata for provenance tracking."""
@@ -165,9 +168,7 @@ ModelVersionList = List[ModelVersion]
 TrainingExampleList = List[TrainingExample]
 
 
-# ============================================================================
 # Backend Config Models
-# ============================================================================
 
 class UnslothBackendConfig(BaseModel):
     """Configuration for the Unsloth local LoRA fine-tuning backend."""
@@ -237,9 +238,7 @@ class OrchestratorConfig(BaseModel):
     max_consecutive_failures: int = Field(3, ge=1, le=100)
 
 
-# ============================================================================
 # Internal Data Models
-# ============================================================================
 
 class CommandResult(BaseModel):
     """Result of executing a subprocess command via the CommandRunner protocol."""
@@ -273,9 +272,7 @@ class OllamaRegistration(BaseModel):
     gguf_path: str
 
 
-# ============================================================================
 # Protocol / ABC Interfaces
-# ============================================================================
 
 class FineTuneBackend(ABC):
     """Protocol for fine-tuning backends."""
@@ -301,13 +298,7 @@ class CommandRunner(ABC):
 
 
 class LocalNoOpBackend(FineTuneBackend):
-    """A no-op fine-tuning backend for local development and testing.
-
-    Simulates a successful fine-tuning run without doing any actual training.
-    Writes artifact metadata to an output directory so the pipeline can
-    execute end-to-end. Useful for integration testing, CI pipelines, and
-    local development where real GPU training is unavailable.
-    """
+    """Write local artifact metadata to simulate successful training without a GPU."""
 
     def __init__(self, output_dir: str = "./models/noop"):
         self.output_dir = Path(output_dir)
@@ -316,12 +307,10 @@ class LocalNoOpBackend(FineTuneBackend):
         """Simulate a fine-tuning run and produce a ModelVersion artifact."""
         started_at = datetime.now(timezone.utc).isoformat()
 
-        # Create output directory
         self.output_dir.mkdir(parents=True, exist_ok=True)
         artifact_dir = self.output_dir / request.run_id
         artifact_dir.mkdir(exist_ok=True)
 
-        # Write training manifest
         manifest = {
             "run_id": request.run_id,
             "base_model": request.base_model,
@@ -356,130 +345,166 @@ class LocalNoOpBackend(FineTuneBackend):
         )
 
 
-class ModelVersionStore:
-    """Persistent storage for ModelVersion artifacts."""
+class _VersionFile:
+    def __init__(self, path: str):
+        self.store_path = Path(path)
 
-    def __init__(self, store_path: str):
-        """Initialize the model version store.
-
-        Args:
-            store_path: File path for persisting ModelVersion artifacts as JSON.
-        """
-        self.store_path = Path(store_path)
-        self._versions: dict[str, dict] = {}
-        self._load()
-
-    def _load(self) -> None:
-        """Load existing versions from disk if the file exists."""
-        if self.store_path.exists():
-            try:
-                with open(self.store_path, 'r') as f:
-                    data = json.load(f)
-                    self._versions = data.get('versions', {})
-            except (IOError, json.JSONDecodeError) as e:
-                raise IOError(f"IOError reading model version store: {e}")
-
-    def _save(self) -> None:
-        """Persist versions to disk."""
+    @staticmethod
+    def _ensure_directory(directory: Path) -> None:
+        if directory.is_dir():
+            return
+        if directory != directory.parent:
+            _VersionFile._ensure_directory(directory.parent)
         try:
-            self.store_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.store_path, 'w') as f:
-                json.dump({'versions': self._versions}, f, indent=2)
+            directory.mkdir()
+        except FileExistsError:
+            if not directory.is_dir():
+                raise
+            return
+        # A restrictive umask must not strand a directory that blocks retries.
+        if directory.stat().st_mode & 0o300 != 0o300:
+            with suppress(OSError):
+                directory.rmdir()
+            raise PermissionError(f"Cannot write to new version directory: {directory}")
+
+    @contextmanager
+    def locked(self):
+        # Resolving first can hide a missing directory traversed before "..".
+        for _ in range(40):
+            self._ensure_directory(self.store_path.parent)
+            if not self.store_path.is_symlink():
+                break
+            self.store_path = self.store_path.parent / self.store_path.readlink()
+        else:
+            raise OSError("Too many symbolic links in version store path")
+        self.store_path = self.store_path.resolve()
+        parent = self.store_path.parent
+        # Coordinate case and Unicode aliases even before the first replacement.
+        name = unicodedata.normalize("NFD", self.store_path.name.casefold())
+        key = hashlib.sha256(os.fsencode(name)).hexdigest()
+        completed = False
+        try:
+            path = parent / f".{key}.lock"
+            if not path.exists():
+                # Publish only a usable lock, without replacing a concurrent creator's lock.
+                with NamedTemporaryFile(dir=parent) as candidate:
+                    os.fchmod(candidate.fileno(), 0o600)
+                    with suppress(FileExistsError):
+                        os.link(candidate.name, path)
+            with path.open("r") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                yield
+                completed = True
+        except OSError:
+            if not completed:  # Lock cleanup cannot undo a committed snapshot.
+                raise
+
+    def load(self) -> dict[str, dict]:
+        try:
+            with open(self.store_path.resolve(), "r") as f:
+                return json.load(f).get("versions", {})
+        except FileNotFoundError:
+            return {}
+        except (IOError, json.JSONDecodeError) as e:
+            raise IOError(f"IOError reading model version store: {e}") from e
+
+    def write_snapshot(self, versions: dict[str, dict]) -> None:
+        """Replace the store only after the complete snapshot closes successfully."""
+        try:
+            with ExitStack() as cleanup:
+                with NamedTemporaryFile(mode="w", dir=self.store_path.parent, delete=False) as f:
+                    temporary = Path(f.name)
+                    cleanup.callback(temporary.unlink, missing_ok=True)
+                    json.dump({"versions": versions}, f, indent=2)
+                    mode = 0o600  # A restrictive umask can strip even owner access.
+                    if self.store_path.exists():
+                        with self.store_path.open("r+b") as current:
+                            mode = os.fstat(current.fileno()).st_mode & 0o777
+                    os.fchmod(f.fileno(), mode)
+                temporary.replace(self.store_path)
+                cleanup.pop_all()  # Replacement consumed the temporary name.
         except IOError as e:
             raise IOError(f"IOError writing model version to disk: {e}")
 
+
+class ModelVersionStore:
+    """Persistent storage for ModelVersion artifacts."""
+
+    def __init__(self, store_path: str, *, storage_factory=_VersionFile):
+        self.store_path = Path(store_path).absolute()
+        self._storage_factory = storage_factory
+        self._cache_lock = Lock()
+        self._versions = self._load()
+
+    @property
+    def _storage(self):
+        return self._storage_factory(str(self.store_path))
+
+    def _load(self) -> dict[str, dict]:
+        return self._storage.load()
+
     def save_model_version(self, model_version: ModelVersion) -> None:
-        """Persist a ModelVersion artifact to durable storage.
-
-        Args:
-            model_version: The ModelVersion to save.
-
-        Raises:
-            ValueError: If a ModelVersion with the same version_id already exists.
-            IOError: If there's a file I/O error when writing to disk.
-        """
+        """Persist a version durably, raising ValueError for duplicates or IOError on write failure."""
         if model_version.status != "success":
             raise ValueError("Can only save ModelVersions with status='success'")
-
+        # Check cached hits against the current link target before requesting write access.
         if model_version.version_id in self._versions:
-            raise ValueError(f"Duplicate version_id: {model_version.version_id}")
+            self._refresh()
+            if model_version.version_id in self._versions:
+                raise ValueError(f"Duplicate version_id: {model_version.version_id}")
+        try:
+            self._save(model_version)
+        except OSError:
+            self._refresh()
+            raise
 
-        self._versions[model_version.version_id] = model_version.model_dump()
-        self._save()
+    def _refresh(self) -> None:
+        # A delayed read must not overwrite a newer save.
+        previous, current = self._versions, self._load()
+        self._retain_metadata(previous, current)
+        with self._cache_lock:
+            if self._versions is previous:
+                self._versions = current
+
+    @staticmethod
+    def _retain_metadata(previous: dict, current: dict) -> None:
+        # Keep Python metadata types when the persisted representation is unchanged.
+        for key, record in previous.items():
+            if key in current and json.dumps(record) == json.dumps(current[key]):
+                current[key] = record
+
+    def _save(self, version: ModelVersion) -> None:
+        storage = self._storage
+        with storage.locked():
+            current = storage.load()
+            self._retain_metadata(self._versions, current)
+            if version.version_id in current:
+                with self._cache_lock:
+                    self._versions = current
+                raise ValueError(f"Duplicate version_id: {version.version_id}")
+            versions = {**current, version.version_id: version.model_dump()}
+            storage.write_snapshot(versions)
+            with self._cache_lock:
+                self._versions = versions
 
     def get_model_version(self, version_id: str) -> ModelVersion:
-        """Retrieve a specific ModelVersion by its version_id.
-
-        Args:
-            version_id: The unique identifier of the version to retrieve.
-
-        Returns:
-            The ModelVersion matching the given version_id.
-
-        Raises:
-            ValueError: If version_id is empty or no ModelVersion exists with that id.
-            IOError: If there's a file I/O error when reading from disk.
-        """
+        """Return the stored version or raise ValueError for an empty or unknown ID."""
         if not version_id:
             raise ValueError("version_id must be non-empty")
-
-        if version_id not in self._versions:
+        record = self._versions.get(version_id)
+        if record is None:
             raise ValueError(f"ModelVersion not found: {version_id}")
-
-        return ModelVersion(**self._versions[version_id])
+        return ModelVersion(**record)
 
     def get_latest_model_version(self) -> Optional[ModelVersion]:
-        """Retrieve the most recently completed ModelVersion.
-
-        Returns:
-            The ModelVersion with the latest completed_at timestamp, or None if no versions exist.
-
-        Raises:
-            IOError: If there's a file I/O error when reading from disk.
-        """
-        if not self._versions:
-            return None
-
-        # Sort by completed_at descending
-        sorted_versions = sorted(
-            self._versions.values(),
-            key=lambda v: v['completed_at'],
-            reverse=True
-        )
-
-        return ModelVersion(**sorted_versions[0])
+        """Return the most recently completed version, or None for an empty store."""
+        return next(iter(self.list_model_versions(limit=1)), None)
 
     def list_model_versions(self, limit: int = 100) -> List[ModelVersion]:
-        """List all persisted ModelVersions, ordered by completed_at descending.
+        """List all persisted ModelVersions, ordered by completed_at descending."""
+        ordered = sorted(self._versions.values(), key=lambda v: v["completed_at"], reverse=True)
+        return [ModelVersion(**v) for v in ordered[:limit]]
 
-        Args:
-            limit: Maximum number of versions to return (1-10000).
-
-        Returns:
-            List of ModelVersions ordered by completed_at descending.
-
-        Raises:
-            IOError: If there's a file I/O error when reading from disk.
-        """
-        if not self._versions:
-            return []
-
-        # Sort by completed_at descending
-        sorted_versions = sorted(
-            self._versions.values(),
-            key=lambda v: v['completed_at'],
-            reverse=True
-        )
-
-        # Apply limit
-        limited = sorted_versions[:limit]
-
-        return [ModelVersion(**v) for v in limited]
-
-
-# ============================================================================
-# Core Orchestrator
-# ============================================================================
 
 class FineTuningOrchestrator:
     """Orchestrates the fine-tuning process with full error handling and provenance tracking."""
@@ -590,9 +615,7 @@ class FineTuningOrchestrator:
             )
 
 
-# ============================================================================
 # Config Parser
-# ============================================================================
 
 def parse_orchestrator_config(raw_config: dict) -> OrchestratorConfig:
     """Parse and validate the OrchestratorConfig from a YAML configuration dictionary.
