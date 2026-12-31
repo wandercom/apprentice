@@ -191,10 +191,7 @@ class PhaseManager:
         new_phase = computation_result.phase
         if metrics.task_id not in self._task_states:
             self._task_states[metrics.task_id] = TaskPhaseState(
-                task_id=metrics.task_id,
-                current_phase=Phase.REMOTE_ONLY,
-                windows_since_last_transition=0,
-                transition_history=[],
+                task_id=metrics.task_id, current_phase=Phase.REMOTE_ONLY, windows_since_last_transition=0,
             )
         task_state = self._task_states[metrics.task_id]
         old_phase = task_state.current_phase
@@ -218,7 +215,7 @@ class PhaseManager:
             )
             task_state.current_phase = new_phase
             task_state.windows_since_last_transition = 0
-            task_state.transition_history.append(transition_event)
+            task_state.transition_history.append(transition_event.model_copy(deep=True))
             _log(
                 "info",
                 f"Phase transition for task {metrics.task_id}: {old_phase.value} → {new_phase.value} (trigger: {trigger.value})",
@@ -232,22 +229,24 @@ class PhaseManager:
         )
 
     def get_task_phase(self, task_id: str) -> Phase:
-        state = self.get_task_state(task_id)
+        state = self._lookup_state(task_id)
         return state.current_phase if state else Phase.REMOTE_ONLY
 
     def get_task_state(self, task_id: str) -> OptionalTaskPhaseState:
+        state = self._lookup_state(task_id)
+        return state.model_copy(deep=True) if state is not None else None
+
+    def _lookup_state(self, task_id: str) -> OptionalTaskPhaseState:
         if not task_id:
             raise ValueError("task_id must be a non-empty string.")
         return self._task_states.get(task_id)
 
     def get_transition_history(self, task_id: str) -> PhaseTransitionList:
         state = self.get_task_state(task_id)
-        return state.transition_history.copy() if state else []
+        return state.transition_history if state else []
 
     def reset_task(self, task_id: str) -> bool:
-        if not task_id:
-            raise ValueError("task_id must be a non-empty string.")
-        if task_id in self._task_states:
+        if self._lookup_state(task_id) is not None:
             del self._task_states[task_id]
             _log("info", f"Reset task state for task {task_id}")
             return True
