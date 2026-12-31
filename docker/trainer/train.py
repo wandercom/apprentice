@@ -102,7 +102,7 @@ def main(*, exit_on_error: bool = False) -> None:
 
     required_vars = ["GCS_BUCKET", "GCS_PREFIX", "RUN_ID"]
     for var in required_vars:
-        if var not in os.environ:
+        if not os.environ.get(var, "").strip():
             print(f"[trainer] FATAL: Required environment variable {var} is not set", file=sys.stderr)
             sys.exit(1)
 
