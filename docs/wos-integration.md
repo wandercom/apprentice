@@ -63,8 +63,13 @@ asks about a second ticket using `context.text`.
 The client's UTF-8 JSON file contains two complete request bodies. Supply an
 `event` with an `event_type` and a `recommendation` with a `skill` and a `context`
 object. Omit `request_id` to let the server assign the recommendation ID.
-The client checks both bodies for finite numbers and valid Unicode before
-sending the event.
+
+Use synthetic data only. The client checks both bodies for finite numbers and
+valid Unicode before sending either request. Because the packaged event handler
+stores mapped fields directly, the client uses Apprentice's default PII tokenizer
+to replace detected values such as email addresses in the event data and
+recommendation context. It leaves the event type, skill, request ID and original
+JSON file unchanged.
 
 ```json
 {

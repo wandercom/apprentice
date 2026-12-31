@@ -13,6 +13,15 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
+
+from apprentice import config_loader
+from apprentice.cli.serve import ApprenticeServer
+from apprentice.middleware import MiddlewarePipeline
+from apprentice.package_runtime import PackageRuntimeState
+from apprentice.pii_tokenizer import PIITokenizer
+from apprentice.skill_package import load_skill_package, read_path
+from apprentice.training_data_store import TrainingDataStore, TrainingDataStoreConfig
 from examples.wos_client import _LocalConnection, create_client, main
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,8 +41,6 @@ def documented_config(directory):
 
 async def handle_request(server, request):
     """Give the real server exactly what the local client writes to the socket."""
-    import httpx
-
     connection = _LocalConnection(request.url.host, request.url.port)
     connection.sock = Mock()
     connection.send_request(request)
@@ -50,16 +57,10 @@ async def handle_request(server, request):
 
 
 async def test_packaged_demo(tmp_path):
-    import httpx
-
-    from apprentice.cli.serve import ApprenticeServer
-    from apprentice.config_loader import load_config
-    from apprentice.package_runtime import PackageRuntimeState
-    from apprentice.skill_package import load_skill_package, read_path
-    from apprentice.training_data_store import TrainingDataStore, TrainingDataStoreConfig
-
     config_path, demo = documented_config(tmp_path)
-    config = load_config(EXAMPLES / "apprentice.yaml", env={})
+    # The loader replaces this list and the CLI reads it after loading.
+    with patch.object(config_loader, "_UNRESOLVED_VARS", []):
+        config = config_loader.load_config(EXAMPLES / "apprentice.yaml", env={})
     package = load_skill_package(EXAMPLES / config.skill_package.path)
     tasks = {task.task_name for task in config.tasks}
     skill = demo["recommendation"]["skill"]
@@ -126,14 +127,11 @@ async def test_packaged_demo(tmp_path):
     with patch("apprentice.wos_handler.uuid") as ids:
         ids.uuid4.return_value = recommendation_id
         assert await main(client_factory=client_factory, config_path=config_path) == 0
+    feedback = {"request_id": recommendation_id, "skill": skill, "feedback_type": "accept"}
     assert calls == [
         ("POST", "/v1/events", demo["event"]),
         ("POST", "/v1/recommendations", demo["recommendation"]),
-        ("POST", "/v1/feedback", {
-            "request_id": recommendation_id,
-            "skill": skill,
-            "feedback_type": "accept",
-        }),
+        ("POST", "/v1/feedback", feedback),
         ("GET", "/v1/skills", None),
     ]
     offline_model.assert_awaited_once_with(skill, demo["recommendation"]["context"])
@@ -201,11 +199,21 @@ class TestClientConfig(unittest.TestCase):
             path.write_text(json.dumps({"event": event, "recommendation": request}), encoding="utf-8")
             bodies = self.run_cli("--config", str(path))
 
-        self.assertEqual(bodies, [
-            event,
-            request,
-            {"request_id": "choice-5", "skill": "name_color", "feedback_type": "accept"},
-        ])
+        feedback = {"request_id": "choice-5", "skill": "name_color", "feedback_type": "accept"}
+        self.assertEqual(bodies, [event, request, feedback])
+
+    def test_cli_tokenizes_event_and_context_before_sending(self):
+        with TemporaryDirectory() as directory:
+            path, demo = documented_config(Path(directory))
+            address = "contact@example.invalid"
+            demo["event"]["payload"]["input"]["text"] = address
+            demo["recommendation"]["context"]["text"] = address
+            path.write_text(json.dumps(demo), encoding="utf-8")
+            event, request, _ = self.run_cli("--config", str(path))
+            self.assertEqual(path.read_text(encoding="utf-8"), json.dumps(demo))
+        token = event["payload"]["input"]["text"]
+        self.assertRegex(token, r"^<PII:email:[0-9a-f]+>$")
+        self.assertEqual(request["context"]["text"], token)
 
     def test_unknown_arguments_send_no_requests(self):
         for args in (["--confg", "requests.json"], ["--conf", "requests.json"], ["unexpected"]):
@@ -268,3 +276,24 @@ class TestClientConfig(unittest.TestCase):
                     self.assertEqual(result, 1)
                     self.assertIn("Invalid config", messages[-1])
         factory.assert_not_called()
+
+
+async def test_synthetic_contact_storage(tmp_path):
+    path, demo = documented_config(tmp_path)
+    address = "demo@example.invalid"
+    demo["event"]["payload"]["input"]["text"] = f"How do I change the sign-in address {address}?"
+    path.write_text(json.dumps(demo), encoding="utf-8")
+    store = TrainingDataStore()
+    store.initialize(TrainingDataStoreConfig(base_dir=str(tmp_path), holdout_percentage=0))
+    app = SimpleNamespace(
+        _skill_package=load_skill_package(EXAMPLES / "skill-package.yaml"),
+        _training_data_store=store,
+        _middleware_pipeline=MiddlewarePipeline([PIITokenizer()]),
+        run=AsyncMock(return_value=SimpleNamespace(output={"category": "account", "priority": 3})),
+    )
+    transport = httpx.MockTransport(lambda request: handle_request(ApprenticeServer(app), request))
+    client = httpx.AsyncClient(base_url="http://example.test", transport=transport)
+    result = await main(client_factory=lambda: client, config_path=path)
+    examples = store.iter_training_examples(demo["recommendation"]["skill"])
+    assert examples or result == 1
+    assert all(address not in example.input for example in examples)

@@ -82,8 +82,28 @@ def create_client(*, local_demo: bool = False) -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=BASE_URL, headers=HEADERS, transport=transport)
 
 
+def _tokenize_inputs(event: dict, request: dict) -> tuple[dict, dict]:
+    """Protect configured data before the package handler stores mapped fields."""
+    from apprentice.middleware import MiddlewareContext
+    from apprentice.pii_tokenizer import PIITokenizer
+
+    # Packages can map fields anywhere in the event. Keep routing names and
+    # the optional request ID separate from the data to be tokenized.
+    event_data = {key: value for key, value in event.items() if key != "event_type"}
+    context = MiddlewareContext(
+        request_id=request.get("request_id") or "",
+        task_name=request["skill"],
+        input_data={"event": event_data, "context": request["context"]},
+    )
+    inputs = PIITokenizer().pre_process(context).input_data
+    return (
+        {"event_type": event["event_type"], **inputs["event"]},
+        {**request, "context": inputs["context"]},
+    )
+
+
 def load_requests(config_path: Path | None) -> tuple[dict, dict]:
-    """Use the supplied request bodies as-is, or run the original chat demo."""
+    """Validate and tokenize configured requests, or run the original chat demo."""
     if config_path is not None:
         config = json.loads(config_path.read_text(encoding="utf-8"))
         if not isinstance(config, dict):
@@ -100,7 +120,7 @@ def load_requests(config_path: Path | None) -> tuple[dict, dict]:
             json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
         if not isinstance(request.get("context"), dict):
             raise ValueError("expected a recommendation.context object")
-        return event, request
+        return _tokenize_inputs(event, request)
 
     return (
         {
