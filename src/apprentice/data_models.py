@@ -10,8 +10,8 @@ from enum import Enum
 from math import isfinite
 from typing import Annotated, Any, ClassVar, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo, create_model
-from pydantic import field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo, ValidatorFunctionWrapHandler
+from pydantic import ValidationError as PydanticValidationError, create_model, field_serializer, field_validator
 
 def _enum(name, doc, members):
     return Enum(name, {"__doc__": doc, **{key: key for key in members.split()}}, type=str, module=__name__)
@@ -99,7 +99,6 @@ class ConfidenceSnapshot(BaseModel):
     """Frozen Pydantic model capturing the confidence state for a task at a point in time."""
     model_config = ConfigDict(frozen=True, strict=True)
     _timestamp_adapter: ClassVar[TypeAdapter[datetime]] = TypeAdapter(datetime)
-    _decoded_json: ClassVar[object] = object()  # Only validate_model opts in to parsing decoded JSON.
     task_id: TaskId
     score: ConfidenceScore
     phase: Phase
@@ -110,11 +109,22 @@ class ConfidenceSnapshot(BaseModel):
     trend: float = 0.0
     validate_score_not_nan = _check("score_not_nan", isfinite, "score cannot be NaN or infinite", float, float, "score")
 
-    @field_validator("last_updated")
-    def validate_aware_datetime(cls, v: datetime) -> datetime:
-        if v.tzinfo is None:
+    @field_validator("last_updated", mode="wrap")
+    def validate_aware_datetime(cls, value: Any, parse: ValidatorFunctionWrapHandler, info: ValidationInfo) -> datetime:
+        try:
+            if isinstance(value, str) and info.mode != "python":
+                value = cls._timestamp_adapter.validate_json(json.dumps(value), strict=True)
+            timestamp = parse(value)
+        except PydanticValidationError as exc:  # Never retry a strict Python type error.
+            if isinstance(value, str) and exc.errors()[0]["type"] in {"datetime_parsing", "datetime_from_date_parsing"}:
+                with suppress(ValueError):
+                    parsed = datetime.fromisoformat(value)
+                    if cls.serialize_last_updated(parsed) == value:  # Only the exact overflow fallback.
+                        return parsed
+            raise
+        if timestamp.tzinfo is None:
             raise ValueError("last_updated must be timezone-aware")
-        return v
+        return timestamp
 
     @field_serializer("last_updated", when_used="json")
     @staticmethod
@@ -128,16 +138,6 @@ class ConfidenceSnapshot(BaseModel):
             with suppress(OverflowError):
                 return (value + (target - offset)).replace(tzinfo=timezone(target))
         return value.isoformat()  # No whole-minute offset can keep this instant in years 1–9999.
-
-    @field_validator("last_updated", mode="before")  # JSON and all-string records both need explicit parsing.
-    def parse_json_timestamp(cls, value: Any, info: ValidationInfo) -> Any:
-        if not isinstance(value, str) or (info.mode == "python" and info.context is not cls._decoded_json):
-            return value
-        if "+23:59:" in value or "-23:59:" in value:
-            parsed = datetime.fromisoformat(value)
-            if cls.serialize_last_updated(parsed) == value:  # Only accept the exact overflow fallback.
-                return parsed
-        return value if info.mode == "python" else cls._timestamp_adapter.validate_json(json.dumps(value), strict=True)
 
 AuditEntry = _model("AuditEntry", "Frozen Pydantic model representing a single auditable decision.", _date("timestamp"),
     _nonempty("request_id"), _dicts("metadata"), extra="forbid", timestamp=datetime, request_id=str, task_id=TaskId,
@@ -286,7 +286,7 @@ def deserialize_model(json_data: str, model_type: str) -> Any:
 def validate_model(data: dict, model_type: str) -> list:
     model = _get_model_class(model_type)
     try:
-        model.model_validate(data, strict=False, context=model._decoded_json if model is ConfidenceSnapshot else None)
+        model.model_validate(data, strict=False)
         return []
     except Exception as e:
         if not hasattr(e, "errors"):

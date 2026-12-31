@@ -134,6 +134,11 @@ def test_validate_decoded_boundary_snapshot(boundary_snapshot):
     assert validate_model(decoded, "ConfidenceSnapshot") == []
 
 
+def test_restore_decoded_boundary_snapshot(boundary_snapshot):
+    decoded = json.loads(serialize_model(boundary_snapshot))
+    assert ConfidenceSnapshot.model_validate(decoded, strict=False) == boundary_snapshot
+
+
 def test_boundary_timestamp_string_rejected_by_constructor(boundary_snapshot):
     # Keep the Python Phase enum so only the timestamp can fail strict validation.
     fields = boundary_snapshot.model_dump()
