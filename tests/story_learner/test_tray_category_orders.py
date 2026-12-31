@@ -10,10 +10,19 @@ import pytest
 from apprentice.data_models import Story, StoryStep
 from apprentice.phase_tracking import Phase, PhaseMetrics, PhaseTracker
 from apprentice.story_learner import ApprenticeStoryLearner, ExportedState
-from apprentice.training_data_store import SplitName, StoryCollector, StoryTrainingExample, compute_split
+from apprentice.training_data_store import StoryCollector, StoryTrainingExample
 
 
 CATEGORIES = ("bed.1", "bed1", "bed-1", "a+b", "ab")
+
+# Fixed expectations for tray-0 through tray-49, independent of the collector.
+EXPECTED_SPLITS = (
+    "train", "train", "val", "train", "test", "train", "val", "train", "test", "test",
+    "val", "train", "train", "train", "train", "train", "train", "train", "train", "train",
+    "train", "train", "train", "test", "train", "train", "train", "test", "train", "train",
+    "train", "train", "train", "train", "train", "train", "train", "train", "train", "test",
+    "train", "val", "val", "train", "train", "train", "train", "test", "test", "train",
+)
 
 
 class GradeEvaluator:
@@ -30,6 +39,10 @@ class Tray:
     category: str
     story_id: str
     grade: int
+
+    @property
+    def split(self):
+        return EXPECTED_SPLITS[int(self.story_id.removeprefix("tray-"))]
 
     def write(self, learner):
         story = Story(
@@ -89,9 +102,9 @@ def check_history(learner, history):
         assert summary.metrics == metrics
         if rows:
             by_type[category] = metrics.to_dict()
-        for split in SplitName:
-            expected = [row.example() for row in rows if compute_split(row.story_id) == split]
-            assert learner.get_training_batch(category, split.value) == expected, (category, split)
+        for split in ("train", "val", "test"):
+            expected = [row.example() for row in rows if row.split == split]
+            assert learner.get_training_batch(category, split) == expected, (category, split)
     assert learner.export_state() == ExportedState(
         version=1, phase_metrics={"global": overall.to_dict(), "by_story_type": by_type}
     )
@@ -103,6 +116,18 @@ def test_unwritten_category_sharing_file(tmp_path):
     tray.write(learner)
     assert learner.get_training_batch("bed1", "train") == []
     assert learner.get_training_batch("bed.1", "train") == [tray.example()]
+
+
+def test_batch_limit_applies_after_category_filter(tmp_path):
+    learner = open_learner(tmp_path)
+    # Both categories append to bed1.jsonl. All three stories are in train.
+    Tray("bed.1", "tray-0", 0).write(learner)
+    first_match = Tray("bed1", "tray-1", 1)
+    first_match.write(learner)
+    Tray("bed1", "tray-3", 0).write(learner)
+
+    reopened = open_learner(tmp_path)
+    assert reopened.get_training_batch("bed1", "train", batch_size=1) == [first_match.example()]
 
 
 @pytest.mark.parametrize("first, second", [("bed-1", "bed1"), ("bed.1", "bed1"), ("a+b", "ab")])
@@ -131,15 +156,18 @@ def test_tray_category_orders(tmp_path, seed):
             tray.write(learner)
             history.append(tray)
         elif action == "change":
-            previous = rng.choice(history)
+            selected = rng.choice(history)
+            previous = next(
+                row for row in reversed(history)
+                if row.category == selected.category and row.story_id == selected.story_id
+            )
             tray = Tray(previous.category, previous.story_id, 1 - previous.grade)
             tray.write(learner)
             history.append(tray)
         elif action == "read":
             # Reading one category first must not affect subsequent batches.
             row = rng.choice(history)
-            split = compute_split(row.story_id)
-            assert row.example() in learner.get_training_batch(row.category, split.value)
+            assert row.example() in learner.get_training_batch(row.category, row.split)
         else:
             state = learner.export_state()
             if action == "reopen":
