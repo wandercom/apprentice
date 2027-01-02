@@ -1,6 +1,5 @@
 """Exercise both Python quick starts offline, including the shipped YAML files."""
 
-import logging
 import re
 import shutil
 from html import unescape
@@ -123,16 +122,6 @@ def example_files(tmp_path, monkeypatch):
     key_ref = config["provider"]["api_key"]
     assert key_ref.startswith("env:")
     monkeypatch.setattr("os.environ", {key_ref.removeprefix("env:"): "example-only"})
-
-    # The factory adds a file handler to a process-wide logger.
-    audit = logging.getLogger("apprentice.audit")
-    level = audit.level
-    monkeypatch.setattr(audit, "handlers", [])
-    monkeypatch.setattr(audit, "propagate", False)
-    yield
-    for handler in audit.handlers:
-        handler.close()
-    audit.setLevel(level)
 
 
 async def test_quick_start_with_example_files(published_example, example_files, monkeypatch, capsys):
