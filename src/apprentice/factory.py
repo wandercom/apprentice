@@ -6,8 +6,10 @@ and returns a fully wired Apprentice instance.
 """
 
 import os
+import random
 import time
 import uuid
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -25,16 +27,18 @@ class RouterBudgetAdapter:
     def __init__(self, budget_manager: Any, cost_per_request: Decimal):
         self._bm = budget_manager
         self._cost_per_request = cost_per_request
-        self._reserved_estimates: list[Decimal] = []
+        # Each request runs in its own context, so none can use up another's.
+        self._reserved: ContextVar[Decimal] = ContextVar("reserved", default=Decimal("0"))
 
     async def check_budget(self) -> Any:
         from apprentice.router import BudgetSnapshot
 
         report = self._bm.get_report()
+        self._reserved.set(Decimal("0"))
         try:
             authorization = self._bm.authorize(self._cost_per_request)
             if authorization.allowed:
-                self._reserved_estimates.append(self._cost_per_request)
+                self._reserved.set(self._cost_per_request)
             remaining = authorization.remaining
             is_exhausted = not authorization.allowed
         except Exception:
@@ -51,11 +55,11 @@ class RouterBudgetAdapter:
     async def record_spend(self, cost: float) -> None:
         from apprentice.budget_manager import SpendMetadata
 
-        estimated = self._reserved_estimates.pop(0) if self._reserved_estimates else self._cost_per_request
         if cost <= 0:
-            if hasattr(self._bm, "release_reservation"):
-                self._bm.release_reservation(estimated)
+            await self.release_reservation()
             return
+        estimated = self._reserved.get() or self._cost_per_request
+        self._reserved.set(Decimal("0"))
         metadata = SpendMetadata(
             request_id=str(uuid.uuid4()),
             model_name="remote",
@@ -71,10 +75,9 @@ class RouterBudgetAdapter:
         )
 
     async def release_reservation(self) -> None:
-        if not self._reserved_estimates:
-            return
-        estimated = self._reserved_estimates.pop(0)
-        if hasattr(self._bm, "release_reservation"):
+        estimated = self._reserved.get()
+        self._reserved.set(Decimal("0"))
+        if estimated and hasattr(self._bm, "release_reservation"):
             self._bm.release_reservation(estimated)
 
 
@@ -119,6 +122,9 @@ class RouterConfidenceAdapter:
             "REMOTE_ONLY": Phase.PHASE_1,
             "COACHING": Phase.PHASE_2,
             "COACHING_FULL": Phase.PHASE_2,
+            # A high average score alone doesn't hand work to the local model, because
+            # nothing on this path would take it back. stand_in is how it earns requests.
+            "AUTONOMOUS": Phase.PHASE_1,
             "LOCAL_PRIMARY": Phase.PHASE_3,
             "LOCAL_ONLY": Phase.PHASE_3,
         }
@@ -276,6 +282,9 @@ class RouterAuditAdapter:
                 "total_latency_ms": entry.total_latency_ms,
                 "is_degraded": entry.is_degraded,
                 "is_fallback": entry.is_fallback,
+                "error_detail": entry.error_detail,
+                "check_due": entry.is_coaching_sample,
+                "both_answered": entry.local_model_id is not None and entry.remote_model_id is not None,
             },
         )
         self._logger.log(audit_entry)
@@ -315,9 +324,17 @@ async def build_from_config(config_path: str) -> Any:
         OrchestratorConfig,
     )
     from apprentice.local_model_server import OllamaClient, OllamaClientConfig
-    from apprentice.remote_api_client import RemoteClientConfig, ProviderName, create_remote_client
+    from apprentice.remote_api_client import (
+        PricingTable,
+        ProviderName,
+        RemoteClientConfig,
+        TokenPricing,
+        create_remote_client,
+    )
     from apprentice.router import RequestRouter, RouterConfig
     from apprentice.sampling_scheduler import AdaptiveSamplingScheduler, SamplingSchedulerConfig
+    from apprentice.stand_in import StandInGate
+    from apprentice.stand_in_rules import StandInRules
     from apprentice.task_registry import (
         TaskConfig as TRTaskConfig,
         ConfidenceThresholds as TRThresholds,
@@ -500,6 +517,11 @@ async def build_from_config(config_path: str) -> Any:
         provider=ProviderName.anthropic,
         model=cfg.provider.model,
         api_key_env_var=api_key_env_var,
+        # Without a price, every call costs nothing and the budget never ends.
+        pricing_overrides=PricingTable(entries={cfg.provider.model: TokenPricing(
+            input_cost_per_token=cfg.budget.cost_per_input_token,
+            output_cost_per_token=cfg.budget.cost_per_output_token,
+        )}),
     ))
 
     # (7) Ollama Client
@@ -508,12 +530,18 @@ async def build_from_config(config_path: str) -> Any:
     # (8) Confidence Engine
     task_eval_configs = {}
     for task in cfg.tasks:
-        ev_type = task.evaluators[0].type.value
-        mfields = [mf.name for ev in task.evaluators for mf in ev.match_fields]
+        primary = task.evaluators[0]
+        # Keep the combined field list for ordinary comparisons.
+        all_fields = [mf.name for ev in task.evaluators for mf in ev.match_fields]
         task_eval_configs[task.task_name] = {
-            "evaluator_type": ev_type,
-            "params": {"match_fields": mfields},
+            "evaluator_type": primary.type.value,
+            "params": {"match_fields": all_fields},
         }
+        if cfg.strict_structured_match and primary.type == config_loader.EvaluatorTypeName.structured_match:
+            task_eval_configs[task.task_name]["labeled_params"] = {
+                "match_fields": list(dict.fromkeys(mf.name for mf in primary.match_fields)),
+                "strict_structured_match": True,
+            }
 
     confidence_engine = ConfidenceEngine(
         ConfidenceEngineConfig(
@@ -577,8 +605,24 @@ async def build_from_config(config_path: str) -> Any:
         confidence_engine, [t.task_name for t in cfg.tasks], tds, ollama_client,
     )
     sampling_adapter = RouterSamplingAdapter(sampling_scheduler, confidence_adapter, budget_adapter)
+    # Opt-in: the local model earns requests one kind at a time.
+    stand_in = None
+    if cfg.stand_in is not None:
+        stand_in = StandInGate(
+            StandInRules(**cfg.stand_in.model_dump(exclude={"record_path"})),
+            record_path=Path(cfg.stand_in.record_path),
+            costly_model=cfg.provider.model,
+            rng=random.SystemRandom(),
+            tasks={
+                task.task_name: {
+                    **task.model_dump(mode="json", include={"prompt_template", "input_schema", "output_schema"}),
+                    "output": [field.name for field in task.output_schema if field.required],
+                }
+                for task in cfg.tasks
+            },
+        )
     router = RequestRouter(
-        config=RouterConfig(),
+        config=RouterConfig(stop_when_exhausted=cfg.budget.on_exhausted == "stop"),
         budget_manager=budget_adapter,
         confidence_engine=confidence_adapter,
         sampling_scheduler=sampling_adapter,
@@ -586,6 +630,7 @@ async def build_from_config(config_path: str) -> Any:
         remote_model_backend=RouterRemoteAdapter(remote_client, require_pii_guard=True),
         training_data_collector=RouterTrainingAdapter(tds),
         audit_logger=RouterAuditAdapter(audit_logger),
+        stand_in=stand_in,
     )
 
     # (13) Build Apprentice
@@ -642,6 +687,7 @@ async def build_from_config(config_path: str) -> Any:
     )
 
     # Attach extra components for serve daemon access
+    apprentice.stand_in = stand_in
     apprentice._ft_orchestrator = ft_orchestrator
     apprentice._ft_version_store = ft_version_store
     apprentice._model_validator = model_validator

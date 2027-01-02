@@ -136,7 +136,7 @@ class CorrelationHistory(BaseModel):
     task_type: str
     windows_requested: int
     windows_available: int
-    windows: list[CorrelationWindow]
+    windows: tuple[CorrelationWindow, ...]
 
     @field_validator('windows_requested')
     @classmethod
@@ -161,7 +161,7 @@ class Alert(BaseModel):
     alert_type: AlertType
     severity: AlertSeverity
     message: str
-    task_type: Optional[str] = None
+    task_type: Optional[str] = ""
     timestamp: str
 
 

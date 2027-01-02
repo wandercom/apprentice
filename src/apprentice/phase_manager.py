@@ -1,6 +1,7 @@
 import logging
 import math
 from enum import Enum
+from threading import RLock
 from typing import Protocol
 from pydantic import BaseModel, Field, model_validator, ConfigDict
 
@@ -177,81 +178,115 @@ class PhaseManager:
 
     def __init__(self, clock: Clock):
         self._clock = clock
+        # A str subclass can call back into this manager while hashing a task ID.
+        self._lock = RLock()
         self._task_states: dict[str, TaskPhaseState] = {}
+        self._quiet = False
 
-    def evaluate(self, metrics: PhaseMetrics, thresholds: PhaseThresholds) -> EvaluateResult:
-        """Apply cooldown and record any change in the computed phase."""
+    def scratch(self, task_id: str) -> "PhaseManager":
+        """A copy holding this task's state, for asking "what if" without changing anything."""
+        copy = PhaseManager(clock=self._clock)
+        copy._quiet = True
+        state = self.get_task_state(task_id)
+        if state is not None:
+            copy._task_states[task_id] = state
+        return copy
+
+    def adopt(self, other: "PhaseManager", task_id: str) -> None:
+        """Take over this task's state from a copy that has moved on."""
+        state = other.get_task_state(task_id)
+        if state is not None:
+            with self._lock:
+                self._task_states[task_id] = state
+
+    def evaluate(
+        self,
+        metrics: PhaseMetrics,
+        thresholds: PhaseThresholds,
+        *,
+        new_evidence: bool = True,
+        hold_demotions: bool = True,
+    ) -> EvaluateResult:
+        """Apply cooldown and record any change in the computed phase.
+
+        Cooldown counts evaluations that bring new evidence. With new_evidence
+        false, a call can look at the phase as often as it likes and never wear the
+        cooldown down. With hold_demotions false, cooldown holds only promotions.
+        """
         if math.isnan(metrics.rolling_correlation):
             raise ValueError("rolling_correlation must not be NaN. Caller must handle insufficient data.")
         try:
             timestamp = self._clock.now()
         except Exception as e:
             raise RuntimeError("Clock dependency failed to provide valid ISO 8601 timestamp.") from e
-        computation_result = compute_phase(metrics, thresholds)
-        new_phase = computation_result.phase
-        if metrics.task_id not in self._task_states:
-            self._task_states[metrics.task_id] = TaskPhaseState(
-                task_id=metrics.task_id,
-                current_phase=Phase.REMOTE_ONLY,
-                windows_since_last_transition=0,
-                transition_history=[],
+        # Keep caller-specific attributes (such as private locks) out of audit events.
+        metrics = PhaseMetrics(**{name: getattr(metrics, name) for name in PhaseMetrics.model_fields})
+        computed = compute_phase(metrics, thresholds)
+        task_id = metrics.task_id
+        with self._lock:
+            state = self._task_states.get(task_id)
+            if state is None:
+                state = TaskPhaseState(task_id=task_id, current_phase=Phase.REMOTE_ONLY, windows_since_last_transition=0)
+            old_phase = state.current_phase
+            changed = computed.phase != old_phase
+            demoted = computed.phase.level < old_phase.level
+            # Without new evidence, the answer is the one the last evidence gave.
+            elapsed = state.windows_since_last_transition
+            if not new_evidence:
+                elapsed = max(0, elapsed - 1)
+            cooldown_active = (
+                changed and bool(state.transition_history)
+                and (hold_demotions or not demoted)
+                and elapsed < thresholds.cooldown_windows
             )
-        task_state = self._task_states[metrics.task_id]
-        old_phase = task_state.current_phase
-        cooldown_active = (
-            new_phase != old_phase
-            and bool(task_state.transition_history)
-            and task_state.windows_since_last_transition < thresholds.cooldown_windows
-        )
-        transition_event = None
-        if new_phase != old_phase and not cooldown_active:
-            trigger = computation_result.trigger
-            if old_phase == Phase.REMOTE_ONLY and not task_state.transition_history:
-                trigger = TransitionTrigger.INITIAL_ASSIGNMENT
-            transition_event = PhaseTransition(
-                task_id=metrics.task_id,
-                from_phase=old_phase,
-                to_phase=new_phase,
-                trigger=trigger,
-                timestamp=timestamp,
-                metrics_snapshot=metrics,
-            )
-            task_state.current_phase = new_phase
-            task_state.windows_since_last_transition = 0
-            task_state.transition_history.append(transition_event)
+            event = None
+            if changed and not cooldown_active:
+                trigger = computed.trigger if state.transition_history else TransitionTrigger.INITIAL_ASSIGNMENT
+                event = PhaseTransition(
+                    task_id=task_id, from_phase=old_phase, to_phase=computed.phase,
+                    trigger=trigger, timestamp=timestamp, metrics_snapshot=metrics,
+                )
+                state.transition_history.append(event.model_copy(deep=True))
+                state.current_phase = computed.phase
+                state.windows_since_last_transition = 0
+            elif new_evidence:
+                state.windows_since_last_transition += 1
+            self._task_states[task_id] = state
+            result = EvaluateResult(current_phase=state.current_phase, transition=event, cooldown_active=cooldown_active)
+        if event is not None and not self._quiet:
             _log(
                 "info",
-                f"Phase transition for task {metrics.task_id}: {old_phase.value} → {new_phase.value} (trigger: {trigger.value})",
+                f"Phase transition for task {task_id}: {old_phase.value} → {event.to_phase.value} (trigger: {event.trigger.value})",
             )
-        else:
-            task_state.windows_since_last_transition += 1
-        return EvaluateResult(
-            current_phase=task_state.current_phase,
-            transition=transition_event,
-            cooldown_active=cooldown_active,
-        )
+        return result
 
     def get_task_phase(self, task_id: str) -> Phase:
-        state = self.get_task_state(task_id)
-        return state.current_phase if state else Phase.REMOTE_ONLY
+        with self._lock:
+            state = self._lookup_state(task_id)
+            return state.current_phase if state else Phase.REMOTE_ONLY
 
     def get_task_state(self, task_id: str) -> OptionalTaskPhaseState:
+        with self._lock:
+            state = self._lookup_state(task_id)
+            return state.model_copy(deep=True) if state is not None else None
+
+    def _lookup_state(self, task_id: str) -> OptionalTaskPhaseState:
         if not task_id:
             raise ValueError("task_id must be a non-empty string.")
         return self._task_states.get(task_id)
 
     def get_transition_history(self, task_id: str) -> PhaseTransitionList:
         state = self.get_task_state(task_id)
-        return state.transition_history.copy() if state else []
+        return state.transition_history if state else []
 
     def reset_task(self, task_id: str) -> bool:
-        if not task_id:
-            raise ValueError("task_id must be a non-empty string.")
-        if task_id in self._task_states:
-            del self._task_states[task_id]
-            _log("info", f"Reset task state for task {task_id}")
-            return True
-        return False
+        with self._lock:
+            if not task_id:
+                raise ValueError("task_id must be a non-empty string.")
+            if self._task_states.pop(task_id, None) is None:
+                return False
+        _log("info", f"Reset task state for task {task_id}")
+        return True
 
 
 _global_manager: PhaseManager | None = None
@@ -270,8 +305,20 @@ def _get_global_manager() -> PhaseManager:
     return _global_manager
 
 
-def evaluate(metrics: PhaseMetrics, thresholds: PhaseThresholds) -> EvaluateResult:
-    return _get_global_manager().evaluate(metrics, thresholds)
+def evaluate(
+    metrics: PhaseMetrics, thresholds: PhaseThresholds, *, new_evidence: bool = True, hold_demotions: bool = True,
+) -> EvaluateResult:
+    return _get_global_manager().evaluate(
+        metrics, thresholds, new_evidence=new_evidence, hold_demotions=hold_demotions
+    )
+
+
+def scratch(task_id: str) -> PhaseManager:
+    return _get_global_manager().scratch(task_id)
+
+
+def adopt(other: PhaseManager, task_id: str) -> None:
+    _get_global_manager().adopt(other, task_id)
 
 
 def get_task_phase(task_id: str) -> Phase:

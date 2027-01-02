@@ -121,6 +121,7 @@ async def handle_recommend(apprentice: Any, request: RecommendRequest) -> Recomm
                     task_id=task_name,
                     example_count=0,
                     local_model_available=True,
+                    look_only=True,
                 )
                 confidence = snap.correlation_score or 0.0
             except Exception:
@@ -155,10 +156,13 @@ async def list_skills(apprentice: Any) -> list[SkillInfo]:
         ce = getattr(apprentice, '_confidence_engine', None)
         if ce is not None and hasattr(ce, 'get_snapshot'):
             try:
+                store = getattr(apprentice, '_training_data_store', None)
+                stored = store.get_example_count(name).total if store is not None else 0
                 snap = ce.get_snapshot(
                     task_id=name,
-                    example_count=0,
+                    example_count=stored if isinstance(stored, int) else 0,
                     local_model_available=True,
+                    look_only=True,
                 )
                 phase = snap.phase
                 confidence = snap.correlation_score

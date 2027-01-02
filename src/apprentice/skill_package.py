@@ -464,18 +464,36 @@ def load_skill_package(
     """Load and validate a skill package YAML file."""
     data = _read_package_yaml(path)
     for overlay_path in overlay_paths or []:
-        overlay_data = _read_package_yaml(overlay_path)
-        data = merge_package_data(data, overlay_data)
+        data = merge_package_data(data, _read_package_yaml(overlay_path))
     package = SkillPackage(**data)
+    _validate_catalog_uniqueness([package])
     if environment and environment not in package.environments and environment != package.runtime.name:
         raise ValueError(f"skill package environment '{environment}' is not defined")
     return package
+
+
+def _validate_catalog_uniqueness(packages: list[SkillPackage]) -> None:
+    seen_skills: set[str] = set()
+    event_owners: dict[str, SkillPackage] = {}
+    for package in packages:
+        for skill in package.skills:
+            if skill.name in seen_skills:
+                raise ValueError(f"duplicate skill '{skill.name}' across skill packages")
+            seen_skills.add(skill.name)
+        for mapping in package.event_mappings:
+            if (owner := event_owners.get(mapping.event_type)) is not None:
+                location = f"in skill package '{package.package_id}'"
+                if owner is not package:
+                    location = f"across skill packages '{owner.package_id}' and '{package.package_id}'"
+                raise ValueError(f"duplicate event mapping '{mapping.event_type}' {location}")
+            event_owners[mapping.event_type] = package
 
 
 def compose_skill_packages(packages: list[SkillPackage]) -> SkillPackage:
     """Compose independent packages into one runtime registry package."""
     if not packages:
         raise ValueError("at least one skill package is required")
+    _validate_catalog_uniqueness(packages)
     if len(packages) == 1:
         return packages[0]
 
@@ -484,31 +502,12 @@ def compose_skill_packages(packages: list[SkillPackage]) -> SkillPackage:
         "schema_version": SUPPORTED_SCHEMA_VERSION,
         "version": max(package.version for package in packages),
         "description": "Composed Apprentice skill package registry.",
-        "runtime": {
-            "name": "default",
-            "tool_endpoint_overrides": {},
-            "auth_refs": {},
-            "enabled_skills": [],
-            "disabled_tools": [],
-            "feature_flags": {},
-        },
+        "runtime": RuntimeBindingSpec().model_dump(),
         "environments": {},
-        "skills": [],
-        "event_mappings": [],
+        "skills": [skill.model_dump() for pkg in packages for skill in pkg.skills],
+        "event_mappings": [m.model_dump() for pkg in packages for m in pkg.event_mappings],
     }
-    seen_skills: set[str] = set()
-    seen_events: set[str] = set()
     for package in packages:
-        for skill in package.skills:
-            if skill.name in seen_skills:
-                raise ValueError(f"duplicate skill '{skill.name}' across skill packages")
-            seen_skills.add(skill.name)
-            data["skills"].append(skill.model_dump())
-        for mapping in package.event_mappings:
-            if mapping.event_type in seen_events:
-                raise ValueError(f"duplicate event mapping '{mapping.event_type}' across skill packages")
-            seen_events.add(mapping.event_type)
-            data["event_mappings"].append(mapping.model_dump())
         data["runtime"] = _merge_runtime_data(data["runtime"], package.runtime.model_dump())
         for env_name, runtime in package.environments.items():
             existing = data["environments"].get(env_name)
@@ -581,21 +580,19 @@ def _merge_named_list(
     merge_skill_members: bool = False,
 ) -> list[Any]:
     result = copy.deepcopy(base)
-    index = {
-        item.get(key): i
-        for i, item in enumerate(result)
-        if isinstance(item, dict) and item.get(key) is not None
-    }
+    index = {item[key]: i for i, item in enumerate(result) if isinstance(item, dict) and item.get(key) is not None}
+    merge = _merge_skill_like if merge_skill_members else _deep_merge_dict
+    seen_events: set[str] = set()
     for item in overlay:
+        if key == "event_type" and isinstance(item, dict) and isinstance(event := item.get(key), str):
+            if event in seen_events:
+                raise ValueError(f"duplicate event mapping '{event}' in skill package overlay")
+            seen_events.add(event)
         if not isinstance(item, dict) or item.get(key) not in index:
             result.append(item)
             continue
-        existing = result[index[item[key]]]
-        result[index[item[key]]] = (
-            _merge_skill_like(existing, item)
-            if merge_skill_members
-            else _deep_merge_dict(existing, item)
-        )
+        position = index[item[key]]
+        result[position] = merge(result[position], item)
     return result
 
 

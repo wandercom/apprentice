@@ -308,18 +308,11 @@ class TestTaskRegistryLookup:
         assert result.name == "classify_email"
         assert result == tc
 
-    def test_get_task_prefix_resolution_only_strips_first_colon(self):
-        # Suffix resolution strips up to and including the first ":".
-        # If a registered task name itself contains a ":", a chained
-        # prefix like "tenant:env:task_name" still resolves correctly
-        # because the stripped suffix "env:task_name" is then matched
-        # against the registry — registered task names without colons
-        # match the canonical post-first-colon form.
-        tc = make_task_config(name="classify_email")
-        registry = TaskRegistry([tc])
-        # "tnt_abc:classify_email" -> suffix "classify_email" -> match
-        result = registry.get_task("tnt_abc:classify_email")
-        assert result.name == "classify_email"
+    def test_any_number_of_prefixes_resolves_to_the_registered_name(self):
+        # A registered name can't contain ":", so what follows the last one is the task.
+        registry = TaskRegistry([make_task_config(name="classify_email")])
+        assert registry.get_task("org:tenant:classify_email").name == "classify_email"
+        assert "org:tenant:classify_email" in registry
 
     def test_get_task_unknown_prefixed_name_still_raises(self):
         # Suffix fallback only matches when the suffix is registered;

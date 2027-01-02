@@ -33,6 +33,7 @@ ml = [
     "transformers>=4.35.0",
     "torch>=2.0.0",
     "datasets>=2.14.0",
+    "sentence-transformers",
 ]
 lint = [
     "ruff>=0.4.0",

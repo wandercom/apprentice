@@ -4,54 +4,35 @@
 
 Apprentice is an adaptive model distillation framework. It starts by routing every request to a frontier API (Claude, GPT, etc.), collects the outputs as training data, fine-tunes a local model, then progressively shifts traffic to it — while continuously verifying quality. The goal: replace a $15/M-token API with a $0 local model that produces equivalent results for your specific tasks.
 
-The caller sends a request and gets a response. They don't know whether it came from Claude, a LoRA on Llama, or both. That's the point.
-
 ## When to Use Apprentice
 
-Apprentice is for **recurring, domain-specific tasks** where a general-purpose frontier model is overkill once you have enough examples. If you're making 10 API calls a day, the cost savings don't justify the infrastructure. If you're making 10,000, they do.
-
-Use Apprentice when:
-- You have **repetitive tasks** with consistent structure (classification, extraction, routing, summarization)
-- You're spending **real money on API calls** that a fine-tuned 8B model could handle
-- You need **quality guarantees** — not "hope the local model is good enough" but measurable correlation scores
-- You want **phased rollout** — not a hard cutover, but a gradual, data-driven transition
-- The task has a **clear evaluation criteria** (exact match, structured field comparison, semantic similarity)
-
-Don't use Apprentice when:
-- Every request is unique and creative (novel writing, open-ended brainstorming)
-- You need the frontier model's full reasoning capability, not a specialized subset
-- Your volume is low enough that API costs don't matter
-- You're already happy with prompt engineering alone
-
-## Philosophy: Models Are Commodities, Data Is the Asset
-
-The frontier model is a teacher, not a dependency. Apprentice treats API calls as training signals — every response is simultaneously a result and a labeled example. Over time, the local model absorbs the teacher's behavior for your specific domain. The API bill goes down. The local model gets better. The quality metrics prove it.
-
-This is the opposite of prompt engineering. Prompt engineering optimizes the question you ask a smart model. Apprentice optimizes which model you ask, based on evidence that a cheaper one gives the same answer.
-
-The confidence engine doesn't trust the local model by default. It earns trust through a sliding window of comparison scores. Phase transitions happen mechanically: 50 examples collected → start comparing; 0.85 correlation sustained → start routing locally. If correlation drops, traffic shifts back. No manual intervention required.
+Apprentice works best for high-volume tasks like classification, extraction, routing, or summarization where you can measure agreement between models. For occasional requests, creative work, or tasks that require the frontier model's full reasoning ability, the infrastructure cost may outweigh the savings.
 
 ## Quick Start
 
+Use Python 3.12+ and a [source checkout](https://github.com/wandercom/apprentice).
+From the repository root, install the version that matches the example YAML files.
+
 ```bash
-pip install apprentice-ai
+python -m pip install -e .
+cd examples
 ```
+
+[`apprentice.yaml`](examples/apprentice.yaml) loads [`skill-package.yaml`](examples/skill-package.yaml)
+from the same directory. Set the environment variable referenced by `provider.api_key`
+to your provider key, omitting the `env:` prefix from the variable name.
+Run this code inside an async function with `examples/` as your working directory.
 
 ```python
 from apprentice import Apprentice
 
-app = await Apprentice.create("apprentice.yaml")
-
-# Routing is automatic — you don't choose the model
-response = await app.run("classify_ticket", {
-    "text": "My payment didn't go through",
-    "metadata": {"source": "email"}
-})
-
-print(response.result)   # {"category": "billing", "priority": 2}
-print(response.source)   # "local" or "remote" or "dual"
-
-await app.close()
+app = await Apprentice.from_config("apprentice.yaml")
+async with app:
+    response = await app.run("classify_ticket", {
+        "text": "My payment didn't go through",
+    })
+    print(response.output)
+    print(response.source.value)  # "local" or "remote"
 ```
 
 ## How It Works
@@ -80,19 +61,11 @@ Router ────────────────────────�
   └──────────────────────────────────────────────────────────────────┘
 ```
 
-**Three phases, all data-driven:**
-
-1. **Cold Start** — Every request goes to the remote API. Responses are stored as training examples. After enough examples accumulate (configurable threshold), fine-tuning begins.
-2. **Reinforcement** — Both models process each request. The evaluator scores local vs. remote output. A rolling window tracks correlation. When sustained correlation exceeds the threshold, the system promotes to Phase 3.
-3. **Steady State** — The local model handles most traffic. An adaptive sampler periodically sends requests to both models to verify quality hasn't degraded. If it has, the system automatically regresses to Phase 2.
+Each task advances independently. Once it has enough examples, Apprentice fine-tunes the local model and tracks agreement with the remote model over a rolling window. Agreement alone doesn't hand work to the local model: the remote one keeps answering, and the status shows the phase the score has reached as `score_phase`. To let the local model take over, see [Making the local model earn its work](#making-the-local-model-earn-its-work).
 
 ## PII Protection
 
-Apprentice includes a built-in PII detection and tokenization middleware that scrubs sensitive data before it reaches models, training stores, or audit logs. The system uses a hybrid multi-modal approach that combines fast regex patterns with optional NER model inference.
-
-Factory-built Apprentice instances fail closed for frontier egress: if the PII
-middleware does not certify a request, remote model calls are blocked rather than
-sent raw.
+Apprentice replaces sensitive data with tokens before it reaches models, training stores, or audit logs. Factory-built instances block remote calls unless the PII middleware certifies the request.
 
 ### Detection Modes
 
@@ -102,13 +75,7 @@ sent raw.
 | `hybrid` | Regex + field heuristics + NER model | ~50ms | `pip install apprentice-ai[ml]` |
 | `ner_only` | NER model only | ~50ms | `pip install apprentice-ai[ml]` |
 
-### What It Detects
-
-**Regex**: Emails, phone numbers, SSNs, credit cards, IP addresses, API keys, dates of birth
-**Field Heuristics**: Sensitive field names (email, phone, ssn, password, etc.) + learned patterns from prior detections
-**NER Model**: Person names, locations, organizations, miscellaneous entities — unstructured PII that regex can't catch
-
-### How It Works
+Regex patterns catch emails, phone numbers, SSNs, credit cards, IP addresses, API keys, and dates of birth. Field heuristics flag sensitive field names and learn from repeated detections and feedback. Named entity recognition (NER) finds names, locations, and organizations in free text.
 
 ```
 Input data (may contain PII)
@@ -127,8 +94,6 @@ Replace spans with opaque tokens → model sees __PII_EMAIL_a1b2c3__
 Post-process: restore tokens → original PII for end user
 ```
 
-The system learns over time — fields that repeatedly contain PII get auto-flagged, and user feedback (false positives/negatives) adjusts confidence.
-
 ### Configuration
 
 ```yaml
@@ -146,8 +111,6 @@ pii:
 ```
 
 ### Evaluation
-
-Apprentice includes a built-in evaluation harness for measuring PII detection quality against labeled datasets:
 
 ```bash
 # Ingest the ai4privacy/pii-masking-200k dataset
@@ -197,48 +160,100 @@ When running `apprentice serve`, the following endpoints are available:
 
 ## Configuration
 
-See [`examples/apprentice.yaml`](examples/apprentice.yaml) for a complete example.
+Save this standalone example as `apprentice.yaml`. The loader reads separate thresholds for each task and a shared budget of $10 per day and $150 per month. Before making requests, set `ANTHROPIC_API_KEY` in your environment and adjust the token costs to match your provider's rates.
 
 ```yaml
+provider:
+  api_base_url: https://api.anthropic.com
+  api_key: "env:ANTHROPIC_API_KEY"
+  model: "claude-sonnet-4-5-20250929"
+
+local_model: {endpoint: "http://localhost:11434", model_name: "llama3.1:8b"}
+
 tasks:
-  - name: classify_ticket
-    prompt_template: "Classify: {text}"
-    evaluator: structured_match
-    match_fields: [category, priority]
-    confidence_thresholds:
-      phase2: 50        # examples before Phase 2 begins
-      phase3: 0.85      # sustained correlation to enter Phase 3
+  - task_name: classify_ticket
+    prompt_template: 'Classify this ticket. Return compact JSON with "category" then "priority" as strings. Ticket: {text}'
+    input_schema: [{name: text, type: string}]
+    output_schema: [{name: category, type: string}, {name: priority, type: string}]
+    evaluators:
+      - type: exact_match
+        match_fields: [{name: category}, {name: priority}]
+    min_training_examples: 50
+    thresholds: {local_ready: 0.70, local_only: 0.85}
 
-  - name: extract_entities
-    prompt_template: "Extract entities from: {text}"
-    evaluator: semantic_similarity
-    confidence_thresholds:
-      phase2: 100
-      phase3: 0.90
-
-remote:
-  provider: anthropic
-  model: claude-sonnet-4-5-20250929
-  api_key: env:ANTHROPIC_API_KEY
-
-local:
-  backend: ollama
-  base_model: llama3.1:8b
+  - task_name: extract_entities
+    prompt_template: 'Extract named entities. Return compact JSON with a comma-separated "entities" string. Text: {text}'
+    input_schema: [{name: text, type: string}]
+    output_schema: [{name: entities, type: string}]
+    evaluators:
+      - type: exact_match
+        match_fields: [{name: entities}]
+    min_training_examples: 100
+    thresholds: {local_ready: 0.75, local_only: 0.90}
 
 budget:
-  monthly_limit_usd: 150.00
-  alert_threshold_pct: 80
+  max_daily_cost_usd: 10.00
+  max_monthly_cost_usd: 150.00
+  cost_per_input_token: 0.000003
+  cost_per_output_token: 0.000015
 
-server:
-  host: 0.0.0.0
-  port: 8787
+finetuning: {backend: local_lora, model_base: "llama3.1:8b"}
+audit: {log_path: .apprentice/audit.log}
+training_data: {storage_dir: .apprentice/training_data/}
 ```
+
+To start the HTTP server locally, run `apprentice --config apprentice.yaml serve --host 127.0.0.1 --port 8787`.
+
+- **Phase changes** use the first task's settings for both tasks (50 examples, `local_ready` 0.70 and `local_only` 0.85). The loader reads the settings for `extract_entities` (100 examples, 0.75 and 0.90), but the server does not apply them.
+- **Scoring** uses `exact_match` for both tasks. The loader requires `match_fields`, but the evaluator ignores them and compares the raw output strings. Equivalent JSON can score zero if whitespace or key order differs.
+- **Fine-tuning** with `local_lora` is simulated. The server writes run metadata to `manifest.json` without training a model.
+
+See [`examples/apprentice.yaml`](examples/apprentice.yaml) for more options.
+
+### Making the local model earn its work
+
+By default the local model is scored on how often it agrees with the remote one, and it answers when the budget runs out, whether or not it has earned that. Two settings change this:
+
+- **`budget.on_exhausted: stop`** refuses the request when the money runs out, instead of using a local model that hasn't earned it.
+- **`stand_in`** makes the local model earn each kind of request apart, by passing an exam on cases that a person or an outside record has settled. Neither model may settle a case. Everything it hasn't earned goes to the remote model.
+
+```yaml
+budget: {..., on_exhausted: stop}
+
+stand_in:
+  kind_field: category   # the output field that names the kind of request
+  match_fields: [category]
+  mark: 0.98             # it must be right at least this often...
+  risk: 0.05             # ...with this much chance of being fooled
+  check_share: 0.10      # requests that both models still answer
+```
+
+```python
+from apprentice.factory import build_from_config
+from apprentice.stand_in import ExamCase
+
+app = await build_from_config("examples/stand_in.yaml")
+gate = app.stand_in
+gate.exam("classify_ticket", "llama3.1:8b", [ExamCase("t-1", '{"category": "billing"}', right=True), ...], settled_by="support team")
+gate.report("classify_ticket", "llama3.1:8b")   # each kind, its mistakes and what waits to be settled
+gate.settle(request_id, stand_in_right=False, settled_by="support team")
+```
+
+**Who names the kind.** With `kind_field`, the local model sorts its own requests, so the exam has to include the ones it misreads. Draw the cases at random from everything that arrives, strange requests too, and pass the local model's own answer to each. A strange request it takes for billing is then a mistake in billing. If your application already knows the kind of request, put it in the input and name that field in `request_field`; a request without it always goes to the remote model. An answer that isn't JSON with every required output field goes to the remote model as well; for a task answered in free text, mark no output field as required.
+
+**Earning it.** With `mark: 0.98`, a kind needs 183 settled cases with no mistake to pass on the first try, and more on each later try. A pass belongs to one model name, one wording of the task and one set of rules, and ends when any of them changes, or after 90 days. Apprentice goes by the model's name, so give new weights a new name. If a faster path starts answering ahead of the local model, name it in `in_front`: the easy requests are gone, so every kind must pass again on what's left.
+
+**Losing it.** One settled mistake takes the kind back at once, even for an answer that's about to go out. When both models answer and differ, the remote answer goes out and the case waits for somebody to settle it; so do some of the cases where they agree, since they can be wrong together, and every check that couldn't be made because the money was spent or the remote model was down. `report` shows each waiting case with the request and both answers. Five of them pause the kind. A new exam doesn't clear them.
+
+**The record.** `.apprentice/stand_in.jsonl` is only ever added to, and several processes on one machine can share it. It holds the text of waiting cases, so protect it like the training data. The small `.lock` file beside it says whether the record is whole and how long it is. If a save is cut off, lines go missing or a result can't be saved, nothing counts as earned in any process, before or after a restart, and everything goes to the remote model. Answers from a process that knows its record can't be trusted carry the status `degraded`, and so do their audit entries. The log names the case that wasn't saved.
+
+**What it can't promise.** If the disk refuses every write, even that mark, only the process that lost the result knows. It retries the mark on each request until it's saved. Until then, other processes that share the record go on trusting the old pass, and if this one dies first, so does its replacement. The same goes for an older copy of both files put back from a backup. So treat a `degraded` answer as an alarm: stop every process that shares the record, repair the disk, move both files away together, and hold the exams again before you start them.
+
+Exams and settling are Python calls for now; the HTTP server has no route for them. [`examples/stand_in.yaml`](examples/stand_in.yaml) is a complete configuration.
 
 ### External Skill Packages
 
-Apprentice's repo should not contain your product-specific ontology. Keep that
-in the host application's repo or deploy-time config directory, then point
-Apprentice at it from the launch config:
+Keep private packages in your host application or deployment directory. See [`examples/skill-package.yaml`](examples/skill-package.yaml) for how to define skills, actions, constraints, tools, evaluators, and event mappings. Reference the package and any overlays in your launch configuration.
 
 ```yaml
 skill_package:
@@ -264,23 +279,9 @@ Run it the same way from a shell, systemd unit, or launchd plist:
 apprentice --config ~/MyProject/apprentice.yaml serve --host 127.0.0.1 --port 8710
 ```
 
-The package declares skills, methods of evocation, actions, outcomes,
-parameters, constraints, tools, evaluator bindings, multimodal artifacts,
-feedback signals, compatibility metadata, runtime/environment bindings, and
-event mappings. See
-[`examples/skill-package.yaml`](examples/skill-package.yaml) for the public
-shape. Private packages should live outside this repository.
+Use the [HTTP endpoints](#http-server-endpoints) to discover tools, check constraints, and submit draft/final pairs. Pass `method` and `action` to `POST /v1/run`. Keep tenant IDs out of package files. A request for `tenant-1:classify_ticket` resolves to the package skill `classify_ticket`.
 
-Package-aware clients can inspect the loaded package with `GET
-/v1/skill-package`, preflight constraints with `POST /v1/constraints/check`,
-pass `method` and `action` to `POST /v1/run`, and submit externally generated
-draft/final training pairs with `POST /v1/labeled-examples`. Tenant-qualified
-task names such as `tenant-1:classify_ticket` resolve against the package skill
-`classify_ticket`, so tenant identifiers do not belong in the package file.
-`GET /v1/package-registry` and `GET /v1/tools` expose a compact runtime view for
-hosts that want discovery without parsing YAML directly.
-
-Package files can be checked before deployment:
+Before deployment, validate the package and review changes. The diff classifies them as breaking, warning, or safe.
 
 ```bash
 apprentice package validate ~/MyProject/apprentice.skill.yaml \
@@ -291,54 +292,13 @@ apprentice package inspect ~/MyProject/apprentice.skill.yaml --json
 apprentice package diff ~/MyProject/apprentice.v2.yaml --compare-to ~/MyProject/apprentice.v1.yaml
 ```
 
-The built-in runtime resolves credentials from environment variables referenced
-by `auth_ref` and redacts them in diagnostics. Direct tool execution is
-fail-closed: inert `builtin` tools may run through the built-in preflight client,
-but HTTP, `cli`, `python`, and `mcp` tools require an explicit host preflight
-client before execution. Unsupported tool kinds remain discoverable but are not
-executed by Apprentice's built-in runtime.
+The runtime resolves `auth_ref` from environment variables and redacts credentials in diagnostics. Only inert `builtin` tools can run with the default preflight client. HTTP, `cli`, `python`, and `mcp` tools require a host preflight client. The runtime lists unsupported tools but never executes them.
 
-When a package is loaded by the factory, Apprentice persists active registry
-metadata to `.apprentice/package_registry.json`, including package ID, version,
-schema version, fingerprint, environment, overlays, and validation diagnostics.
-`apprentice package diff` classifies package changes as breaking, warning, or
-safe to support migration review before deployment.
-
-### Multi-Task Configuration
-
-Each task gets its own phase progression, confidence window, and evaluator. A single Apprentice instance can manage dozens of tasks simultaneously — one might be in Phase 3 (local model proven) while another is still collecting examples in Phase 1.
+The factory saves package and schema versions, package ID, fingerprint, environment, overlays, and validation diagnostics in `.apprentice/package_registry.json`.
 
 ## Architecture
 
-28 components organized in two layers — 21 leaf implementations with zero cross-dependencies, wired together by 7 integration compositions:
-
-### Leaf Components
-
-| Component | Purpose |
-|-----------|---------|
-| `config_loader` | Load and validate YAML configuration |
-| `task_registry` | Manage task type definitions and schemas |
-| `data_models` | Shared Pydantic models across all components |
-| `remote_api_client` | Multi-provider API abstraction (Anthropic, OpenAI, etc.) |
-| `local_model_server` | Local model inference (Ollama, vLLM, llama.cpp) |
-| `evaluators` | Response quality scoring (exact match, semantic, structured) |
-| `phase_manager` | Phase 1/2/3 lifecycle and transitions |
-| `rolling_window` | Sliding window correlation tracking |
-| `sampling_scheduler` | Adaptive sampling frequency control |
-| `training_data_store` | Training example collection and management |
-| `fine_tuning_orchestrator` | Fine-tuning pipeline (LoRA, OpenAI, HuggingFace) |
-| `model_validator` | Pre-promotion model quality validation |
-| `budget_manager` | Multi-window spend tracking and enforcement |
-| `router` | Request routing (local, remote, dual) |
-| `apprentice_class` | Core Apprentice class — run, status, report |
-| `cli` | Command-line interface and HTTP server |
-| `audit_log` | Structured event logging (JSONL) |
-| `report_generator` | Reports, metrics, and observability |
-| `pii_tokenizer` | PII detection middleware with learned patterns |
-| `pii_detection` | Multi-strategy PII detection (regex, NER, heuristic) |
-| `pii_evaluation` | Span-level PII detection evaluation harness |
-
-### Integration Compositions
+Seven compositions connect 21 [leaf components](src/apprentice/). In addition to the modules below, `router`, `sampling_scheduler`, and `budget_manager` control traffic and spending. `pii_tokenizer`, `pii_detection`, and `pii_evaluation` handle privacy.
 
 | Composition | Children | Purpose |
 |-------------|----------|---------|

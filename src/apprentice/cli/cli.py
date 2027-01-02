@@ -9,14 +9,18 @@ Thin shell with three responsibilities:
 
 import argparse
 import asyncio
+import csv
 import inspect
 import json
 import logging
+import re
 import signal
 import sys
+from collections import Counter, deque
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional, TextIO
 
 import yaml
 
@@ -124,7 +128,7 @@ def parse_args(argv: list[str]) -> ParsedArgs:
     """
     Parse command-line arguments into structured ParsedArgs model.
 
-    Raises SystemExit on invalid arguments.
+    Raises SystemExit with status 0 for help or 2 for invalid arguments.
     """
     parser = argparse.ArgumentParser(
         prog="apprentice",
@@ -138,12 +142,8 @@ def parse_args(argv: list[str]) -> ParsedArgs:
         default="./apprentice.yaml",
         help="Path to config file (default: ./apprentice.yaml)"
     )
-    parser.add_argument(
-        "--json",
-        dest="json_mode",
-        action="store_true",
-        help="Output JSON instead of human-readable format"
-    )
+    json_help = "Output JSON instead of human-readable format"
+    parser.add_argument("--json", dest="json_mode", action="store_true", help=json_help)
     parser.add_argument(
         "-v",
         dest="verbose",
@@ -218,6 +218,9 @@ def parse_args(argv: list[str]) -> ParsedArgs:
     package_parser = subparsers.add_parser("package", help="Validate, inspect, or diff skill packages")
     package_parser.add_argument("action", choices=["validate", "inspect", "diff"], help="Package operation")
     package_parser.add_argument("path", help="Path to skill package YAML")
+    # Preserve a leading --json when it isn't repeated on the package command.
+    package_parser.add_argument("--json", dest="json_mode", action="store_true",
+                                default=argparse.SUPPRESS, help=json_help)
     package_parser.add_argument("--overlay", dest="package_overlays", action="append", default=[],
                                 help="Overlay YAML path; may be repeated")
     package_parser.add_argument("--environment", dest="package_environment", default=None,
@@ -420,7 +423,7 @@ def format_output(result: CLIResult, json_mode: bool) -> str:
                 f"Success: {result.success}",
             ]
             if result.error_message:
-                lines.append(f"Error: {result.error_message}")
+                lines.append(f"Error: {result.error_message}".rstrip("\r\n"))
             else:
                 lines.append(f"Output: {result.output}")
             return "\n".join(lines)
@@ -501,20 +504,21 @@ async def execute_run(apprentice: Any, run_args: RunArgs) -> RunResult:
         )
 
 
-async def execute_status(apprentice: Any, status_args: StatusArgs) -> StatusResult:
-    """
-    Execute the 'status' subcommand.
+def _is_local_primary(phase_name: str) -> bool:
+    return phase_name in ("supervised", "autonomous")
 
-    Calls Apprentice.status_all() and maps ConfidenceSnapshot to CLI models.
-    """
+
+async def execute_status(apprentice: Any, status_args: StatusArgs) -> StatusResult:
+    """Map Apprentice.status_all() confidence snapshots to CLI task entries."""
     snapshots = await apprentice.status_all()
 
     tasks = []
     for snap in snapshots:
+        phase_name = snap.phase.value if hasattr(snap.phase, "value") else str(snap.phase)
         phase = PhaseInfo(
-            phase_name=snap.phase.value if hasattr(snap.phase, 'value') else str(snap.phase),
+            phase_name=phase_name,
             confidence_score=snap.confidence_score,
-            is_local_primary=snap.local_model_available,
+            is_local_primary=_is_local_primary(phase_name),
         )
         budget = BudgetInfo(
             budget_limit=snap.budget_used_usd + snap.budget_remaining_usd,
@@ -565,11 +569,10 @@ async def execute_report(
             phase_value = entry.phase.phase_name
         else:
             phase_value = entry.phase.value if hasattr(entry.phase, "value") else str(entry.phase)
-        is_local = phase_value in ("supervised", "autonomous")
         phase = PhaseInfo(
             phase_name=phase_value,
             confidence_score=getattr(entry, "confidence_score", getattr(entry.phase, "confidence_score", 0.0)),
-            is_local_primary=getattr(entry.phase, "is_local_primary", is_local),
+            is_local_primary=getattr(entry.phase, "is_local_primary", _is_local_primary(phase_value)),
         )
         budget_obj = getattr(entry, "budget", None)
         if budget_obj is not None:
@@ -782,85 +785,81 @@ def execute_pii_evaluate(pii_evaluate_args: PIIEvaluateArgs) -> int:
     return 0
 
 
-def execute_ingest(ingest_args: IngestArgs, config_path: str) -> dict:
-    """
-    Execute the 'ingest' subcommand.
+def _ingest_csv_rows(source: TextIO) -> Iterator[dict]:
+    """Count CRLF once toward the CSV field limit, preserving quoted line breaks."""
+    newlines: deque[str] = deque()
 
-    Reads a JSONL or CSV file and bulk-loads training examples into the store.
-    Does not require a full Apprentice instance — only the training data store.
-    """
-    import csv as csv_mod
-    from apprentice.training_data_store import (
-        TrainingDataStore,
-        TrainingDataStoreConfig,
-        TrainingExample,
-    )
+    def normalized_lines() -> Iterator[str]:
+        for line in source:
+            if line.endswith("\n"):
+                newlines.append("\r\n" if line.endswith("\r\n") else "\n")
+            yield line.replace("\r\n", "\n")
+
+    header = None
+    for fields in csv.reader(normalized_lines(), strict=True):
+        # Restore embedded newlines in column order, then discard the record terminator.
+        for i, field in enumerate(fields):
+            if "\n" in field:
+                fields[i] = re.sub("\n", lambda _: newlines.popleft(), field)
+        newlines.clear()
+        if header is None:
+            header = fields
+        elif fields:
+            yield dict(zip_longest(header, fields))
+
+
+def execute_ingest(ingest_args: IngestArgs, config_path: str) -> dict:
+    """Parse the entire JSONL or CSV batch before appending any training examples."""
     from apprentice import config_loader
+    from apprentice.training_data_store import TrainingDataStore, TrainingDataStoreConfig, TrainingExample
 
     file_path = Path(ingest_args.file_path)
     if not file_path.exists():
         raise FileNotFoundError(f"Ingest file not found: {file_path}")
 
-    # Detect format
     fmt = ingest_args.format
     if fmt == "auto":
         suffix = file_path.suffix.lower()
-        if suffix in (".jsonl", ".ndjson"):
-            fmt = "jsonl"
-        elif suffix == ".csv":
-            fmt = "csv"
-        else:
+        fmt = {".jsonl": "jsonl", ".ndjson": "jsonl", ".csv": "csv"}.get(suffix)
+        if fmt is None:
             raise ValueError(f"Cannot auto-detect format for '{suffix}'. Use --format jsonl|csv")
 
-    # Load config to get training data store path
     cfg = config_loader.load_config(Path(config_path))
     store = TrainingDataStore()
-    store.initialize(TrainingDataStoreConfig(
-        base_dir=cfg.training_data.storage_dir,
-    ))
-
-    # Parse file into TrainingExample objects
+    store.initialize(TrainingDataStoreConfig(base_dir=cfg.training_data.storage_dir))
     examples: list[TrainingExample] = []
     now = datetime.now(timezone.utc).isoformat()
+
+    def collect_example(row: dict, location: str) -> None:
+        task = ingest_args.task or row.get("task_type", "")
+        if not task:
+            raise ValueError(f"{location}: missing task_type (use --task to set)")
+        metadata = row.get("metadata", {})
+        if fmt == "csv":
+            metadata = json.loads(metadata) if metadata else {}
+        examples.append(TrainingExample(
+            input=row["input"], output=row["output"], task_type=task,
+            timestamp=row.get("timestamp", now), metadata=metadata,
+        ))
 
     if fmt == "jsonl":
         with open(file_path, "r", encoding="utf-8") as f:
             for line_num, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                task = ingest_args.task or row.get("task_type", "")
-                if not task:
-                    raise ValueError(f"Line {line_num}: missing task_type (use --task to set)")
-                examples.append(TrainingExample(
-                    input=row["input"],
-                    output=row["output"],
-                    task_type=task,
-                    timestamp=row.get("timestamp", now),
-                    metadata=row.get("metadata", {}),
-                ))
+                if stripped := line.strip():
+                    collect_example(json.loads(stripped), f"Line {line_num}")
     elif fmt == "csv":
-        with open(file_path, "r", encoding="utf-8") as f:
-            reader = csv_mod.DictReader(f)
-            for line_num, row in enumerate(reader, 2):
-                task = ingest_args.task or row.get("task_type", "")
-                if not task:
-                    raise ValueError(f"Row {line_num}: missing task_type (use --task to set)")
-                examples.append(TrainingExample(
-                    input=row["input"],
-                    output=row["output"],
-                    task_type=task,
-                    timestamp=row.get("timestamp", now),
-                    metadata=json.loads(row["metadata"]) if row.get("metadata") else {},
-                ))
+        with open(file_path, "r", encoding="utf-8", newline="") as f:
+            try:
+                for line_num, row in enumerate(_ingest_csv_rows(f), 2):
+                    collect_example(row, f"Row {line_num}")
+            except csv.Error as e:
+                raise ValueError(f"CSV parse error in {file_path.name}: {e}") from e
 
     if not examples:
         return {"status": "empty", "count": 0, "message": "No examples found in file"}
 
-    results = store.add_examples(examples)
-    total = sum(r.example_count for r in results)
-    tasks_loaded = {r.task_type: r.example_count for r in results}
+    store.add_examples(examples)
+    tasks_loaded = dict(Counter(example.task_type for example in examples))
 
     return {
         "status": "ok",
@@ -956,9 +955,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         try:
             args = parse_args(argv)
         except SystemExit as e:
-            # argparse raises SystemExit on error
-            # Exit code 2 for usage errors
-            return 2
+            return e.code if isinstance(e.code, int) else 2
 
         # Configure logging before any other work
         configure_logging(args.global_flags.verbose)
@@ -1107,7 +1104,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         output = format_output(result, args.global_flags.json_mode)
         print(output, file=sys.stdout)
 
-        return 0
+        return 1 if isinstance(result, RunResult) and not result.success else 0
 
     except KeyboardInterrupt:
         # User pressed Ctrl+C

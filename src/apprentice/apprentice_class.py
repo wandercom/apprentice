@@ -33,6 +33,20 @@ class PhaseLabel(Enum):
     autonomous = "autonomous"
 
 
+# What the router does with each phase the confidence engine reports. The engine
+# calls its top phase AUTONOMOUS, but a high average score alone doesn't hand work to
+# the local model: factory.py keeps the remote model answering, so the label says so.
+# The stand_in setting is how a local model earns requests.
+_PHASE_LABELS = {
+    "REMOTE_ONLY": PhaseLabel.bootstrapping,
+    "COACHING": PhaseLabel.active_learning,
+    "COACHING_FULL": PhaseLabel.active_learning,
+    "AUTONOMOUS": PhaseLabel.bootstrapping,
+    "LOCAL_PRIMARY": PhaseLabel.supervised,
+    "LOCAL_ONLY": PhaseLabel.autonomous,
+}
+
+
 class RunStatus(Enum):
     """Outcome status of a single run() invocation."""
     success = "success"
@@ -149,6 +163,8 @@ class ConfidenceSnapshot(BaseModel):
     local_model_available: bool
     total_runs: int
     timestamp_utc: str
+    #: The phase the average score has reached. `phase` is who answers.
+    score_phase: str = "REMOTE_ONLY"
 
 
 class SystemReport(BaseModel):
@@ -705,7 +721,7 @@ class Apprentice:
 
     async def _run_via_router(self, task_name: str, input_data: Dict[str, Any]) -> TaskResponse:
         """Delegate to the real Router when factory-wired components are present."""
-        from apprentice.router import TaskRequest as RouterTaskRequest
+        from apprentice.router import BudgetStop, TaskRequest as RouterTaskRequest
 
         request_id = str(uuid.uuid4())
         start_time = time.time()
@@ -793,6 +809,23 @@ class Apprentice:
                     timestamp_utc=datetime.now(timezone.utc).isoformat(),
                 ),
             )
+        except BudgetStop as e:
+            self._total_errors += 1
+            # Name the period that ran out, which may be the day and not the month.
+            report = self._budget_manager.get_report()
+            period = next(p for p in report.active_periods if p.period_type == report.tightest_period)
+            limit = next(
+                item.limit_amount for item in self._budget_manager.config.period_limits
+                if item.period_type == report.tightest_period
+            )
+            raise BudgetExhaustedError(
+                error_kind=ErrorKind.budget_exhausted,
+                message=f"{e} ({report.tightest_period.value} budget)",
+                task_name=task_name,
+                budget_limit_usd=float(limit),
+                budget_used_usd=float(period.confirmed_spend + period.reserved_spend),
+                request_id=request_id,
+            ) from e
         except Exception as e:
             self._total_errors += 1
             raise
@@ -888,18 +921,11 @@ class Apprentice:
             task_id=task_name,
             example_count=example_count,
             local_model_available=local_available,
+            look_only=True,
         )
         confidence = ce_snapshot.correlation_score if ce_snapshot.correlation_score is not None else 0.0
 
-        # Map CE phase string to PhaseLabel
-        phase_map = {
-            "REMOTE_ONLY": PhaseLabel.bootstrapping,
-            "COACHING": PhaseLabel.active_learning,
-            "COACHING_FULL": PhaseLabel.active_learning,
-            "LOCAL_PRIMARY": PhaseLabel.supervised,
-            "LOCAL_ONLY": PhaseLabel.autonomous,
-        }
-        phase = phase_map.get(ce_snapshot.phase, PhaseLabel.bootstrapping)
+        phase = _PHASE_LABELS.get(ce_snapshot.phase, PhaseLabel.bootstrapping)
 
         # Get sampling rate
         from apprentice.sampling_scheduler import ConfidenceSnapshot as SSSnapshot
@@ -930,6 +956,7 @@ class Apprentice:
             local_model_available=local_available,
             total_runs=self._total_runs,
             timestamp_utc=datetime.now(timezone.utc).isoformat(),
+            score_phase=ce_snapshot.phase,
         )
 
     def report(self) -> SystemReport:
@@ -1019,13 +1046,6 @@ class Apprentice:
         global_budget_used = float(budget_report.total_all_time_spend)
         global_budget_remaining = float(remaining)
 
-        phase_map = {
-            "REMOTE_ONLY": PhaseLabel.bootstrapping,
-            "COACHING": PhaseLabel.active_learning,
-            "COACHING_FULL": PhaseLabel.active_learning,
-            "LOCAL_PRIMARY": PhaseLabel.supervised,
-            "LOCAL_ONLY": PhaseLabel.autonomous,
-        }
 
         for task_name in task_names:
             # Get example count
@@ -1041,9 +1061,10 @@ class Apprentice:
                 task_id=task_name,
                 example_count=example_count,
                 local_model_available=True,
+                look_only=True,
             )
             confidence = ce_snapshot.correlation_score if ce_snapshot.correlation_score is not None else 0.0
-            phase = phase_map.get(ce_snapshot.phase, PhaseLabel.bootstrapping)
+            phase = _PHASE_LABELS.get(ce_snapshot.phase, PhaseLabel.bootstrapping)
 
             # Get sampling rate
             from apprentice.sampling_scheduler import ConfidenceSnapshot as SSSnapshot
@@ -1066,6 +1087,7 @@ class Apprentice:
                 local_model_available=True,
                 total_runs=self._total_runs,
                 timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                score_phase=ce_snapshot.phase,
             )
             task_snapshots.append(snapshot)
 

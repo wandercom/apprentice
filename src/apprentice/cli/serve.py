@@ -25,6 +25,7 @@ import signal
 import ssl
 import sys
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 
@@ -159,6 +160,35 @@ class SecurityConfig:
 
 
 # ── HTTP Server ───────────────────────────────────────────────────────────
+
+
+def _comparison_fields(body: str, names: list[str]) -> dict[str, Any]:
+    """Defer decimal conversion until after selecting the configured fields."""
+    class NumberToken(str):
+        pass
+
+    data = json.loads(body, parse_float=NumberToken)
+
+    def select(output):
+        if not isinstance(output, dict):
+            return {}
+        fields = {name: output[name] for name in names if name in output}
+        pending = [fields]
+        while pending:
+            container = pending.pop()
+            items = container.items() if isinstance(container, dict) else enumerate(container)
+            for key, value in items:
+                if isinstance(value, NumberToken):
+                    container[key] = Decimal(value)
+                elif isinstance(value, (dict, list)):
+                    pending.append(value)
+        return fields
+
+    return {
+        "labeled_example": True,
+        "local_fields": select(data.get("draft_output", data.get("agent_draft"))),
+        "remote_fields": select(data.get("final_output", data.get("operator_final", data.get("edited_output")))),
+    }
 
 
 class ApprenticeServer:
@@ -370,6 +400,7 @@ class ApprenticeServer:
                             "task_name": snap.task_name,
                             "confidence": snap.confidence_score,
                             "phase": snap.phase.value,
+                            "score_phase": snap.score_phase,
                             "budget_remaining": snap.budget_remaining_usd,
                         })
                     except Exception:
@@ -381,7 +412,20 @@ class ApprenticeServer:
                 for status in package_state.all_statuses():
                     if status.task_name in known:
                         continue
-                    tasks.append(status.model_dump())
+                    reported = status.model_dump()
+                    if status.task_name in self._apprentice._task_registry:
+                        # This task has a real score. The other one only averages what people pressed.
+                        try:
+                            snap = await self._apprentice.status(status.task_name)
+                            reported.update(
+                                confidence=snap.confidence_score,
+                                phase=snap.phase.value,
+                                score_phase=snap.score_phase,
+                                budget_remaining=snap.budget_remaining_usd,
+                            )
+                        except Exception:
+                            reported = {"task_name": status.task_name, "error": "unavailable"}
+                    tasks.append(reported)
 
             await self._send_response(writer, 200, {"tasks": tasks, "timestamp": datetime.now(timezone.utc).isoformat()})
         except Exception as e:
@@ -464,6 +508,17 @@ class ApprenticeServer:
             await self._send_response(writer, 400, {"error": "final_output is required"})
             return
 
+        ce = getattr(self._apprentice, "_confidence_engine", None)
+        select_fields = getattr(ce, "labeled_match_fields", None)
+        names = select_fields(task_name) if callable(select_fields) else None
+        comparison_fields = {}
+        if names:
+            try:
+                comparison_fields = _comparison_fields(body, names)
+            except InvalidOperation:
+                await self._send_response(writer, 400, {"error": "Comparison number out of range"})
+                return
+
         try:
             from apprentice.training_data_store import TrainingExample
 
@@ -489,7 +544,6 @@ class ApprenticeServer:
                 )
                 tds.add_example(example)
 
-            ce = getattr(self._apprentice, "_confidence_engine", None)
             match_score = self._feedback_score(str(data.get("feedback_type", "edit")))
             self._record_package_feedback(task_name, match_score)
             if ce is not None and hasattr(ce, "record_comparison"):
@@ -499,6 +553,7 @@ class ApprenticeServer:
                         input_data=json.dumps(input_data, sort_keys=True),
                         local_output=json.dumps(draft_output, sort_keys=True),
                         remote_output=json.dumps(final_output, sort_keys=True),
+                        **comparison_fields,
                     )
                 except Exception as e:
                     print(f"[labeled-examples] confidence update failed: {e}", file=sys.stderr)

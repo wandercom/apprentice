@@ -5,6 +5,7 @@ Wires all 9 components together following a strict initialization DAG.
 Teardown occurs in reverse order. No global mutable state is exposed publicly.
 """
 
+import asyncio
 import logging
 import uuid
 from contextlib import AsyncExitStack
@@ -305,28 +306,27 @@ _components: Optional[dict] = None
 
 def _parse_config(config_path: str, env: dict) -> dict:
     """Parse and validate config from YAML file, resolving env vars."""
-    import os
-
-    if not os.path.exists(config_path):
-        raise InitializationError(
-            message=f"Config file not found: {config_path}",
-            failed_phase=InitializationPhase.CONFIG_PARSE,
-            failed_component_id="CONFIG_AND_REGISTRY",
-            component_statuses=[],
-            cause=f"Config file not found: {config_path}",
-        )
-
+    diagnostic = None
     try:
         with open(config_path, "r") as f:
             raw_config = yaml.safe_load(f)
+    except FileNotFoundError:
+        diagnostic = f"Config file not found: {config_path}"
+    except PermissionError:
+        diagnostic = "Config read error: permission denied"
+    except IsADirectoryError:
+        diagnostic = "Config read error: path is a directory"
+    except OSError:
+        diagnostic = "Config read error: I/O failure"
     except Exception as e:
+        # Parser messages and source excerpts can include credentials.
+        diagnostic = "Config parse error"
+        if (mark := getattr(e, "problem_mark", None)) is not None:
+            diagnostic += f" at line {mark.line + 1}, column {mark.column + 1}"
+    if diagnostic is not None:
         raise InitializationError(
-            message=f"Config parse error: {e}",
-            failed_phase=InitializationPhase.CONFIG_PARSE,
-            failed_component_id="CONFIG_AND_REGISTRY",
-            component_statuses=[],
-            cause=str(e),
-        )
+            diagnostic, InitializationPhase.CONFIG_PARSE, "CONFIG_AND_REGISTRY", [], diagnostic
+        ) from None
 
     if raw_config is None:
         raw_config = {}
@@ -564,70 +564,65 @@ async def shutdown_composition_root(
     """Tear down all components in reverse DAG order."""
     component_errors = {}
     components_ok = []
+    cancellation = None
 
+    async def cleanup(target, method, *, required=False):
+        action = getattr(target, method, None)
+        if not required and not callable(action):
+            return
+        if cancellation is None:
+            return await action()
+
+        async def invoke():
+            return await action()
+
+        # ContextVar resets require the caller's context. Even with an eager
+        # factory, wait until the caller yields before entering it again.
+        task = asyncio.Task(invoke(), context=asyncio.current_task().get_context(), eager_start=False)
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue  # Preserve the first cancellation until cleanup completes.
+        return task.result()
+
+    actions = {
+        "unified_interface": "close",
+        "external_interfaces": "close",
+        "confidence_engine": "persist_state",
+        "budget_manager": "force_persist",
+    }
     logger.info("Shutdown started")
-
-    # Reverse DAG order
-    shutdown_order = list(reversed(_COMPONENT_IDS))
-
-    for cid in shutdown_order:
-        comp = components.get(cid)
-        if comp is None:
-            components_ok.append(cid)
-            continue
-
+    for cid in (*reversed(_COMPONENT_IDS), "exit_stack"):
         try:
-            # Component-specific shutdown actions
-            if cid == "unified_interface":
-                if hasattr(comp, "close") and callable(comp.close):
-                    await comp.close()
-
-            elif cid == "reporting":
-                if hasattr(comp, "audit_logger"):
-                    al = comp.audit_logger
-                    if hasattr(al, "flush") and callable(al.flush):
-                        await al.flush()
-                    if hasattr(al, "close") and callable(al.close):
-                        await al.close()
-
-            elif cid == "training_pipeline":
-                pass  # No special shutdown
-
-            elif cid == "router":
-                pass  # No special shutdown
-
-            elif cid == "sampling_scheduler":
-                pass  # No special shutdown
-
-            elif cid == "external_interfaces":
-                if hasattr(comp, "close") and callable(comp.close):
-                    await comp.close()
-
-            elif cid == "confidence_engine":
-                if hasattr(comp, "persist_state") and callable(comp.persist_state):
-                    await comp.persist_state()
-
-            elif cid == "budget_manager":
-                if hasattr(comp, "force_persist") and callable(comp.force_persist):
-                    await comp.force_persist()
-
-            elif cid == "config_and_registry":
-                pass  # No special shutdown
-
+            if cid == "exit_stack":
+                if hasattr(exit_stack, "aclose"):
+                    await cleanup(exit_stack, "aclose", required=True)
+                continue
+            comp = components.get(cid)
+            if cid == "reporting":
+                audit = getattr(comp, "audit_logger", None)
+                try:
+                    await cleanup(audit, "flush")
+                except asyncio.CancelledError as exc:
+                    cancellation = cancellation or exc
+                    logger.warning("Audit flush cancelled; audit persistence unconfirmed")
+                await cleanup(audit, "close")
+                if cancellation is not None:
+                    continue
+            elif cid in actions:
+                await cleanup(comp, actions[cid])
             components_ok.append(cid)
             logger.debug(f"Component {cid} shut down")
 
+        except asyncio.CancelledError as exc:
+            cancellation = cancellation or exc
         except Exception as e:
             component_errors[cid] = str(e)
             logger.error(f"Component {cid} shutdown failed: {e}")
 
-    # Close exit stack
-    try:
-        if exit_stack is not None and hasattr(exit_stack, "aclose"):
-            await exit_stack.aclose()
-    except Exception as e:
-        component_errors["exit_stack"] = str(e)
-        logger.error(f"Exit stack close failed: {e}")
+    if cancellation is not None:
+        raise cancellation
 
     message = "Shutdown complete" if not component_errors else "Shutdown completed with errors"
     logger.info(message)

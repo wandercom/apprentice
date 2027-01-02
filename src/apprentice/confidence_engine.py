@@ -10,6 +10,7 @@ ConfidenceSnapshot objects for downstream consumers.
 import logging
 import os
 import json
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Any
@@ -147,13 +148,23 @@ class ConfidenceEngine:
         if not config.task_evaluator_configs or len(config.task_evaluator_configs) == 0:
             raise ValueError("task_evaluator_configs must contain at least one task entry")
 
-        # Validate that all task configs reference evaluators in the registry
+        # Labeled parameters can narrow the fields of a structured evaluator.
+        # The task's registered evaluator always determines how to score.
+        self._labeled_configs: dict[str, TaskEvaluatorConfig] = {}
         for task_id, task_config in config.task_evaluator_configs.items():
             eval_type = task_config.get("evaluator_type")
             if eval_type not in evaluator_registry:
                 raise ValueError(
-                    f"Task '{task_id}' references evaluator type '{eval_type}' "
-                    f"not found in evaluator registry"
+                    f"Task '{task_id}' references evaluator type '{eval_type}' not found in evaluator registry"
+                )
+            if eval_type != EvaluatorType.structured_match.value:
+                continue
+            labeled = task_config.get("labeled_params", task_config.get("params"))
+            if labeled and labeled.get("strict_structured_match") is True:
+                if not labeled.get("match_fields"):
+                    raise ValueError(f"Task '{task_id}' requires match_fields")
+                self._labeled_configs[task_id] = TaskEvaluatorConfig(
+                    evaluator_type=EvaluatorType.structured_match, **labeled
                 )
 
         # Validate phase thresholds
@@ -185,6 +196,15 @@ class ConfidenceEngine:
         # Internal state: consecutive windows above threshold counters
         self._consecutive_windows_counters: dict[str, int] = {}
 
+        # The window's (mean, trend) after each comparison the phase hasn't seen yet.
+        self._unseen_windows: dict[str, deque] = {}
+
+        # Past one full window, the oldest unseen entry is folded in here, so nothing
+        # is dropped. What the router will say about the model isn't known yet, but it
+        # only matters whether the task is ready, so both answers are kept:
+        # task -> {ready: (phase manager copy, good windows in a row)}.
+        self._folded: dict[str, dict[bool, tuple[Any, int]]] = {}
+
         # Internal state: previous score map for shift detection
         self._previous_scores: dict[str, float] = {}
 
@@ -196,6 +216,17 @@ class ConfidenceEngine:
 
         _log("info", f"ConfidenceEngine initialized with {len(config.task_evaluator_configs)} tasks")
 
+    def _task_key(self, task_id: str) -> str:
+        """Prefer an exact config, falling back to the suffix only for lookup."""
+        if task_id not in self._config.task_evaluator_configs and ":" in task_id:
+            return task_id.rsplit(":", 1)[1]
+        return task_id
+
+    def labeled_match_fields(self, task_id: str) -> Optional[list[str]]:
+        """Return the selected fields only for tasks with strict labeled scoring."""
+        config = self._labeled_configs.get(self._task_key(task_id))
+        return list(config.match_fields) if config else None
+
     def record_comparison(
         self,
         task_id: str,
@@ -204,6 +235,8 @@ class ConfidenceEngine:
         remote_output: str,
         local_fields: dict[str, Any] = None,
         remote_fields: dict[str, Any] = None,
+        *,
+        labeled_example: bool = False,
     ) -> EvaluationOutcome:
         """
         Records a comparison between a local model response and a remote model response.
@@ -214,26 +247,20 @@ class ConfidenceEngine:
         if not input_data:
             raise ValueError("input_data must be a non-empty string")
 
-        # Resolve the evaluator config. Exact match first; then the
-        # multi-tenant ``${prefix}:${task}`` fallback that mirrors
-        # TaskRegistry.get_task. Per-tenant state is still tracked by
-        # the full task_id (so ``tnt_abc:skill`` and ``tnt_xyz:skill``
-        # accumulate independently) — only the config lookup tolerates
-        # the prefix.
-        config_key = task_id
-        if config_key not in self._config.task_evaluator_configs and ":" in config_key:
-            suffix = config_key.split(":", 1)[1]
-            if suffix in self._config.task_evaluator_configs:
-                config_key = suffix
-        if config_key not in self._config.task_evaluator_configs:
+        key = self._task_key(task_id)
+        task_config = self._config.task_evaluator_configs.get(key)
+        if task_config is None:
             raise ValueError(
                 f"No evaluator config found for task_id '{task_id}'. "
                 f"All task types must be declared in task_evaluator_configs at startup."
             )
 
-        # Get evaluator for this task
-        task_config = self._config.task_evaluator_configs[config_key]
-        eval_type = task_config.get("evaluator_type")
+        eval_type = task_config["evaluator_type"]
+        eval_config = self._labeled_configs.get(key) if labeled_example else None
+        if eval_config is None:
+            params = dict(task_config.get("params") or {})
+            params.pop("strict_structured_match", None)
+            eval_config = TaskEvaluatorConfig(evaluator_type=EvaluatorType(eval_type), **params)
 
         if eval_type not in self._evaluator_registry:
             raise ValueError(
@@ -260,12 +287,6 @@ class ConfidenceEngine:
             fields=remote_fields or {},
             model_id="remote",
             timestamp=timestamp,
-        )
-
-        # Build evaluator config
-        eval_config = TaskEvaluatorConfig(
-            evaluator_type=EvaluatorType(eval_type),
-            **task_config.get("params", {})
         )
 
         # Call evaluator
@@ -326,6 +347,11 @@ class ConfidenceEngine:
                 evaluation_score=score,
             )
             self._windows[task_id].add(pair_input)
+            after = self._windows[task_id].aggregate(trend_window=self._config.trend_window_size)
+            unseen = self._unseen_windows.setdefault(task_id, deque())
+            unseen.append((after.mean_score, after.trend_direction))
+            if len(unseen) > max(1, self._config.window_size):
+                self._fold(task_id, *unseen.popleft())
 
             return EvaluationOutcome(
                 task_id=task_id,
@@ -350,14 +376,67 @@ class ConfidenceEngine:
                 added_to_window=False,
             )
 
+    def _phase_thresholds(self) -> PhaseThresholds:
+        # Map test naming to phase_manager naming
+        values = dict(self._config.phase_thresholds)
+        if "phase2_to_phase3_threshold" in values:
+            values["phase2_to_phase3_correlation"] = values.pop("phase2_to_phase3_threshold")
+        values.setdefault("phase1_to_phase2_example_count", 10)
+        values.setdefault("sustained_windows", 3)
+        values.setdefault("cooldown_windows", 0)
+        return PhaseThresholds(**values)
+
+    def _step(self, manager, task_id, good_in_a_row, mean_score, trend, example_count, available, new_evidence=True):
+        """Take the phase through one comparison. Returns the result, the count and the trend."""
+        thresholds = self._phase_thresholds()
+        if mean_score is None or mean_score < thresholds.phase2_to_phase3_correlation:
+            good_in_a_row = 0
+        elif new_evidence:
+            good_in_a_row += 1
+        # rolling_window has INSUFFICIENT_DATA, but phase_manager doesn't
+        trend_dir = TrendDirection.STABLE if trend.name == "INSUFFICIENT_DATA" else TrendDirection[trend.name]
+        result = manager.evaluate(
+            metrics=PhaseMetrics(
+                task_id=task_id,
+                example_count=example_count,
+                rolling_correlation=mean_score if mean_score is not None else 0.0,
+                local_model_available=available,
+                consecutive_windows_above_threshold=good_in_a_row,
+                trend_direction=trend_dir,
+            ),
+            thresholds=thresholds,
+            new_evidence=new_evidence,
+            hold_demotions=False,
+        )
+        return result, good_in_a_row, trend_dir
+
+    def _fold(self, task_id: str, mean_score: Optional[float], trend: Any) -> None:
+        """Take one comparison into account now, for a task that is ready and for one that isn't."""
+        folded = self._folded.setdefault(task_id, {})
+        enough = self._phase_thresholds().phase1_to_phase2_example_count
+        for ready in (True, False):
+            manager, good_in_a_row = folded.get(ready) or (
+                self._phase_manager.scratch(task_id),
+                self._consecutive_windows_counters.get(task_id, 0),
+            )
+            _, good_in_a_row, _ = self._step(
+                manager, task_id, good_in_a_row, mean_score, trend, enough if ready else 0, ready
+            )
+            folded[ready] = (manager, good_in_a_row)
+
     def get_snapshot(
         self,
         task_id: str,
         example_count: int,
         local_model_available: bool,
+        *,
+        look_only: bool = False,
     ) -> ConfidenceSnapshotEnriched:
         """
         Computes and returns an enriched confidence snapshot for a single task.
+
+        The router's call moves the task's phase along. Anything that only reports
+        passes look_only, which works the same phase out and changes nothing.
         """
         # Validate inputs
         if not task_id:
@@ -390,50 +469,35 @@ class ConfidenceEngine:
         window = self._windows[task_id]
         aggregate = window.aggregate(trend_window=self._config.trend_window_size)
 
-        # Build PhaseMetrics
-        correlation_score = aggregate.mean_score if aggregate.mean_score is not None else 0.0
-
-        # Map rolling_window TrendDirection to phase_manager TrendDirection
-        # rolling_window has INSUFFICIENT_DATA, but phase_manager doesn't
-        rw_trend = aggregate.trend_direction.name
-        if rw_trend == "INSUFFICIENT_DATA":
-            # Default to STABLE when insufficient data
-            trend_dir = TrendDirection.STABLE
-        else:
-            trend_dir = TrendDirection[rw_trend]
-
         # Get consecutive windows counter
         consecutive_windows = self._consecutive_windows_counters.get(task_id, 0)
 
-        # Update counter based on current score
-        # Map test naming to phase_manager naming
-        phase_threshold_dict = dict(self._config.phase_thresholds)
-        if "phase2_to_phase3_threshold" in phase_threshold_dict:
-            phase_threshold_dict["phase2_to_phase3_correlation"] = phase_threshold_dict.pop("phase2_to_phase3_threshold")
-        phase_threshold_dict.setdefault("phase1_to_phase2_example_count", 10)
-        phase_threshold_dict.setdefault("sustained_windows", 3)
-        phase_threshold_dict.setdefault("cooldown_windows", 0)
-        phase_thresholds = PhaseThresholds(**phase_threshold_dict)
-        if aggregate.mean_score is not None and aggregate.mean_score >= phase_thresholds.phase2_to_phase3_correlation:
-            consecutive_windows += 1
-        else:
-            consecutive_windows = 0
-        self._consecutive_windows_counters[task_id] = consecutive_windows
-
-        metrics = PhaseMetrics(
-            task_id=task_id,
-            example_count=example_count,
-            rolling_correlation=correlation_score,
-            local_model_available=local_model_available,
-            consecutive_windows_above_threshold=consecutive_windows,
-            trend_direction=trend_dir,
-        )
-
-        # Evaluate phase
-        phase_result = self._phase_manager.evaluate(
-            metrics=metrics,
-            thresholds=phase_thresholds,
-        )
+        # Take the phase through every comparison since the last look, one at a time,
+        # so it comes out the same however often anyone asks. With none, the phase can
+        # drop at once, but nothing counts as evidence.
+        unseen = self._unseen_windows.get(task_id)
+        manager = self._phase_manager.scratch(task_id) if look_only else self._phase_manager
+        transition = None
+        folded = self._folded.get(task_id)
+        if folded:
+            ready = (
+                local_model_available
+                and example_count >= self._phase_thresholds().phase1_to_phase2_example_count
+            )
+            earlier, consecutive_windows = folded[ready]
+            seen = len(manager.get_transition_history(task_id))
+            manager.adopt(earlier, task_id)
+            transition = next(iter(manager.get_transition_history(task_id)[seen:][-1:]), None)
+        for mean_score, trend in unseen or [(aggregate.mean_score, aggregate.trend_direction)]:
+            phase_result, consecutive_windows, trend_dir = self._step(
+                manager, task_id, consecutive_windows, mean_score, trend,
+                example_count, local_model_available, new_evidence=bool(unseen),
+            )
+            transition = phase_result.transition or transition
+        if not look_only:
+            self._unseen_windows.pop(task_id, None)
+            self._folded.pop(task_id, None)
+            self._consecutive_windows_counters[task_id] = consecutive_windows
 
         # Extract phase value (handle both real Phase enum and mock strings)
         # Try .phase first (what the mock fixture uses), then .current_phase (what real PhaseManager uses)
@@ -475,7 +539,7 @@ class ConfidenceEngine:
                 shift_detected = True
 
         # Update previous score
-        if aggregate.mean_score is not None:
+        if aggregate.mean_score is not None and not look_only:
             self._previous_scores[task_id] = aggregate.mean_score
 
         drift_shift_status = DriftShiftStatus(
@@ -486,8 +550,7 @@ class ConfidenceEngine:
 
         # Build phase transition dict if present
         phase_transition_dict = None
-        if phase_result.transition is not None:
-            transition = phase_result.transition
+        if transition is not None:
             current_timestamp = datetime.now(timezone.utc).isoformat()
 
             # Extract values from transition (handle both real and mock objects)
@@ -521,7 +584,8 @@ class ConfidenceEngine:
             }
 
         # Update last known phase
-        self._last_known_phase[task_id] = current_phase
+        if not look_only:
+            self._last_known_phase[task_id] = current_phase
 
         return ConfidenceSnapshotEnriched(
             task_type=task_id,
@@ -544,6 +608,8 @@ class ConfidenceEngine:
     ) -> ConfidenceSnapshotEnrichedMap:
         """
         Computes and returns enriched confidence snapshots for all known tasks.
+
+        This only reports: it passes look_only, so it changes nothing.
         """
         # Validate example counts
         for task_id, count in example_counts.items():
@@ -564,6 +630,7 @@ class ConfidenceEngine:
                 task_id=task_id,
                 example_count=example_count,
                 local_model_available=local_available,
+                look_only=True,
             )
             snapshots[task_id] = snapshot
 
